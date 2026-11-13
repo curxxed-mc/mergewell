@@ -1,0 +1,235 @@
+//! Forge-neutral types for browsing a repository without cloning it.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInfo {
+    pub full_name: String,
+    pub description: Option<String>,
+    pub default_branch: String,
+    pub stars: u64,
+    pub private: bool,
+    pub web_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub sha: String,
+    /// First line of the message.
+    pub summary: String,
+    /// Forge username if linked, otherwise the Git author name.
+    pub author: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntryKind {
+    // Order matters: folders sort before files.
+    Dir,
+    Submodule,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// Full path from the repo root, `/`-separated.
+    pub path: String,
+    pub kind: EntryKind,
+    /// Size in bytes, for files.
+    pub size: Option<u64>,
+}
+
+impl TreeEntry {
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    fn parent(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(parent, _)| parent)
+    }
+}
+
+/// A whole repository tree at one commit.
+#[derive(Debug, Clone, Default)]
+pub struct Tree {
+    entries: Vec<TreeEntry>,
+    /// The forge cut the listing short (very large repos).
+    pub truncated: bool,
+}
+
+impl Tree {
+    pub fn new(entries: Vec<TreeEntry>, truncated: bool) -> Self {
+        Self { entries, truncated }
+    }
+
+    /// Builds a tree from a flat list of file paths (with sizes), adding the
+    /// folders they live in. Used for repositories on disk.
+    pub fn from_files(files: impl IntoIterator<Item = (String, Option<u64>)>) -> Self {
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut entries = Vec::new();
+        for (path, size) in files {
+            let mut parent = path.as_str();
+            while let Some((p, _)) = parent.rsplit_once('/') {
+                if !dirs.insert(p.to_string()) {
+                    break; // this folder and its parents are already known
+                }
+                parent = p;
+            }
+            entries.push(TreeEntry {
+                path,
+                kind: EntryKind::File,
+                size,
+            });
+        }
+        entries.extend(dirs.into_iter().map(|path| TreeEntry {
+            path,
+            kind: EntryKind::Dir,
+            size: None,
+        }));
+        Self::new(entries, false)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Direct children of `dir` (`""` for the root): folders first, then by name.
+    pub fn children(&self, dir: &str) -> Vec<&TreeEntry> {
+        let dir = dir.trim_matches('/');
+        let mut children: Vec<_> = self.entries.iter().filter(|e| e.parent() == dir).collect();
+        children.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+        });
+        children
+    }
+
+    pub fn get(&self, path: &str) -> Option<&TreeEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    /// The README at the root, preferring Markdown.
+    pub fn readme(&self) -> Option<&TreeEntry> {
+        let candidates: Vec<_> = self
+            .children("")
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::File && e.name().to_lowercase().starts_with("readme"))
+            .collect();
+        candidates
+            .iter()
+            .find(|e| e.name().to_lowercase().ends_with(".md"))
+            .or(candidates.first())
+            .copied()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileContent {
+    Text(String),
+    Binary,
+    TooLarge(u64),
+}
+
+impl FileContent {
+    /// Classifies downloaded bytes: binary if it has NUL bytes or isn't UTF-8.
+    pub fn from_bytes(bytes: Vec<u8>, max: u64) -> Self {
+        if bytes.len() as u64 > max {
+            return Self::TooLarge(bytes.len() as u64);
+        }
+        if bytes.contains(&0) {
+            return Self::Binary;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Text(text),
+            Err(_) => Self::Binary,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, kind: EntryKind) -> TreeEntry {
+        TreeEntry {
+            path: path.into(),
+            kind,
+            size: (kind == EntryKind::File).then_some(10),
+        }
+    }
+
+    fn sample() -> Tree {
+        Tree::new(
+            vec![
+                entry("src", EntryKind::Dir),
+                entry("src/main.rs", EntryKind::File),
+                entry("src/util", EntryKind::Dir),
+                entry("src/util/mod.rs", EntryKind::File),
+                entry("README.md", EntryKind::File),
+                entry("Cargo.toml", EntryKind::File),
+                entry("docs", EntryKind::Dir),
+                entry("vendor", EntryKind::Submodule),
+            ],
+            false,
+        )
+    }
+
+    #[test]
+    fn lists_children_folders_first() {
+        let tree = sample();
+        let root: Vec<_> = tree.children("").iter().map(|e| e.name()).collect();
+        assert_eq!(root, ["docs", "src", "vendor", "Cargo.toml", "README.md"]);
+        let src: Vec<_> = tree.children("src").iter().map(|e| e.name()).collect();
+        assert_eq!(src, ["util", "main.rs"]);
+        assert_eq!(tree.children("src/util/").len(), 1);
+    }
+
+    #[test]
+    fn builds_tree_from_files() {
+        let tree = Tree::from_files([
+            ("a/b/c.txt".to_string(), Some(1)),
+            ("a/d.txt".to_string(), Some(2)),
+            ("top.md".to_string(), None),
+        ]);
+        let root: Vec<_> = tree
+            .children("")
+            .iter()
+            .map(|e| (e.name(), e.kind))
+            .collect();
+        assert_eq!(root, [("a", EntryKind::Dir), ("top.md", EntryKind::File)]);
+        let a: Vec<_> = tree.children("a").iter().map(|e| e.name()).collect();
+        assert_eq!(a, ["b", "d.txt"]);
+        assert_eq!(tree.children("a/b").len(), 1);
+        assert_eq!(tree.len(), 5);
+    }
+
+    #[test]
+    fn finds_readme() {
+        assert_eq!(sample().readme().unwrap().path, "README.md");
+        assert!(Tree::default().readme().is_none());
+    }
+
+    #[test]
+    fn classifies_file_content() {
+        assert_eq!(
+            FileContent::from_bytes(b"hi".to_vec(), 10),
+            FileContent::Text("hi".into())
+        );
+        assert_eq!(
+            FileContent::from_bytes(vec![0, 1, 2], 10),
+            FileContent::Binary
+        );
+        assert_eq!(
+            FileContent::from_bytes(vec![0xff, 0xfe], 10),
+            FileContent::Binary
+        );
+        assert_eq!(
+            FileContent::from_bytes(vec![b'a'; 11], 10),
+            FileContent::TooLarge(11)
+        );
+    }
+}

@@ -99,20 +99,282 @@ impl Repository {
         Ok(parse_porcelain_v1(&out))
     }
 
+    /// The tracked upstream branch and how far HEAD is ahead of / behind it.
+    /// `None` when the branch has no upstream (or HEAD is detached).
+    pub fn upstream_status(&self) -> Option<UpstreamStatus> {
+        let upstream = self
+            .git(&[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ])
+            .ok()?
+            .trim()
+            .to_string();
+        let counts = self
+            .git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+            .ok()?;
+        let mut parts = counts.split_whitespace().map(str::parse::<usize>);
+        let (Some(Ok(ahead)), Some(Ok(behind))) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        Some(UpstreamStatus {
+            upstream,
+            ahead,
+            behind,
+        })
+    }
+
+    /// Downloads new commits and branches from all remotes without changing
+    /// the working tree.
+    pub fn fetch(&self) -> Result<()> {
+        self.git(&["fetch", "--all", "--prune", "--quiet"])?;
+        Ok(())
+    }
+
+    /// Fetches and fast-forwards the current branch to its upstream.
+    ///
+    /// Only fast-forwards: if local and remote have diverged, this fails
+    /// rather than creating a merge commit behind the user's back.
+    pub fn pull(&self) -> Result<PullOutcome> {
+        let before = self.head_id()?;
+        self.git(&["pull", "--ff-only", "--quiet"])?;
+        let after = self.head_id()?;
+        if before == after {
+            return Ok(PullOutcome::UpToDate);
+        }
+        let count = self
+            .git(&["rev-list", "--count", &format!("{before}..{after}")])?
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        Ok(PullOutcome::FastForwarded { commits: count })
+    }
+
+    /// Files on disk that Git knows about or would pick up: tracked files
+    /// plus untracked ones that aren't ignored. Paths are `/`-separated,
+    /// relative to the working tree.
+    pub fn list_files(&self) -> Result<Vec<String>> {
+        let out = self.git(&[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])?;
+        let mut files: Vec<String> = out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        files.dedup(); // a file can appear twice during a merge
+        Ok(files)
+    }
+
+    /// The latest `limit` commits on HEAD, newest first. Empty for a repo
+    /// with no commits yet.
+    pub fn log(&self, limit: usize) -> Result<Vec<CommitInfo>> {
+        if self.head_id().is_err() {
+            return Ok(Vec::new());
+        }
+        let out = self.git(&[
+            "log",
+            &format!("-n{limit}"),
+            "--date=short",
+            "--format=%H%x1f%s%x1f%an%x1f%ad%x1e",
+        ])?;
+        Ok(out
+            .split('\x1e')
+            .filter_map(|record| {
+                let mut f = record.trim_start_matches('\n').split('\x1f');
+                Some(CommitInfo {
+                    sha: f.next().filter(|s| !s.is_empty())?.to_string(),
+                    summary: f.next()?.to_string(),
+                    author: f.next()?.to_string(),
+                    date: f.next()?.trim().to_string(),
+                })
+            })
+            .collect())
+    }
+
+    fn head_id(&self) -> Result<String> {
+        Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
+    }
+
     /// Runs `git` in the working tree and returns stdout.
     fn git(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.workdir)
-            .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()?;
-        if !output.status.success() {
-            return Err(Error::GitCommand {
-                command: args.join(" "),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
+        run_git(Some(&self.workdir), args)
+    }
+}
+
+/// One commit from [`Repository::log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub summary: String,
+    pub author: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+}
+
+/// How far a branch is from its upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamStatus {
+    /// e.g. `origin/main`.
+    pub upstream: String,
+    /// Local commits not on the upstream yet.
+    pub ahead: usize,
+    /// Upstream commits not pulled yet.
+    pub behind: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullOutcome {
+    UpToDate,
+    FastForwarded { commits: usize },
+}
+
+/// Branches on a remote, read without cloning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteBranches {
+    /// What the remote's HEAD points to, usually `main` or `master`.
+    pub default_branch: Option<String>,
+    /// Branch names, default branch first, the rest sorted.
+    pub branches: Vec<String>,
+}
+
+/// Lists a remote's branches with `git ls-remote`. Works on any Git host and
+/// downloads only the ref list, nothing else.
+pub fn list_remote_branches(url: &str) -> Result<RemoteBranches> {
+    let out = run_git(
+        None,
+        &["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"],
+    )?;
+    Ok(parse_ls_remote(&out))
+}
+
+fn parse_ls_remote(output: &str) -> RemoteBranches {
+    let mut default_branch = None;
+    let mut branches = Vec::new();
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            // "ref: refs/heads/main\tHEAD"
+            if let Some((target, "HEAD")) = rest.split_once('\t') {
+                default_branch = target.strip_prefix("refs/heads/").map(str::to_string);
+            }
+        } else if let Some((_, name)) = line.split_once('\t')
+            && let Some(branch) = name.strip_prefix("refs/heads/")
+        {
+            branches.push(branch.to_string());
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+    branches.sort_by_key(|b| (Some(b) != default_branch.as_ref(), b.to_lowercase()));
+    RemoteBranches {
+        default_branch,
+        branches,
+    }
+}
+
+/// Clones `url` into `dest` (which must not exist or be empty) and opens it.
+pub fn clone_repository(url: &str, dest: &Path) -> Result<Repository> {
+    let dest_str = dest.to_string_lossy();
+    run_git(None, &["clone", "--quiet", "--", url, &dest_str])?;
+    Repository::discover(dest)
+}
+
+/// Turns user input into something `git clone` accepts: adds `https://` to
+/// bare `host/owner/repo` input. Full URLs and scp-style SSH are kept as is.
+pub fn normalize_clone_url(input: &str) -> String {
+    let input = input.trim();
+    let looks_like_bare_host = !input.contains("://")
+        && !input.contains('@')
+        && input
+            .split('/')
+            .next()
+            .is_some_and(|host| host.contains('.'));
+    if looks_like_bare_host {
+        format!("https://{input}")
+    } else {
+        input.to_string()
+    }
+}
+
+/// The folder name `git clone` would use for `url`.
+pub fn repo_name_from_url(url: &str) -> Option<String> {
+    let last = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Runs `git`, optionally in `dir`, and returns stdout.
+///
+/// Prompts are disabled so a missing credential fails fast with an error
+/// instead of hanging on a terminal prompt nobody can see.
+fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = dir {
+        cmd.arg("-C").arg(dir);
+    }
+    let output = cmd
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::GitCommand {
+            command: args.join(" "),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_clone_urls() {
+        assert_eq!(
+            normalize_clone_url("github.com/curxxed-mc/switchboard"),
+            "https://github.com/curxxed-mc/switchboard"
+        );
+        assert_eq!(
+            normalize_clone_url(" https://codeberg.org/a/b.git "),
+            "https://codeberg.org/a/b.git"
+        );
+        assert_eq!(
+            normalize_clone_url("git@github.com:a/b.git"),
+            "git@github.com:a/b.git"
+        );
+    }
+
+    #[test]
+    fn parses_ls_remote() {
+        let out = "ref: refs/heads/main\tHEAD\nabc\tHEAD\nabc\trefs/heads/main\ndef\trefs/heads/Zeta\n123\trefs/heads/feature/x\n";
+        let b = parse_ls_remote(out);
+        assert_eq!(b.default_branch.as_deref(), Some("main"));
+        assert_eq!(b.branches, ["main", "feature/x", "Zeta"]);
+        assert_eq!(parse_ls_remote(""), RemoteBranches::default());
+    }
+
+    #[test]
+    fn repo_names() {
+        assert_eq!(
+            repo_name_from_url("https://github.com/curxxed-mc/switchboard").as_deref(),
+            Some("switchboard")
+        );
+        assert_eq!(
+            repo_name_from_url("git@gitlab.com:g/sub/app.git").as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            repo_name_from_url("https://codeberg.org/a/b.git/").as_deref(),
+            Some("b")
+        );
+        assert_eq!(repo_name_from_url(""), None);
     }
 }

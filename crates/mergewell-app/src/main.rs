@@ -1,204 +1,534 @@
 //! Mergewell: a lightweight Git client for GitHub, GitLab and Codeberg.
 
-use std::path::PathBuf;
+mod browser;
+mod local;
+mod remote;
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use std::path::{Path, PathBuf};
+
+use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Element, Fill, Font, Length, Task};
-use mergewell_core::{ChangeKind, FileChange, Repository};
-use mergewell_forge::RepoRef;
+use mergewell_core::{PullOutcome, Repository};
+use mergewell_forge::{FileContent, GitHubBrowser};
+
+use browser::{Browser, Tab};
+use local::LocalRepo;
+use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("Mergewell")
-        .window_size((900.0, 640.0))
+        .window_size((1000.0, 720.0))
         .run()
 }
 
+/// Where new clones go unless the user picks another folder.
+const DEFAULT_CLONE_DIR: &str = "~/Mergewell";
+
 struct App {
+    url_input: String,
+    clone_dir: String,
     path_input: String,
-    repo: Option<OpenRepo>,
+    view: View,
+    github: GitHubBrowser,
+    /// Label of the operation running in the background, if any.
+    busy: Option<&'static str>,
+    notice: Option<String>,
     error: Option<String>,
 }
 
-struct OpenRepo {
-    workdir: PathBuf,
-    branch: Option<String>,
-    forge: Option<RepoRef>,
-    remote_url: Option<String>,
-    changes: Vec<FileChange>,
+// One instance for the whole app, so variant size differences don't matter.
+#[allow(clippy::large_enum_variant)]
+enum View {
+    Empty,
+    Local(LocalRepo),
+    Remote(Box<RemoteRepo>),
 }
 
 #[derive(Debug, Clone)]
 enum Message {
+    UrlChanged(String),
+    CloneDirChanged(String),
     PathChanged(String),
+
+    Browse,
+    Browsed(Result<Box<RemoteRepo>, String>),
+    BranchSelected(String),
+    BranchLoaded(Result<BranchContent, String>),
+    TabSelected(Tab),
+    OpenDir(String),
+    OpenFile(String),
+    FileLoaded(String, Result<FileContent, String>),
+    CloseFile,
+    OpenWeb(String),
+
+    Clone,
+    CloneUrl(String),
+    Cloned(Result<PathBuf, String>),
+
     Open,
     Refresh,
+    Fetch,
+    Pull,
+    RemoteDone(Result<String, String>),
 }
 
 impl App {
-    fn boot() -> Self {
-        // Open the path given on the command line, or the current directory.
-        let start = std::env::args_os()
-            .nth(1)
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
-
+    fn boot() -> (Self, Task<Message>) {
         let mut app = Self {
-            path_input: start.display().to_string(),
-            repo: None,
+            url_input: String::new(),
+            clone_dir: DEFAULT_CLONE_DIR.to_string(),
+            path_input: String::new(),
+            view: View::Empty,
+            github: GitHubBrowser::from_env(),
+            busy: None,
+            notice: None,
             error: None,
         };
-        app.open(start, false);
-        app
+
+        // `mergewell <url>` browses it; `mergewell <path>` opens a local repo.
+        let task = match std::env::args().nth(1) {
+            Some(arg) if looks_like_url(&arg) => {
+                app.url_input = arg;
+                app.start_browse()
+            }
+            Some(arg) => {
+                app.open(PathBuf::from(arg), true);
+                Task::none()
+            }
+            None => Task::none(),
+        };
+        (app, task)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::PathChanged(value) => self.path_input = value,
-            Message::Open => self.open(PathBuf::from(expand_home(&self.path_input)), true),
-            Message::Refresh => {
-                if let Some(workdir) = self.repo.as_ref().map(|r| r.workdir.clone()) {
-                    self.open(workdir, true);
+            Message::UrlChanged(v) => self.url_input = v,
+            Message::CloneDirChanged(v) => self.clone_dir = v,
+            Message::PathChanged(v) => self.path_input = v,
+
+            Message::Browse => return self.start_browse(),
+            Message::Browsed(result) => {
+                self.busy = None;
+                match result {
+                    Ok(repo) => self.view = View::Remote(repo),
+                    Err(e) => self.error = Some(e),
                 }
+            }
+            Message::BranchSelected(branch) => {
+                if let View::Remote(repo) = &mut self.view
+                    && repo.select_branch(branch.clone())
+                    && let Some(forge) = repo.forge().cloned()
+                {
+                    let gh = self.github.clone();
+                    return Task::perform(
+                        in_background(move || remote::load_branch(&gh, &forge, &branch)),
+                        Message::BranchLoaded,
+                    );
+                }
+            }
+            Message::BranchLoaded(result) => match result {
+                Ok(content) => {
+                    if let View::Remote(repo) = &mut self.view {
+                        repo.branch_loaded(content);
+                    }
+                }
+                Err(e) => self.error = Some(e),
+            },
+            Message::TabSelected(tab) => match &mut self.view {
+                View::Local(repo) => repo.set_tab(tab),
+                View::Remote(repo) => repo.set_tab(tab),
+                View::Empty => {}
+            },
+            Message::OpenDir(dir) => {
+                if let Some(browser) = self.browser_mut() {
+                    browser.open_dir(dir);
+                }
+            }
+            Message::OpenFile(path) => match &mut self.view {
+                // On disk: read the file directly.
+                View::Local(repo) => repo.open_file(path),
+                // Browsing: download it from the forge.
+                View::Remote(repo) => {
+                    if let (Some(forge), Some(branch)) =
+                        (repo.forge().cloned(), repo.branch().map(str::to_string))
+                        && let Some(size) =
+                            repo.browser_mut().and_then(|b| b.start_file(path.clone()))
+                    {
+                        let gh = self.github.clone();
+                        return Task::perform(
+                            in_background(move || {
+                                let result = gh
+                                    .file(&forge.owner, &forge.name, &branch, &path, size)
+                                    .map_err(|e| e.to_string());
+                                (path, result)
+                            }),
+                            |(path, result)| Message::FileLoaded(path, result),
+                        );
+                    }
+                }
+                View::Empty => {}
+            },
+            Message::FileLoaded(path, result) => {
+                let failed = result.as_ref().err().cloned();
+                if let Some(browser) = self.browser_mut() {
+                    match result {
+                        Ok(content) => browser.file_loaded(&path, content),
+                        Err(_) => browser.close_file(),
+                    }
+                }
+                if failed.is_some() {
+                    self.error = failed;
+                }
+            }
+            Message::CloseFile => {
+                if let Some(browser) = self.browser_mut() {
+                    browser.close_file();
+                }
+            }
+            Message::OpenWeb(url) => {
+                if let Err(e) = std::process::Command::new("xdg-open").arg(&url).spawn() {
+                    self.error = Some(format!("Couldn't open a browser: {e}"));
+                }
+            }
+
+            Message::Clone => return self.start_clone(),
+            Message::CloneUrl(url) => {
+                self.url_input = url;
+                return self.start_clone();
+            }
+            Message::Cloned(result) => {
+                self.busy = None;
+                match result {
+                    Ok(path) => {
+                        self.open(path, true);
+                        self.notice = Some("Cloned to disk.".into());
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+
+            Message::Open => self.open(PathBuf::from(expand_home(&self.path_input)), true),
+            Message::Refresh => self.reload(),
+            Message::Fetch => {
+                return self.run_local("Fetching…", |repo| {
+                    repo.fetch()?;
+                    Ok("Fetched.".into())
+                });
+            }
+            Message::Pull => {
+                return self.run_local("Pulling…", |repo| {
+                    Ok(match repo.pull()? {
+                        PullOutcome::UpToDate => "Already up to date.".into(),
+                        PullOutcome::FastForwarded { commits: 1 } => "Pulled 1 commit.".into(),
+                        PullOutcome::FastForwarded { commits } => {
+                            format!("Pulled {commits} commits.")
+                        }
+                    })
+                });
+            }
+            Message::RemoteDone(result) => {
+                self.busy = None;
+                match result {
+                    Ok(msg) => self.notice = Some(msg),
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
             }
         }
         Task::none()
     }
 
-    /// Loads a repository. `report_errors` is false at startup so launching
-    /// outside a repo shows the empty state rather than an error.
+    fn clear_messages(&mut self) {
+        self.notice = None;
+        self.error = None;
+    }
+
+    /// The Files/Commits browser of whatever is open.
+    fn browser_mut(&mut self) -> Option<&mut Browser> {
+        match &mut self.view {
+            View::Local(repo) => Some(repo.browser_mut()),
+            View::Remote(repo) => repo.browser_mut(),
+            View::Empty => None,
+        }
+    }
+
+    /// Where `url` would be cloned to, if it's already there as a clone of
+    /// that same repository.
+    fn existing_clone(&self, url: &str) -> Option<PathBuf> {
+        let name = mergewell_core::repo_name_from_url(url)?;
+        let dest = PathBuf::from(expand_home(&self.clone_dir)).join(name);
+        let repo = Repository::discover(&dest).ok()?;
+        if repo.workdir() != dest {
+            return None; // dest is just a folder inside some other repo
+        }
+        let remote = repo.primary_remote()?;
+        same_repository(&remote.url, url).then_some(dest)
+    }
+
+    fn start_browse(&mut self) -> Task<Message> {
+        self.clear_messages();
+        let input = self.url_input.trim().to_string();
+        if input.is_empty() {
+            self.error = Some("Enter a repository URL to browse.".into());
+            return Task::none();
+        }
+
+        // Already cloned? Read it from disk instead of asking the forge.
+        let url = mergewell_core::normalize_clone_url(&input);
+        if let Some(dest) = self.existing_clone(&url) {
+            self.open(dest.clone(), true);
+            self.notice = Some(format!(
+                "Already on your drive at {}, so this is your local copy (nothing downloaded). Use Fetch to check GitHub for new commits.",
+                dest.display()
+            ));
+            return Task::none();
+        }
+        self.busy = Some("Loading repository…");
+        let gh = self.github.clone();
+        Task::perform(
+            in_background(move || RemoteRepo::load(&gh, &input).map(Box::new)),
+            Message::Browsed,
+        )
+    }
+
+    fn start_clone(&mut self) -> Task<Message> {
+        self.clear_messages();
+
+        let url = mergewell_core::normalize_clone_url(&self.url_input);
+        let Some(name) = mergewell_core::repo_name_from_url(&url) else {
+            self.error = Some("Enter a repository URL to clone.".into());
+            return Task::none();
+        };
+        let dest = PathBuf::from(expand_home(&self.clone_dir)).join(name);
+
+        if dest.exists() {
+            // Re-cloning something you already have: just open it.
+            if Repository::discover(&dest).is_ok_and(|r| r.workdir() == dest) {
+                self.open(dest.clone(), true);
+                self.notice = Some(format!(
+                    "Already on disk at {}; opened it instead.",
+                    dest.display()
+                ));
+            } else {
+                self.error = Some(format!(
+                    "{} already exists and isn't that repository.",
+                    dest.display()
+                ));
+            }
+            return Task::none();
+        }
+
+        self.busy = Some("Cloning…");
+        Task::perform(
+            in_background(move || {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                mergewell_core::clone_repository(&url, &dest)
+                    .map(|_| dest)
+                    .map_err(|e| e.to_string())
+            }),
+            Message::Cloned,
+        )
+    }
+
+    /// Runs a network operation on the open local repository off the UI thread.
+    fn run_local(
+        &mut self,
+        label: &'static str,
+        op: impl FnOnce(&Repository) -> mergewell_core::Result<String> + Send + 'static,
+    ) -> Task<Message> {
+        let View::Local(local) = &self.view else {
+            return Task::none();
+        };
+        let workdir = local.workdir.clone();
+        self.busy = Some(label);
+        self.clear_messages();
+        Task::perform(
+            in_background(move || {
+                let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                op(&repo).map_err(|e| e.to_string())
+            }),
+            Message::RemoteDone,
+        )
+    }
+
     fn open(&mut self, path: PathBuf, report_errors: bool) {
-        match load(&path) {
+        match LocalRepo::load(&path) {
             Ok(repo) => {
                 self.path_input = repo.workdir.display().to_string();
-                self.repo = Some(repo);
-                self.error = None;
+                self.view = View::Local(repo);
+                self.clear_messages();
             }
-            Err(e) => {
-                if report_errors {
-                    self.error = Some(e.to_string());
-                }
+            Err(e) if report_errors => self.error = Some(e.to_string()),
+            Err(_) => {}
+        }
+    }
+
+    fn reload(&mut self) {
+        if let View::Local(local) = &self.view {
+            match local.reloaded() {
+                Ok(repo) => self.view = View::Local(repo),
+                Err(e) => self.error = Some(e.to_string()),
             }
         }
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let idle = self.busy.is_none();
+        let has_url = !self.url_input.trim().is_empty();
+
+        let url_bar = row![
+            text_input(
+                "Repository URL, e.g. github.com/owner/repo",
+                &self.url_input
+            )
+            .on_input(Message::UrlChanged)
+            .on_submit_maybe((idle && has_url).then_some(Message::Browse))
+            .padding(8),
+            button("Browse")
+                .on_press_maybe((idle && has_url).then_some(Message::Browse))
+                .padding([8, 16]),
+            button("Clone")
+                .style(button::secondary)
+                .on_press_maybe((idle && has_url).then_some(Message::Clone))
+                .padding([8, 16]),
+            text("into").size(14),
+            text_input("Folder", &self.clone_dir)
+                .on_input(Message::CloneDirChanged)
+                .padding(8)
+                .width(Length::Fixed(160.0)),
+        ]
+        .spacing(8)
+        .align_y(iced::Center);
+
         let open_bar = row![
-            text_input("Path to a Git repository", &self.path_input)
+            text_input("…or open a repository already on disk", &self.path_input)
                 .on_input(Message::PathChanged)
                 .on_submit(Message::Open)
                 .padding(8),
-            button("Open").on_press(Message::Open).padding([8, 16]),
+            button("Open")
+                .style(button::secondary)
+                .on_press(Message::Open)
+                .padding([8, 16]),
             button("Refresh")
-                .on_press_maybe(self.repo.as_ref().map(|_| Message::Refresh))
+                .style(button::secondary)
+                .on_press_maybe(matches!(self.view, View::Local(_)).then_some(Message::Refresh))
                 .padding([8, 16]),
         ]
         .spacing(8);
 
-        let mut content = column![open_bar].spacing(16).padding(16);
+        let mut content = column![url_bar, open_bar].spacing(10).padding(16);
 
+        if let Some(label) = self.busy {
+            content = content.push(text(label).style(text::primary));
+        }
+        if let Some(notice) = &self.notice {
+            content = content.push(text(notice).style(text::success));
+        }
         if let Some(error) = &self.error {
             content = content.push(text(error).style(text::danger));
         }
 
-        content = content.push(match &self.repo {
-            Some(repo) => repo_view(repo),
-            None => container(text("Open a repository to see its changes.").size(16))
-                .center(Fill)
-                .into(),
+        content = content.push(match &self.view {
+            View::Local(repo) => repo.view(idle),
+            View::Remote(repo) => repo.view(idle),
+            View::Empty => container(
+                column![
+                    text("Paste a repository URL and press Browse to look around without downloading it.")
+                        .size(16),
+                    text("Clone puts a copy on your drive so you can pull, edit and commit.").size(14),
+                ]
+                .spacing(6)
+                .align_x(iced::Center),
+            )
+            .center(Fill)
+            .into(),
         });
 
         content.into()
     }
 }
 
-fn load(path: &std::path::Path) -> mergewell_core::Result<OpenRepo> {
-    let repo = Repository::discover(path)?;
-    let remote_url = repo.primary_remote().map(|r| r.url);
-    Ok(OpenRepo {
-        workdir: repo.workdir().to_path_buf(),
-        branch: repo.current_branch(),
-        forge: remote_url.as_deref().and_then(mergewell_forge::detect),
-        remote_url,
-        changes: repo.status()?,
-    })
-}
-
-fn repo_view(repo: &OpenRepo) -> Element<'_, Message> {
-    let name = repo
-        .workdir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| repo.workdir.display().to_string());
-
-    let branch = repo.branch.as_deref().unwrap_or("detached HEAD");
-
-    let forge_line = match (&repo.forge, &repo.remote_url) {
-        (Some(f), _) => format!("{} · {} ({})", f.kind, f.full_name(), f.host),
-        (None, Some(url)) => format!("Remote: {url} (unrecognised host)"),
-        (None, None) => "No remote".to_string(),
-    };
-
-    let header = column![
-        text(name).size(24).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        }),
-        text(format!("Branch: {branch}")).size(14),
-        text(forge_line).size(14),
-    ]
-    .spacing(4);
-
-    let changes: Element<'_, Message> = if repo.changes.is_empty() {
-        text("No changes. Working tree is clean.").into()
-    } else {
-        let rows = repo.changes.iter().map(|change| {
-            let kind = change.display_kind();
-            let staged = if change.staged.is_some() && kind != ChangeKind::Conflicted {
-                "staged"
-            } else {
-                ""
-            };
-            let path = match &change.original_path {
-                Some(orig) => format!("{orig} → {}", change.path),
-                None => change.path.clone(),
-            };
-            row![
-                text(kind.label())
-                    .width(Length::Fixed(110.0))
-                    .style(kind_style(kind)),
-                text(staged).width(Length::Fixed(60.0)).size(12),
-                text(path),
-            ]
-            .spacing(8)
-            .into()
-        });
-        scrollable(column(rows).spacing(6)).height(Fill).into()
-    };
-
-    column![
-        header,
-        text(format!("{} changed file(s)", repo.changes.len())).size(16),
-        changes,
-    ]
-    .spacing(12)
-    .into()
-}
-
-fn kind_style(kind: ChangeKind) -> fn(&iced::Theme) -> text::Style {
-    match kind {
-        ChangeKind::Added | ChangeKind::Untracked => text::success,
-        ChangeKind::Deleted | ChangeKind::Conflicted => text::danger,
-        _ => text::default,
+pub(crate) fn bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
     }
 }
 
+/// Runs blocking work (Git subprocesses, HTTP) on a thread and resolves when done.
+fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    async move { rx.await.expect("background task panicked") }
+}
+
+/// Whether two remote URLs point at the same repository, ignoring the
+/// protocol (https vs SSH), letter case and a trailing `.git`.
+fn same_repository(a: &str, b: &str) -> bool {
+    match (mergewell_forge::detect(a), mergewell_forge::detect(b)) {
+        (Some(x), Some(y)) => {
+            x.host == y.host && x.full_name().eq_ignore_ascii_case(&y.full_name())
+        }
+        _ => {
+            let clean = |u: &str| {
+                let u = u.trim().trim_end_matches('/');
+                u.strip_suffix(".git").unwrap_or(u).to_ascii_lowercase()
+            };
+            clean(a) == clean(b)
+        }
+    }
+}
+
+fn looks_like_url(arg: &str) -> bool {
+    arg.contains("://")
+        || arg.starts_with("git@")
+        || (!Path::new(arg).exists() && arg.contains('.') && arg.contains('/'))
+}
+
 fn expand_home(input: &str) -> String {
+    let input = input.trim();
     match (input.strip_prefix('~'), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
             format!("{}{rest}", home.to_string_lossy())
         }
         _ => input.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_repository;
+
+    #[test]
+    fn matches_same_repo_across_url_styles() {
+        let https = "https://github.com/curxxed-mc/switchboard";
+        assert!(same_repository(
+            https,
+            "https://github.com/curxxed-mc/switchboard.git"
+        ));
+        assert!(same_repository(
+            https,
+            "git@github.com:curxxed-mc/switchboard.git"
+        ));
+        assert!(same_repository(
+            https,
+            "https://github.com/Curxxed-MC/Switchboard/"
+        ));
+        assert!(!same_repository(
+            https,
+            "https://github.com/someone-else/switchboard"
+        ));
+        assert!(!same_repository(
+            https,
+            "https://codeberg.org/curxxed-mc/switchboard"
+        ));
+        assert!(same_repository("/srv/git/thing.git", "/srv/git/thing"));
     }
 }

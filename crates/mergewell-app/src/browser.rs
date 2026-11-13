@@ -1,0 +1,256 @@
+//! The Files and Commits views, shared by repos on disk and repos browsed
+//! on a forge. Where the data comes from is up to the caller.
+
+use iced::widget::{button, column, container, row, scrollable, text};
+use iced::{Element, Fill, Font, Length};
+use mergewell_forge::{CommitSummary, EntryKind, FileContent, Tree};
+
+use crate::{Message, bold};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// Uncommitted changes (local repos only).
+    Changes,
+    Files,
+    Commits,
+}
+
+#[derive(Debug, Clone)]
+pub struct Browser {
+    tree: Tree,
+    commits: Vec<CommitSummary>,
+    readme: Option<String>,
+    dir: String,
+    /// The open file and its content once loaded.
+    file: Option<(String, Option<FileContent>)>,
+}
+
+impl Browser {
+    pub fn new(tree: Tree, commits: Vec<CommitSummary>, readme: Option<String>) -> Self {
+        Self {
+            tree,
+            commits,
+            readme,
+            dir: String::new(),
+            file: None,
+        }
+    }
+
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    pub fn open_dir(&mut self, dir: String) {
+        self.dir = dir;
+        self.file = None;
+    }
+
+    /// Marks `path` as open (loading) and returns its size from the tree.
+    pub fn start_file(&mut self, path: String) -> Option<Option<u64>> {
+        let size = self.tree.get(&path)?.size;
+        self.file = Some((path, None));
+        Some(size)
+    }
+
+    pub fn file_loaded(&mut self, path: &str, content: FileContent) {
+        if let Some((open, slot)) = &mut self.file
+            && open == path
+        {
+            *slot = Some(content);
+        }
+    }
+
+    pub fn close_file(&mut self) {
+        self.file = None;
+    }
+
+    /// Keeps the folder and open file from `old` when they still exist,
+    /// so a refresh doesn't throw away where the user was.
+    pub fn keep_position(&mut self, old: &Browser) {
+        if old.dir.is_empty() || self.tree.get(&old.dir).is_some() {
+            self.dir = old.dir.clone();
+        }
+    }
+
+    pub fn files_view(&self) -> Element<'_, Message> {
+        let crumbs = breadcrumbs(&self.dir, self.file.as_ref().map(|(p, _)| p.as_str()));
+
+        if let Some((_, file)) = &self.file {
+            let body: Element<'_, Message> = match file {
+                None => text("Loading file…").into(),
+                Some(FileContent::Text(t)) => {
+                    scrollable(container(text(t).font(Font::MONOSPACE).size(13)).padding(8))
+                        .height(Fill)
+                        .width(Fill)
+                        .into()
+                }
+                Some(FileContent::Binary) => text("Binary file, not shown.").into(),
+                Some(FileContent::TooLarge(n)) => {
+                    text(format!("Too large to preview ({}).", human_size(*n))).into()
+                }
+            };
+            return column![
+                row![
+                    button("← Back")
+                        .on_press(Message::CloseFile)
+                        .padding([4, 10]),
+                    crumbs
+                ]
+                .spacing(10)
+                .align_y(iced::Center),
+                body
+            ]
+            .spacing(10)
+            .into();
+        }
+
+        let mut list = column![].spacing(2);
+        if !self.dir.is_empty() {
+            let parent = self.dir.rsplit_once('/').map_or("", |(p, _)| p).to_string();
+            list = list.push(entry_button("..", "", Message::OpenDir(parent)));
+        }
+        for e in self.tree.children(&self.dir) {
+            let (label, size, msg) = match e.kind {
+                EntryKind::Dir => (
+                    format!("{}/", e.name()),
+                    String::new(),
+                    Message::OpenDir(e.path.clone()),
+                ),
+                EntryKind::File => (
+                    e.name().to_string(),
+                    e.size.map(human_size).unwrap_or_default(),
+                    Message::OpenFile(e.path.clone()),
+                ),
+                EntryKind::Submodule => {
+                    list = list.push(
+                        row![text(format!("{} (submodule)", e.name())).size(14)].padding([4, 8]),
+                    );
+                    continue;
+                }
+            };
+            list = list.push(entry_button(label, size, msg));
+        }
+
+        let mut col = column![crumbs, list].spacing(10);
+        if self.tree.truncated {
+            col = col.push(
+                text("This repository is very large; some files aren't listed.")
+                    .size(12)
+                    .style(text::warning),
+            );
+        }
+        if self.dir.is_empty()
+            && let Some(readme) = &self.readme
+        {
+            col = col.push(text("README").size(16).font(bold())).push(
+                container(text(readme).font(Font::MONOSPACE).size(13))
+                    .padding(12)
+                    .style(container::rounded_box)
+                    .width(Fill),
+            );
+        }
+        scrollable(col).height(Fill).into()
+    }
+
+    pub fn commits_view(&self) -> Element<'_, Message> {
+        if self.commits.is_empty() {
+            return text("No commits yet.").into();
+        }
+        let rows = self.commits.iter().map(|c| {
+            row![
+                text(c.sha.get(..7).unwrap_or(&c.sha).to_string())
+                    .font(Font::MONOSPACE)
+                    .size(13)
+                    .width(Length::Fixed(70.0)),
+                text(&c.summary).size(14).width(Fill),
+                text(&c.author)
+                    .size(13)
+                    .style(text::secondary)
+                    .width(Length::Fixed(140.0)),
+                text(&c.date)
+                    .size(13)
+                    .style(text::secondary)
+                    .width(Length::Fixed(90.0)),
+            ]
+            .spacing(10)
+            .padding([4, 8])
+            .into()
+        });
+        scrollable(column(rows).spacing(2)).height(Fill).into()
+    }
+}
+
+/// A Files / Commits (/ Changes) tab button.
+pub fn tab_button<'a>(
+    label: impl text::IntoFragment<'a>,
+    tab: Tab,
+    active: Tab,
+) -> Element<'a, Message> {
+    button(text(label))
+        .style(if tab == active {
+            button::primary
+        } else {
+            button::secondary
+        })
+        .on_press(Message::TabSelected(tab))
+        .padding([6, 14])
+        .into()
+}
+
+fn entry_button<'a>(
+    label: impl text::IntoFragment<'a>,
+    size: impl text::IntoFragment<'a>,
+    msg: Message,
+) -> Element<'a, Message> {
+    button(
+        row![
+            text(label).size(14).width(Fill),
+            text(size).size(12).style(text::secondary),
+        ]
+        .align_y(iced::Center),
+    )
+    .style(button::text)
+    .width(Fill)
+    .padding([4, 8])
+    .on_press(msg)
+    .into()
+}
+
+fn breadcrumbs<'a>(dir: &str, file: Option<&str>) -> Element<'a, Message> {
+    let mut crumbs = row![
+        button(text("root").size(14))
+            .style(button::text)
+            .padding([2, 6])
+            .on_press(Message::OpenDir(String::new()))
+    ]
+    .spacing(2)
+    .align_y(iced::Center);
+    let mut acc = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        crumbs = crumbs.push(text("/").size(14)).push(
+            button(text(part.to_string()).size(14))
+                .style(button::text)
+                .padding([2, 6])
+                .on_press(Message::OpenDir(acc.clone())),
+        );
+    }
+    if let Some(file) = file {
+        let name = file.rsplit('/').next().unwrap_or(file).to_string();
+        crumbs = crumbs
+            .push(text("/").size(14))
+            .push(text(name).size(14).font(bold()));
+    }
+    crumbs.into()
+}
+
+pub fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}

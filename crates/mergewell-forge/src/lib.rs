@@ -3,8 +3,12 @@
 //! Every forge implements [`Forge`]. Codeberg runs Forgejo, so one Forgejo
 //! implementation covers Codeberg, Gitea and self-hosted Forgejo.
 
+pub mod browse;
+pub mod github;
 mod remote;
 
+pub use browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+pub use github::GitHubBrowser;
 pub use remote::{RepoRef, detect};
 
 use std::fmt;
@@ -35,6 +39,10 @@ pub enum ForgeError {
     NotSignedIn(String),
     #[error("request to {host} failed: {message}")]
     Request { host: String, message: String },
+    #[error("{host} rate limit reached{}", if *signed_in { "" } else { "; signing in (or setting GITHUB_TOKEN) raises it" })]
+    RateLimited { host: String, signed_in: bool },
+    #[error("repository not found on {host}{}", if *signed_in { "" } else { " (if it's private, you need to sign in)" })]
+    NotFound { host: String, signed_in: bool },
 }
 
 /// A repository as listed by a forge's API.

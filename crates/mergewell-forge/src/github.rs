@@ -1,0 +1,323 @@
+//! Read-only browsing of GitHub repositories over the REST API, without cloning.
+//!
+//! Opening a repo costs three API requests (repo info, recursive tree,
+//! commits). File contents come from `raw.githubusercontent.com`, which
+//! doesn't count against the API rate limit.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use ureq::Agent;
+
+use crate::ForgeError;
+use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+
+const API: &str = "https://api.github.com";
+const RAW: &str = "https://raw.githubusercontent.com";
+const HOST: &str = "github.com";
+/// Files larger than this aren't shown inline.
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+
+/// A blocking GitHub client for browsing. Call it off the UI thread.
+#[derive(Clone)]
+pub struct GitHubBrowser {
+    agent: Agent,
+    token: Option<String>,
+}
+
+impl GitHubBrowser {
+    /// `token` raises the rate limit from 60 to 5,000 requests an hour and
+    /// allows private repos.
+    pub fn new(token: Option<String>) -> Self {
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .user_agent(concat!("mergewell/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Self { agent, token }
+    }
+
+    /// Finds a token without a sign-in flow: `GITHUB_TOKEN`, then the
+    /// GitHub CLI's login (`gh auth token`) if `gh` is installed.
+    /// Stopgap until Mergewell has its own sign-in.
+    pub fn from_env() -> Self {
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(gh_cli_token);
+        Self::new(token)
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn repo(&self, owner: &str, name: &str) -> Result<RepoInfo, ForgeError> {
+        let r: ApiRepo = self.get_json(&format!("{API}/repos/{owner}/{name}"))?;
+        Ok(RepoInfo {
+            full_name: r.full_name,
+            description: r.description.filter(|d| !d.trim().is_empty()),
+            default_branch: r.default_branch,
+            stars: r.stargazers_count,
+            private: r.private,
+            web_url: r.html_url,
+        })
+    }
+
+    /// The latest commits on `branch`, newest first.
+    pub fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+    ) -> Result<Vec<CommitSummary>, ForgeError> {
+        let url = format!(
+            "{API}/repos/{owner}/{name}/commits?sha={}&per_page=50",
+            encode_path(branch)
+        );
+        let commits: Vec<ApiCommit> = self.get_json(&url)?;
+        Ok(commits
+            .into_iter()
+            .map(|c| CommitSummary {
+                summary: c
+                    .commit
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+                date: c
+                    .commit
+                    .author
+                    .date
+                    .get(..10)
+                    .unwrap_or_default()
+                    .to_string(),
+                sha: c.sha,
+            })
+            .collect())
+    }
+
+    /// Every file and folder on `branch`, in one request.
+    pub fn tree(&self, owner: &str, name: &str, branch: &str) -> Result<Tree, ForgeError> {
+        let url = format!(
+            "{API}/repos/{owner}/{name}/git/trees/{}?recursive=1",
+            encode_path(branch)
+        );
+        let t: ApiTree = self.get_json(&url)?;
+        let entries = t
+            .tree
+            .into_iter()
+            .filter_map(|e| {
+                let kind = match e.kind.as_str() {
+                    "blob" => EntryKind::File,
+                    "tree" => EntryKind::Dir,
+                    "commit" => EntryKind::Submodule,
+                    _ => return None,
+                };
+                Some(TreeEntry {
+                    path: e.path,
+                    kind,
+                    size: e.size,
+                })
+            })
+            .collect();
+        Ok(Tree::new(entries, t.truncated))
+    }
+
+    /// A file's contents. `size` (from the tree) skips the download for big files.
+    pub fn file(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        path: &str,
+        size: Option<u64>,
+    ) -> Result<FileContent, ForgeError> {
+        if size.is_some_and(|s| s > MAX_FILE_BYTES) {
+            return Ok(FileContent::TooLarge(size.unwrap_or_default()));
+        }
+        let url = format!(
+            "{RAW}/{owner}/{name}/{}/{}",
+            encode_path(branch),
+            encode_path(path)
+        );
+        let mut resp = self.send(&url)?;
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| request_error(e.to_string()))?;
+        Ok(FileContent::from_bytes(bytes, MAX_FILE_BYTES))
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ForgeError> {
+        self.send(url)?
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_json()
+            .map_err(|e| request_error(format!("unexpected response: {e}")))
+    }
+
+    fn send(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, ForgeError> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        let resp = req.call().map_err(|e| request_error(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(resp);
+        }
+        let rate_limited = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0");
+        Err(match status {
+            403 | 429 if rate_limited => ForgeError::RateLimited {
+                host: HOST.into(),
+                signed_in: self.token.is_some(),
+            },
+            404 => ForgeError::NotFound {
+                host: HOST.into(),
+                signed_in: self.token.is_some(),
+            },
+            409 => request_error("the repository is empty".into()),
+            other => request_error(format!("HTTP {other}")),
+        })
+    }
+}
+
+fn gh_cli_token() -> Option<String> {
+    let out = std::process::Command::new("gh")
+        .args(["auth", "token", "--hostname", HOST])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !token.is_empty()).then_some(token)
+}
+
+fn request_error(message: String) -> ForgeError {
+    ForgeError::Request {
+        host: HOST.into(),
+        message,
+    }
+}
+
+/// Percent-encodes each `/`-separated segment of a path for use in a URL.
+pub(crate) fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct ApiRepo {
+    full_name: String,
+    description: Option<String>,
+    default_branch: String,
+    stargazers_count: u64,
+    private: bool,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiCommit {
+    sha: String,
+    commit: ApiCommitDetail,
+    author: Option<ApiUser>,
+}
+
+#[derive(Deserialize)]
+struct ApiCommitDetail {
+    message: String,
+    author: ApiGitAuthor,
+}
+
+#[derive(Deserialize)]
+struct ApiGitAuthor {
+    name: String,
+    date: String,
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct ApiTree {
+    tree: Vec<ApiTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct ApiTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_paths() {
+        assert_eq!(encode_path("src/main.rs"), "src/main.rs");
+        assert_eq!(encode_path("docs/my file#1.md"), "docs/my%20file%231.md");
+        assert_eq!(encode_path("feature/ü"), "feature/%C3%BC");
+    }
+
+    /// Hits the real API (3–4 requests). `cargo test -p mergewell-forge -- --ignored`
+    #[test]
+    #[ignore]
+    fn browses_switchboard() {
+        let gh = GitHubBrowser::from_env();
+        let info = gh.repo("curxxed-mc", "switchboard").unwrap();
+        assert_eq!(info.full_name, "curxxed-mc/switchboard");
+        let tree = gh
+            .tree("curxxed-mc", "switchboard", &info.default_branch)
+            .unwrap();
+        assert!(!tree.children("").is_empty());
+        let commits = gh
+            .commits("curxxed-mc", "switchboard", &info.default_branch)
+            .unwrap();
+        assert!(!commits.is_empty());
+        let readme = tree.readme().expect("switchboard has a README");
+        let content = gh
+            .file(
+                "curxxed-mc",
+                "switchboard",
+                &info.default_branch,
+                &readme.path,
+                readme.size,
+            )
+            .unwrap();
+        assert!(matches!(content, FileContent::Text(t) if !t.is_empty()));
+        assert!(matches!(
+            gh.repo("curxxed-mc", "definitely-not-a-repo-xyz"),
+            Err(ForgeError::NotFound { .. })
+        ));
+    }
+}

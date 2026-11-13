@@ -6,4 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+ureq = { version = "3.5.2", features = ["json"] }

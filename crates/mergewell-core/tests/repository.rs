@@ -71,6 +71,17 @@ fn reads_branch_remote_and_status() {
     assert_eq!(remote.name, "origin");
     assert_eq!(remote.url, "git@codeberg.org:me/repo.git");
 
+    let files = repo.list_files().unwrap();
+    assert_eq!(files, ["src/new.rs", "staged.txt", "tracked.txt"]);
+    let log = repo.log(10).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].summary.as_str(), log[0].author.as_str()),
+        ("init", "Test")
+    );
+    assert_eq!(log[0].sha.len(), 40);
+    assert_eq!(log[0].date.len(), 10);
+
     let mut changes = repo.status().unwrap();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     let summary: Vec<_> = changes
@@ -106,4 +117,106 @@ fn errors_outside_a_repository() {
     }
     assert!(Repository::discover(&dir).is_err());
     let _ = std::fs::remove_dir(&dir);
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed in {}", dir.display());
+}
+
+#[test]
+fn clone_fetch_and_pull_from_a_remote() {
+    use mergewell_core::{PullOutcome, clone_repository};
+
+    // A "remote" with one commit.
+    let origin = TempRepo::new("origin");
+    origin.write("README.md", "v1\n");
+    origin.git(&["add", "."]);
+    origin.git(&["commit", "-q", "-m", "v1"]);
+
+    // Clone it the way the app does.
+    let base = std::env::temp_dir().join(format!("mergewell-test-clones-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dest = base.join("local");
+    let origin_url = origin.path().to_string_lossy().to_string();
+    let local = clone_repository(&origin_url, &dest).unwrap();
+    assert_eq!(local.current_branch().as_deref(), Some("main"));
+
+    let up = local.upstream_status().unwrap();
+    assert_eq!(
+        (up.upstream.as_str(), up.ahead, up.behind),
+        ("origin/main", 0, 0)
+    );
+    assert_eq!(local.pull().unwrap(), PullOutcome::UpToDate);
+
+    // Two new commits land on the remote.
+    for v in ["v2", "v3"] {
+        origin.write("README.md", &format!("{v}\n"));
+        origin.git(&["commit", "-q", "-am", v]);
+    }
+
+    // Fetch sees them without touching the working tree.
+    local.fetch().unwrap();
+    let up = local.upstream_status().unwrap();
+    assert_eq!((up.ahead, up.behind), (0, 2));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("README.md")).unwrap(),
+        "v1\n"
+    );
+
+    // Pull fast-forwards.
+    assert_eq!(
+        local.pull().unwrap(),
+        PullOutcome::FastForwarded { commits: 2 }
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("README.md")).unwrap(),
+        "v3\n"
+    );
+    assert_eq!(local.upstream_status().unwrap().behind, 0);
+
+    // A local commit shows as ahead.
+    git_in(&dest, &["config", "user.name", "Test"]);
+    git_in(&dest, &["config", "user.email", "test@example.com"]);
+    git_in(&dest, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dest.join("local.txt"), "x\n").unwrap();
+    git_in(&dest, &["add", "."]);
+    git_in(&dest, &["commit", "-q", "-m", "local"]);
+    assert_eq!(local.upstream_status().unwrap().ahead, 1);
+
+    // Diverged history: pull refuses instead of merging.
+    origin.write("README.md", "v4\n");
+    origin.git(&["commit", "-q", "-am", "v4"]);
+    assert!(local.pull().is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Clones the real public switchboard repo from GitHub. Needs network:
+/// `cargo test -p mergewell-core -- --ignored`
+#[test]
+#[ignore]
+fn clone_and_pull_public_github_repo() {
+    use mergewell_core::{PullOutcome, clone_repository, normalize_clone_url, repo_name_from_url};
+
+    let url = normalize_clone_url("github.com/curxxed-mc/switchboard");
+    let base = std::env::temp_dir().join(format!("mergewell-test-gh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dest = base.join(repo_name_from_url(&url).unwrap());
+
+    let repo = clone_repository(&url, &dest).unwrap();
+    let up = repo.upstream_status().unwrap();
+    assert_eq!((up.ahead, up.behind), (0, 0));
+    repo.fetch().unwrap();
+    assert_eq!(repo.pull().unwrap(), PullOutcome::UpToDate);
+    assert!(repo.status().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
 }
