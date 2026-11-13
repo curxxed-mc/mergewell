@@ -88,6 +88,10 @@ impl Tree {
         Self::new(entries, false)
     }
 
+    pub fn entries(&self) -> &[TreeEntry] {
+        &self.entries
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

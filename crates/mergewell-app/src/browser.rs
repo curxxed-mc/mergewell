@@ -3,9 +3,10 @@
 
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Font, Length};
-use mergewell_forge::{CommitSummary, EntryKind, FileContent, Tree};
+use mergewell_forge::{CommitSummary, EntryKind, FileContent, LanguageShare, Tree};
 
 use crate::commit::CommitView;
+use crate::highlight;
 use crate::{Message, bold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,13 +25,24 @@ pub struct Browser {
     dir: String,
     /// The open file and its content once loaded.
     file: Option<(String, Option<FileContent>)>,
+    /// Syntax-coloured lines of the open file, if its language is known.
+    file_lines: Option<Vec<highlight::Line>>,
+    readme_lines: Option<Vec<highlight::Line>>,
+    languages: Vec<LanguageShare>,
     /// The commit opened from the Commits tab.
     commit: Option<CommitView>,
 }
 
 impl Browser {
     pub fn new(tree: Tree, commits: Vec<CommitSummary>, readme: Option<String>) -> Self {
+        let readme_lines = readme.as_deref().and_then(|r| {
+            let path = tree.readme().map_or("README.md", |e| e.path.as_str());
+            highlight::file(path, r)
+        });
         Self {
+            file_lines: None,
+            readme_lines,
+            languages: mergewell_forge::languages::breakdown(&tree),
             tree,
             commits,
             readme,
@@ -74,12 +86,14 @@ impl Browser {
     pub fn open_dir(&mut self, dir: String) {
         self.dir = dir;
         self.file = None;
+        self.file_lines = None;
     }
 
     /// Marks `path` as open (loading) and returns its size from the tree.
     pub fn start_file(&mut self, path: String) -> Option<Option<u64>> {
         let size = self.tree.get(&path)?.size;
         self.file = Some((path, None));
+        self.file_lines = None;
         Some(size)
     }
 
@@ -87,6 +101,10 @@ impl Browser {
         if let Some((open, slot)) = &mut self.file
             && open == path
         {
+            self.file_lines = match &content {
+                FileContent::Text(t) => highlight::file(path, t),
+                _ => None,
+            };
             *slot = Some(content);
         }
     }
@@ -104,6 +122,45 @@ impl Browser {
         self.commit = old.commit.clone();
     }
 
+    /// GitHub-style language bar with a legend; empty if there's no code.
+    pub fn languages_view(&self) -> Element<'_, Message> {
+        if self.languages.is_empty() {
+            return column![].into();
+        }
+        let color =
+            |rgb: u32| iced::Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+        let bar = row(self.languages.iter().map(|l| {
+            let c = color(l.color);
+            container(column![])
+                .height(8)
+                .width(Length::FillPortion(
+                    ((l.percent * 10.0).round() as u16).max(1),
+                ))
+                .style(move |_| container::Style {
+                    background: Some(c.into()),
+                    ..container::Style::default()
+                })
+                .into()
+        }))
+        .spacing(2)
+        .width(Fill);
+        let legend = row(self.languages.iter().map(|l| {
+            row![
+                text("●").size(13).color(color(l.color)),
+                text(l.name).size(13),
+                text(format!("{:.1}%", l.percent))
+                    .size(12)
+                    .style(text::secondary),
+            ]
+            .spacing(4)
+            .align_y(iced::Center)
+            .into()
+        }))
+        .spacing(16)
+        .wrap();
+        column![bar, legend].spacing(6).into()
+    }
+
     pub fn files_view(&self) -> Element<'_, Message> {
         let crumbs = breadcrumbs(&self.dir, self.file.as_ref().map(|(p, _)| p.as_str()));
 
@@ -111,7 +168,15 @@ impl Browser {
             let body: Element<'_, Message> = match file {
                 None => text("Loading file…").into(),
                 Some(FileContent::Text(t)) => {
-                    scrollable(container(text(t).font(Font::MONOSPACE).size(13)).padding(8))
+                    let body: Element<'_, Message> = match &self.file_lines {
+                        Some(lines) => highlight::block(lines),
+                        None => text(t)
+                            .font(Font::MONOSPACE)
+                            .size(13)
+                            .color(highlight::default_color())
+                            .into(),
+                    };
+                    scrollable(container(body).padding(8))
                         .height(Fill)
                         .width(Fill)
                         .into()
@@ -174,8 +239,16 @@ impl Browser {
         if self.dir.is_empty()
             && let Some(readme) = &self.readme
         {
+            let body: Element<'_, Message> = match &self.readme_lines {
+                Some(lines) => highlight::block(lines),
+                None => text(readme)
+                    .font(Font::MONOSPACE)
+                    .size(13)
+                    .color(highlight::default_color())
+                    .into(),
+            };
             col = col.push(text("README").size(16).font(bold())).push(
-                container(text(readme).font(Font::MONOSPACE).size(13))
+                container(body)
                     .padding(12)
                     .style(container::rounded_box)
                     .width(Fill),

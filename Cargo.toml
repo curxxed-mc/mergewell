@@ -7,3 +7,8 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/curxxed-mc/mergewell"
+
+# Optimise dependencies in dev builds: syntax highlighting and rendering are
+# far too slow unoptimised. Our own crates stay fast to compile.
+[profile.dev.package."*"]
+opt-level = 2

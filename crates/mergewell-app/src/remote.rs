@@ -177,7 +177,13 @@ impl RemoteRepo {
             }
         };
 
-        column![header, controls, body].spacing(14).into()
+        let languages: Element<'_, Message> = match &self.content {
+            Some(c) => c.browser.languages_view(),
+            None => column![].into(),
+        };
+        column![header, languages, controls, body]
+            .spacing(14)
+            .into()
     }
 }
 

@@ -5,10 +5,12 @@
 
 pub mod browse;
 pub mod github;
+pub mod languages;
 mod remote;
 
 pub use browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
 pub use github::GitHubBrowser;
+pub use languages::LanguageShare;
 pub use remote::{RepoRef, detect};
 
 use std::fmt;

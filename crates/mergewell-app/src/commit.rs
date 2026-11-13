@@ -4,6 +4,7 @@ use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Color, Element, Fill, Font, Length};
 use mergewell_core::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
 
+use crate::highlight;
 use crate::{Message, bold};
 
 /// Lines rendered per file before cutting off, to keep huge diffs responsive.
@@ -16,6 +17,8 @@ pub struct CommitView {
     detail: Option<CommitDetail>,
     /// Parsed diff lines per file, computed once on load.
     lines: Vec<Vec<DiffLine>>,
+    /// Syntax colours per file, filled in when a file is first shown.
+    colored: Vec<Option<Option<Vec<highlight::Line>>>>,
     selected: usize,
 }
 
@@ -25,18 +28,27 @@ impl CommitView {
             sha,
             detail: None,
             lines: Vec::new(),
+            colored: Vec::new(),
             selected: 0,
         }
     }
 
     pub fn set_detail(&mut self, detail: CommitDetail) {
         self.lines = detail.files.iter().map(FileDiff::lines).collect();
+        self.colored = vec![None; detail.files.len()];
         self.detail = Some(detail);
-        self.selected = 0;
+        self.select(0);
     }
 
     pub fn select(&mut self, index: usize) {
         self.selected = index;
+        // Highlight lazily: big commits only pay for the files you open.
+        if let (Some(detail), Some(slot)) = (&self.detail, self.colored.get_mut(index))
+            && slot.is_none()
+            && let (Some(file), Some(lines)) = (detail.files.get(index), self.lines.get(index))
+        {
+            *slot = Some(highlight::diff(&file.path, lines));
+        }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -136,7 +148,14 @@ impl CommitView {
             detail.files.get(self.selected),
             self.lines.get(self.selected),
         ) {
-            (Some(file), Some(lines)) => file_diff_view(file, lines),
+            (Some(file), Some(lines)) => {
+                let colored = self
+                    .colored
+                    .get(self.selected)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.as_deref());
+                file_diff_view(file, lines, colored)
+            }
             _ => text("").into(),
         };
 
@@ -146,7 +165,11 @@ impl CommitView {
     }
 }
 
-fn file_diff_view<'a>(file: &'a FileDiff, lines: &'a [DiffLine]) -> Element<'a, Message> {
+fn file_diff_view<'a>(
+    file: &'a FileDiff,
+    lines: &'a [DiffLine],
+    colored: Option<&'a [highlight::Line]>,
+) -> Element<'a, Message> {
     let title = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
         None => file.path.clone(),
@@ -166,8 +189,8 @@ fn file_diff_view<'a>(file: &'a FileDiff, lines: &'a [DiffLine]) -> Element<'a, 
     } else {
         let total = lines.len();
         let mut col = column![].spacing(0);
-        for line in lines.iter().take(MAX_DIFF_LINES) {
-            col = col.push(diff_line(line));
+        for (i, line) in lines.iter().take(MAX_DIFF_LINES).enumerate() {
+            col = col.push(diff_line(line, colored.and_then(|c| c.get(i))));
         }
         if total > MAX_DIFF_LINES {
             col = col.push(
@@ -188,7 +211,7 @@ fn file_diff_view<'a>(file: &'a FileDiff, lines: &'a [DiffLine]) -> Element<'a, 
     column![header, body].spacing(8).width(Fill).into()
 }
 
-fn diff_line(line: &DiffLine) -> Element<'_, Message> {
+fn diff_line<'a>(line: &'a DiffLine, colored: Option<&'a highlight::Line>) -> Element<'a, Message> {
     let number = |n: Option<u32>| {
         text(n.map(|n| n.to_string()).unwrap_or_default())
             .font(Font::MONOSPACE)
@@ -203,11 +226,28 @@ fn diff_line(line: &DiffLine) -> Element<'_, Message> {
         LineKind::Hunk => ("", Some(Color::from_rgba(0.35, 0.50, 0.95, 0.14))),
         LineKind::Context | LineKind::NoNewline => (" ", None),
     };
-    let content = format!("{marker}{}", line.text.replace('\t', "    "));
-    let content = text(content).font(Font::MONOSPACE).size(13).width(Fill);
-    let content = match line.kind {
-        LineKind::Hunk | LineKind::NoNewline => content.style(text::secondary),
-        _ => content,
+    let content: Element<'a, Message> = match (line.kind, colored) {
+        (LineKind::Added | LineKind::Removed | LineKind::Context, Some(pieces)) => {
+            let mut spans = vec![iced::widget::span(marker).color(highlight::default_color())];
+            spans.extend(highlight::spans(pieces));
+            iced::widget::rich_text(spans)
+                .font(Font::MONOSPACE)
+                .size(13)
+                .width(Fill)
+                .into()
+        }
+        (LineKind::Hunk | LineKind::NoNewline, _) => text(format!("{marker}{}", line.text))
+            .font(Font::MONOSPACE)
+            .size(13)
+            .width(Fill)
+            .style(text::secondary)
+            .into(),
+        _ => text(format!("{marker}{}", line.text.replace('\t', "    ")))
+            .font(Font::MONOSPACE)
+            .size(13)
+            .width(Fill)
+            .color(highlight::default_color())
+            .into(),
     };
 
     container(

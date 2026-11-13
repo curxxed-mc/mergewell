@@ -2,6 +2,7 @@
 
 mod browser;
 mod commit;
+mod highlight;
 mod local;
 mod remote;
 

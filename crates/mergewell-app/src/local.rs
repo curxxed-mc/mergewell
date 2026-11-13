@@ -172,7 +172,9 @@ impl LocalRepo {
             Tab::Changes => self.changes_view(),
         };
 
-        column![header, tabs, body].spacing(14).into()
+        column![header, self.browser.languages_view(), tabs, body]
+            .spacing(14)
+            .into()
     }
 
     fn changes_view(&self) -> Element<'_, Message> {
