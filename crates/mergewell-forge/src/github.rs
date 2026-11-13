@@ -11,6 +11,7 @@ use ureq::Agent;
 
 use crate::ForgeError;
 use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
@@ -98,6 +99,57 @@ impl GitHubBrowser {
                 sha: c.sha,
             })
             .collect())
+    }
+
+    /// One commit with its message and per-file patches (one request).
+    /// GitHub lists at most 300 files and omits patches for huge files.
+    pub fn commit(&self, owner: &str, name: &str, sha: &str) -> Result<CommitDetail, ForgeError> {
+        let c: ApiCommitFull = self.get_json(&format!(
+            "{API}/repos/{owner}/{name}/commits/{}",
+            encode_path(sha)
+        ))?;
+        let files: Vec<FileDiff> = c
+            .files
+            .into_iter()
+            .map(|f| {
+                let status = match f.status.as_str() {
+                    "added" => DiffStatus::Added,
+                    "removed" => DiffStatus::Deleted,
+                    "renamed" => DiffStatus::Renamed,
+                    "copied" => DiffStatus::Copied,
+                    _ => DiffStatus::Modified,
+                };
+                // No patch but lines changed means GitHub left it out (too big);
+                // no patch and nothing changed is binary or a pure rename.
+                let binary = f.patch.is_none() && f.changes == 0 && status != DiffStatus::Renamed;
+                FileDiff {
+                    path: f.filename,
+                    old_path: f.previous_filename,
+                    status,
+                    additions: f.additions,
+                    deletions: f.deletions,
+                    binary,
+                    patch: f
+                        .patch
+                        .map(|p| if p.ends_with('\n') { p } else { p + "\n" }),
+                }
+            })
+            .collect();
+        Ok(CommitDetail {
+            truncated: files.len() >= 300,
+            files,
+            message: c.commit.message.trim_end().to_string(),
+            author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+            date: c
+                .commit
+                .author
+                .date
+                .get(..10)
+                .unwrap_or_default()
+                .to_string(),
+            parents: c.parents.into_iter().map(|p| p.sha).collect(),
+            sha: c.sha,
+        })
     }
 
     /// Every file and folder on `branch`, in one request.
@@ -264,6 +316,33 @@ struct ApiUser {
 }
 
 #[derive(Deserialize)]
+struct ApiCommitFull {
+    sha: String,
+    commit: ApiCommitDetail,
+    author: Option<ApiUser>,
+    #[serde(default)]
+    parents: Vec<ApiParent>,
+    #[serde(default)]
+    files: Vec<ApiCommitFile>,
+}
+
+#[derive(Deserialize)]
+struct ApiParent {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct ApiCommitFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+    additions: usize,
+    deletions: usize,
+    changes: usize,
+    patch: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ApiTree {
     tree: Vec<ApiTreeEntry>,
     #[serde(default)]
@@ -304,6 +383,13 @@ mod tests {
             .commits("curxxed-mc", "switchboard", &info.default_branch)
             .unwrap();
         assert!(!commits.is_empty());
+        let detail = gh
+            .commit("curxxed-mc", "switchboard", &commits[0].sha)
+            .unwrap();
+        assert_eq!(detail.sha, commits[0].sha);
+        assert_eq!(detail.summary(), commits[0].summary);
+        assert!(!detail.files.is_empty());
+        assert!(detail.files.iter().any(|f| !f.lines().is_empty()));
         let readme = tree.readme().expect("switchboard has a README");
         let content = gh
             .file(

@@ -1,6 +1,7 @@
 //! Mergewell: a lightweight Git client for GitHub, GitLab and Codeberg.
 
 mod browser;
+mod commit;
 mod local;
 mod remote;
 
@@ -54,12 +55,16 @@ enum Message {
     Browse,
     Browsed(Result<Box<RemoteRepo>, String>),
     BranchSelected(String),
-    BranchLoaded(Result<BranchContent, String>),
+    BranchLoaded(Result<Box<BranchContent>, String>),
     TabSelected(Tab),
     OpenDir(String),
     OpenFile(String),
     FileLoaded(String, Result<FileContent, String>),
     CloseFile,
+    OpenCommit(String),
+    CommitLoaded(String, Result<mergewell_core::CommitDetail, String>),
+    CloseCommit,
+    SelectDiffFile(usize),
     OpenWeb(String),
 
     Clone,
@@ -122,7 +127,9 @@ impl App {
                 {
                     let gh = self.github.clone();
                     return Task::perform(
-                        in_background(move || remote::load_branch(&gh, &forge, &branch)),
+                        in_background(move || {
+                            remote::load_branch(&gh, &forge, &branch).map(Box::new)
+                        }),
                         Message::BranchLoaded,
                     );
                 }
@@ -130,7 +137,7 @@ impl App {
             Message::BranchLoaded(result) => match result {
                 Ok(content) => {
                     if let View::Remote(repo) = &mut self.view {
-                        repo.branch_loaded(content);
+                        repo.branch_loaded(*content);
                     }
                 }
                 Err(e) => self.error = Some(e),
@@ -184,6 +191,68 @@ impl App {
             Message::CloseFile => {
                 if let Some(browser) = self.browser_mut() {
                     browser.close_file();
+                }
+            }
+            Message::OpenCommit(sha) => {
+                if !self
+                    .browser_mut()
+                    .is_some_and(|b| b.start_commit(sha.clone()))
+                {
+                    return Task::none();
+                }
+                match &self.view {
+                    // On disk: `git show`.
+                    View::Local(repo) => {
+                        let workdir = repo.workdir.clone();
+                        return Task::perform(
+                            in_background(move || {
+                                let result = Repository::discover(&workdir)
+                                    .and_then(|r| r.commit_detail(&sha))
+                                    .map_err(|e| e.to_string());
+                                (sha, result)
+                            }),
+                            |(sha, result)| Message::CommitLoaded(sha, result),
+                        );
+                    }
+                    // Browsing: one API request.
+                    View::Remote(repo) => {
+                        if let Some(forge) = repo.forge().cloned() {
+                            let gh = self.github.clone();
+                            return Task::perform(
+                                in_background(move || {
+                                    let result = gh
+                                        .commit(&forge.owner, &forge.name, &sha)
+                                        .map_err(|e| e.to_string());
+                                    (sha, result)
+                                }),
+                                |(sha, result)| Message::CommitLoaded(sha, result),
+                            );
+                        }
+                    }
+                    View::Empty => {}
+                }
+            }
+            Message::CommitLoaded(sha, result) => match result {
+                Ok(detail) => {
+                    if let Some(browser) = self.browser_mut() {
+                        browser.commit_loaded(&sha, detail);
+                    }
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    if let Some(browser) = self.browser_mut() {
+                        browser.close_commit();
+                    }
+                }
+            },
+            Message::CloseCommit => {
+                if let Some(browser) = self.browser_mut() {
+                    browser.close_commit();
+                }
+            }
+            Message::SelectDiffFile(index) => {
+                if let Some(browser) = self.browser_mut() {
+                    browser.select_diff_file(index);
                 }
             }
             Message::OpenWeb(url) => {

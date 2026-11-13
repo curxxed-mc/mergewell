@@ -4,11 +4,13 @@
 //! touches the working tree or the network shells out to the user's `git`, so
 //! their config, credential helpers, SSH keys, hooks and signing all just work.
 
+pub mod diff;
 mod status;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub use diff::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -197,6 +199,53 @@ impl Repository {
                 })
             })
             .collect())
+    }
+
+    /// A commit's message, author and per-file diffs. Merge commits are
+    /// diffed against their first parent, like GitHub does.
+    pub fn commit_detail(&self, rev: &str) -> Result<CommitDetail> {
+        let header = self.git(&[
+            "show",
+            "-s",
+            "--date=short",
+            "--format=%H%x00%P%x00%an%x00%ad%x00%B",
+            rev,
+            "--",
+        ])?;
+        let mut f = header.splitn(5, '\0');
+        let sha = f.next().unwrap_or_default().trim().to_string();
+        let parents = f
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let author = f.next().unwrap_or_default().to_string();
+        let date = f.next().unwrap_or_default().to_string();
+        let message = f.next().unwrap_or_default().trim_end().to_string();
+
+        let diff = self.git(&[
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--format=",
+            "--patch",
+            "--find-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--diff-merges=first-parent",
+            &sha,
+            "--",
+        ])?;
+        Ok(CommitDetail {
+            files: diff::parse_git_diff(&diff),
+            sha,
+            message,
+            author,
+            date,
+            parents,
+            truncated: false,
+        })
     }
 
     fn head_id(&self) -> Result<String> {

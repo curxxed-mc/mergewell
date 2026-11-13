@@ -3126,6 +3126,7 @@ dependencies = [
 name = "mergewell-forge"
 version = "0.1.0"
 dependencies = [
+ "mergewell-core",
  "serde",
  "thiserror 2.0.21",
  "ureq",

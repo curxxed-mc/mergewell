@@ -82,6 +82,14 @@ fn reads_branch_remote_and_status() {
     assert_eq!(log[0].sha.len(), 40);
     assert_eq!(log[0].date.len(), 10);
 
+    let detail = repo.commit_detail(&log[0].sha).unwrap();
+    assert_eq!(detail.summary(), "init");
+    assert!(detail.parents.is_empty());
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].path, "tracked.txt");
+    assert_eq!(detail.files[0].status, mergewell_core::DiffStatus::Added);
+    assert_eq!(detail.files[0].additions, 1);
+
     let mut changes = repo.status().unwrap();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     let summary: Vec<_> = changes

@@ -1,0 +1,234 @@
+//! A single commit: message, changed files, and the selected file's diff.
+
+use iced::widget::{button, column, container, row, scrollable, text};
+use iced::{Color, Element, Fill, Font, Length};
+use mergewell_core::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
+
+use crate::{Message, bold};
+
+/// Lines rendered per file before cutting off, to keep huge diffs responsive.
+const MAX_DIFF_LINES: usize = 3000;
+
+#[derive(Debug, Clone)]
+pub struct CommitView {
+    pub sha: String,
+    /// `None` while loading.
+    detail: Option<CommitDetail>,
+    /// Parsed diff lines per file, computed once on load.
+    lines: Vec<Vec<DiffLine>>,
+    selected: usize,
+}
+
+impl CommitView {
+    pub fn loading(sha: String) -> Self {
+        Self {
+            sha,
+            detail: None,
+            lines: Vec::new(),
+            selected: 0,
+        }
+    }
+
+    pub fn set_detail(&mut self, detail: CommitDetail) {
+        self.lines = detail.files.iter().map(FileDiff::lines).collect();
+        self.detail = Some(detail);
+        self.selected = 0;
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.selected = index;
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let back = button("← Commits")
+            .on_press(Message::CloseCommit)
+            .padding([4, 10]);
+
+        let Some(detail) = &self.detail else {
+            return column![back, text("Loading commit…")].spacing(10).into();
+        };
+
+        let short = detail.sha.get(..7).unwrap_or(&detail.sha);
+        let mut meta = format!("{}  ·  {}  ·  {short}", detail.author, detail.date);
+        if detail.parents.len() > 1 {
+            meta.push_str("  ·  merge (diffed against first parent)");
+        }
+
+        let mut head = column![
+            row![back, text(detail.summary()).size(18).font(bold())]
+                .spacing(12)
+                .align_y(iced::Center),
+            text(meta).size(13).style(text::secondary),
+        ]
+        .spacing(6);
+        if !detail.body().is_empty() {
+            head = head.push(text(detail.body()).size(14));
+        }
+        head = head.push(
+            row![
+                text(format!("{} file(s) changed", detail.files.len())).size(13),
+                text(format!("+{}", detail.total_additions()))
+                    .size(13)
+                    .style(text::success),
+                text(format!("−{}", detail.total_deletions()))
+                    .size(13)
+                    .style(text::danger),
+            ]
+            .spacing(10),
+        );
+        if detail.truncated {
+            head = head.push(
+                text("Large commit: only the first 300 files are listed.")
+                    .size(12)
+                    .style(text::warning),
+            );
+        }
+
+        if detail.files.is_empty() {
+            return column![head, text("No file changes.")].spacing(12).into();
+        }
+
+        let files = detail.files.iter().enumerate().map(|(i, f)| {
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+            let dir = f
+                .path
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            let label = column![
+                row![
+                    text(f.status.letter().to_string())
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                        .style(status_style(f.status)),
+                    text(name).size(13).width(Fill),
+                ]
+                .spacing(6),
+                row![
+                    text(dir).size(11).style(text::secondary).width(Fill),
+                    text(format!("+{}", f.additions))
+                        .size(11)
+                        .style(text::success),
+                    text(format!("−{}", f.deletions))
+                        .size(11)
+                        .style(text::danger),
+                ]
+                .spacing(6),
+            ]
+            .spacing(2);
+            button(label)
+                .style(if i == self.selected {
+                    button::secondary
+                } else {
+                    button::text
+                })
+                .width(Fill)
+                .padding([4, 8])
+                .on_press(Message::SelectDiffFile(i))
+                .into()
+        });
+
+        let file_list = scrollable(column(files).spacing(2))
+            .height(Fill)
+            .width(Length::Fixed(280.0));
+
+        let diff = match (
+            detail.files.get(self.selected),
+            self.lines.get(self.selected),
+        ) {
+            (Some(file), Some(lines)) => file_diff_view(file, lines),
+            _ => text("").into(),
+        };
+
+        column![head, row![file_list, diff].spacing(12).height(Fill)]
+            .spacing(12)
+            .into()
+    }
+}
+
+fn file_diff_view<'a>(file: &'a FileDiff, lines: &'a [DiffLine]) -> Element<'a, Message> {
+    let title = match &file.old_path {
+        Some(old) => format!("{old} → {}", file.path),
+        None => file.path.clone(),
+    };
+    let header = text(title).size(14).font(bold());
+
+    let body: Element<'_, Message> = if file.binary {
+        text("Binary file changed; no text diff.").into()
+    } else if file.patch.is_none() {
+        if file.additions + file.deletions > 0 {
+            text("This diff is too large to show here.").into()
+        } else if file.status == DiffStatus::Renamed {
+            text("Renamed without changes.").into()
+        } else {
+            text("No text changes.").into()
+        }
+    } else {
+        let total = lines.len();
+        let mut col = column![].spacing(0);
+        for line in lines.iter().take(MAX_DIFF_LINES) {
+            col = col.push(diff_line(line));
+        }
+        if total > MAX_DIFF_LINES {
+            col = col.push(
+                container(
+                    text(format!(
+                        "… {} more lines not shown.",
+                        total - MAX_DIFF_LINES
+                    ))
+                    .size(12)
+                    .style(text::warning),
+                )
+                .padding(8),
+            );
+        }
+        scrollable(col).height(Fill).width(Fill).into()
+    };
+
+    column![header, body].spacing(8).width(Fill).into()
+}
+
+fn diff_line(line: &DiffLine) -> Element<'_, Message> {
+    let number = |n: Option<u32>| {
+        text(n.map(|n| n.to_string()).unwrap_or_default())
+            .font(Font::MONOSPACE)
+            .size(12)
+            .style(text::secondary)
+            .width(Length::Fixed(44.0))
+            .align_x(iced::alignment::Horizontal::Right)
+    };
+    let (marker, background) = match line.kind {
+        LineKind::Added => ("+", Some(Color::from_rgba(0.18, 0.75, 0.38, 0.18))),
+        LineKind::Removed => ("-", Some(Color::from_rgba(0.90, 0.28, 0.28, 0.18))),
+        LineKind::Hunk => ("", Some(Color::from_rgba(0.35, 0.50, 0.95, 0.14))),
+        LineKind::Context | LineKind::NoNewline => (" ", None),
+    };
+    let content = format!("{marker}{}", line.text.replace('\t', "    "));
+    let content = text(content).font(Font::MONOSPACE).size(13).width(Fill);
+    let content = match line.kind {
+        LineKind::Hunk | LineKind::NoNewline => content.style(text::secondary),
+        _ => content,
+    };
+
+    container(
+        row![number(line.old), number(line.new), content]
+            .spacing(8)
+            .align_y(iced::Center),
+    )
+    .padding([1, 6])
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: background.map(Into::into),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn status_style(status: DiffStatus) -> fn(&iced::Theme) -> text::Style {
+    match status {
+        DiffStatus::Added => text::success,
+        DiffStatus::Deleted => text::danger,
+        DiffStatus::Renamed | DiffStatus::Copied => text::warning,
+        DiffStatus::Modified => text::primary,
+    }
+}

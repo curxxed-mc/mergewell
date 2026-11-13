@@ -5,6 +5,7 @@ use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Font, Length};
 use mergewell_forge::{CommitSummary, EntryKind, FileContent, Tree};
 
+use crate::commit::CommitView;
 use crate::{Message, bold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct Browser {
     dir: String,
     /// The open file and its content once loaded.
     file: Option<(String, Option<FileContent>)>,
+    /// The commit opened from the Commits tab.
+    commit: Option<CommitView>,
 }
 
 impl Browser {
@@ -33,6 +36,34 @@ impl Browser {
             readme,
             dir: String::new(),
             file: None,
+            commit: None,
+        }
+    }
+
+    /// Opens a commit (loading); returns `false` if it's already open.
+    pub fn start_commit(&mut self, sha: String) -> bool {
+        if self.commit.as_ref().is_some_and(|c| c.sha == sha) {
+            return false;
+        }
+        self.commit = Some(CommitView::loading(sha));
+        true
+    }
+
+    pub fn commit_loaded(&mut self, sha: &str, detail: mergewell_core::CommitDetail) {
+        if let Some(view) = &mut self.commit
+            && view.sha == sha
+        {
+            view.set_detail(detail);
+        }
+    }
+
+    pub fn close_commit(&mut self) {
+        self.commit = None;
+    }
+
+    pub fn select_diff_file(&mut self, index: usize) {
+        if let Some(view) = &mut self.commit {
+            view.select(index);
         }
     }
 
@@ -70,6 +101,7 @@ impl Browser {
         if old.dir.is_empty() || self.tree.get(&old.dir).is_some() {
             self.dir = old.dir.clone();
         }
+        self.commit = old.commit.clone();
     }
 
     pub fn files_view(&self) -> Element<'_, Message> {
@@ -153,27 +185,36 @@ impl Browser {
     }
 
     pub fn commits_view(&self) -> Element<'_, Message> {
+        if let Some(commit) = &self.commit {
+            return commit.view();
+        }
         if self.commits.is_empty() {
             return text("No commits yet.").into();
         }
         let rows = self.commits.iter().map(|c| {
-            row![
-                text(c.sha.get(..7).unwrap_or(&c.sha).to_string())
-                    .font(Font::MONOSPACE)
-                    .size(13)
-                    .width(Length::Fixed(70.0)),
-                text(&c.summary).size(14).width(Fill),
-                text(&c.author)
-                    .size(13)
-                    .style(text::secondary)
-                    .width(Length::Fixed(140.0)),
-                text(&c.date)
-                    .size(13)
-                    .style(text::secondary)
-                    .width(Length::Fixed(90.0)),
-            ]
-            .spacing(10)
+            button(
+                row![
+                    text(c.sha.get(..7).unwrap_or(&c.sha).to_string())
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                        .width(Length::Fixed(70.0)),
+                    text(&c.summary).size(14).width(Fill),
+                    text(&c.author)
+                        .size(13)
+                        .style(text::secondary)
+                        .width(Length::Fixed(140.0)),
+                    text(&c.date)
+                        .size(13)
+                        .style(text::secondary)
+                        .width(Length::Fixed(90.0)),
+                ]
+                .spacing(10)
+                .align_y(iced::Center),
+            )
+            .style(button::text)
+            .width(Fill)
             .padding([4, 8])
+            .on_press(Message::OpenCommit(c.sha.clone()))
             .into()
         });
         scrollable(column(rows).spacing(2)).height(Fill).into()
