@@ -1,0 +1,15 @@
+[package]
+name = "mergewell-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iced = "0.14.0"
+mergewell-core = { version = "0.1.0", path = "../mergewell-core" }
+mergewell-forge = { version = "0.1.0", path = "../mergewell-forge" }
+
+[[bin]]
+name = "mergewell"
+path = "src/main.rs"
