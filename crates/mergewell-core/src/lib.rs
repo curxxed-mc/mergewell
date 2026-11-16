@@ -248,6 +248,141 @@ impl Repository {
         })
     }
 
+    /// Whether the repository has at least one commit.
+    pub fn has_commits(&self) -> bool {
+        self.head_id().is_ok()
+    }
+
+    /// The diff of an uncommitted change against the last commit, covering
+    /// both staged and unstaged edits. New (untracked) files show as fully
+    /// added. `None` if the file has no changes.
+    pub fn working_diff(&self, change: &FileChange) -> Result<Option<FileDiff>> {
+        if change.unstaged == Some(ChangeKind::Untracked) {
+            return Ok(Some(self.untracked_diff(&change.path)));
+        }
+        let mut paths = vec![change.path.as_str()];
+        if let Some(orig) = &change.original_path {
+            paths.push(orig);
+        }
+        let mut args = vec![
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+        ];
+        if self.has_commits() {
+            args.push("HEAD");
+        } else {
+            args.push("--cached"); // nothing to compare against but the index
+        }
+        args.push("--");
+        args.extend(paths);
+        let out = self.git(&args)?;
+        Ok(diff::parse_git_diff(&out)
+            .into_iter()
+            .find(|f| f.path == change.path)
+            .or_else(|| diff::parse_git_diff(&out).into_iter().next()))
+    }
+
+    fn untracked_diff(&self, path: &str) -> FileDiff {
+        let bytes = std::fs::read(self.workdir.join(path)).unwrap_or_default();
+        let binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+        let (patch, additions) = if binary || bytes.is_empty() {
+            (None, 0)
+        } else {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let mut patch = format!("@@ -0,0 +1,{} @@\n", lines.len());
+            for line in &lines {
+                patch.push('+');
+                patch.push_str(line);
+                patch.push('\n');
+            }
+            (Some(patch), lines.len())
+        };
+        FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            status: DiffStatus::Added,
+            additions,
+            deletions: 0,
+            binary,
+            patch,
+        }
+    }
+
+    /// Stages changes (including deletions and both sides of a rename).
+    pub fn stage(&self, changes: &[&FileChange]) -> Result<()> {
+        let paths = change_paths(changes);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Takes changes back out of the next commit, keeping the edits on disk.
+    pub fn unstage(&self, changes: &[&FileChange]) -> Result<()> {
+        let paths = change_paths(changes);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = if self.has_commits() {
+            vec!["restore", "--staged", "--"]
+        } else {
+            vec!["rm", "--cached", "-r", "-q", "--"]
+        };
+        args.extend(paths.iter().map(String::as_str));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    pub fn stage_all(&self) -> Result<()> {
+        self.git(&["add", "-A"])?;
+        Ok(())
+    }
+
+    pub fn unstage_all(&self) -> Result<()> {
+        if self.has_commits() {
+            self.git(&["reset", "-q"])?;
+        } else {
+            self.git(&["rm", "--cached", "-r", "-q", "."])?;
+        }
+        Ok(())
+    }
+
+    /// Commits what's staged, as the user's configured Git identity.
+    /// Returns the new commit's id. Hooks and signing run as usual.
+    pub fn commit(&self, summary: &str, description: &str) -> Result<String> {
+        let summary = summary.trim();
+        let description = description.trim();
+        let mut args = vec!["commit", "--quiet", "-m", summary];
+        if !description.is_empty() {
+            args.extend(["-m", description]);
+        }
+        self.git(&args)?;
+        self.head_id()
+    }
+
+    /// Pushes the current branch. A branch with no upstream yet is pushed
+    /// to the primary remote and set to track it.
+    pub fn push(&self) -> Result<()> {
+        if self.upstream_status().is_some() {
+            self.git(&["push", "--quiet"])?;
+            return Ok(());
+        }
+        let remote = self.primary_remote().ok_or_else(|| Error::GitCommand {
+            command: "push".into(),
+            stderr: "this repository has no remote to push to".into(),
+        })?;
+        self.git(&["push", "--quiet", "--set-upstream", &remote.name, "HEAD"])?;
+        Ok(())
+    }
+
     fn head_id(&self) -> Result<String> {
         Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
     }
@@ -256,6 +391,17 @@ impl Repository {
     fn git(&self, args: &[&str]) -> Result<String> {
         run_git(Some(&self.workdir), args)
     }
+}
+
+fn change_paths(changes: &[&FileChange]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for c in changes {
+        paths.push(c.path.clone());
+        if let Some(orig) = &c.original_path {
+            paths.push(orig.clone());
+        }
+    }
+    paths
 }
 
 /// One commit from [`Repository::log`].

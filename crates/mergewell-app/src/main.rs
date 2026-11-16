@@ -8,13 +8,13 @@ mod remote;
 
 use std::path::{Path, PathBuf};
 
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::widget::{button, column, container, row, text, text_editor, text_input};
 use iced::{Element, Fill, Font, Length, Task};
 use mergewell_core::{PullOutcome, Repository};
 use mergewell_forge::{FileContent, GitHubBrowser};
 
 use browser::{Browser, Tab};
-use local::LocalRepo;
+use local::{CommitDraft, LocalRepo};
 use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
@@ -33,6 +33,9 @@ struct App {
     path_input: String,
     view: View,
     github: GitHubBrowser,
+    /// The commit message being written; survives refreshes.
+    commit_summary: String,
+    commit_body: text_editor::Content,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
     notice: Option<String>,
@@ -76,6 +79,15 @@ enum Message {
     Refresh,
     Fetch,
     Pull,
+    Push,
+    SelectChange(String),
+    ToggleStage(String, bool),
+    StageAll,
+    UnstageAll,
+    CommitSummaryChanged(String),
+    CommitBodyAction(text_editor::Action),
+    Commit,
+    Committed(Result<String, String>),
     RemoteDone(Result<String, String>),
 }
 
@@ -87,6 +99,8 @@ impl App {
             path_input: String::new(),
             view: View::Empty,
             github: GitHubBrowser::from_env(),
+            commit_summary: String::new(),
+            commit_body: text_editor::Content::new(),
             busy: None,
             notice: None,
             error: None,
@@ -297,6 +311,69 @@ impl App {
                     })
                 });
             }
+            Message::Push => {
+                return self.run_local("Pushing…", |repo| {
+                    repo.push()?;
+                    Ok("Pushed.".into())
+                });
+            }
+            Message::SelectChange(path) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_change(path);
+                }
+            }
+            Message::ToggleStage(path, stage) => {
+                self.with_local_repo(|repo, changes| {
+                    let Some(change) = changes.iter().find(|c| c.path == path) else {
+                        return Ok(());
+                    };
+                    if stage {
+                        repo.stage(&[change])
+                    } else {
+                        repo.unstage(&[change])
+                    }
+                });
+            }
+            Message::StageAll => self.with_local_repo(|repo, _| repo.stage_all()),
+            Message::UnstageAll => self.with_local_repo(|repo, _| repo.unstage_all()),
+            Message::CommitSummaryChanged(v) => self.commit_summary = v,
+            Message::CommitBodyAction(action) => self.commit_body.perform(action),
+            Message::Commit => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let summary = self.commit_summary.trim().to_string();
+                if summary.is_empty() || local.staged_count() == 0 {
+                    return Task::none();
+                }
+                let body = self.commit_body.text();
+                let workdir = local.workdir.clone();
+                self.busy = Some("Committing…");
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        repo.commit(&summary, &body).map_err(|e| e.to_string())
+                    }),
+                    Message::Committed,
+                );
+            }
+            Message::Committed(result) => {
+                self.busy = None;
+                match result {
+                    Ok(sha) => {
+                        self.notice = Some(format!(
+                            "Committed {}: {}",
+                            sha.get(..7).unwrap_or(&sha),
+                            self.commit_summary.trim()
+                        ));
+                        self.commit_summary.clear();
+                        self.commit_body = text_editor::Content::new();
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+            }
             Message::RemoteDone(result) => {
                 self.busy = None;
                 match result {
@@ -403,6 +480,24 @@ impl App {
         )
     }
 
+    /// Runs a quick local Git change (staging) on the open repo, then
+    /// refreshes so the list and diff reflect it.
+    fn with_local_repo(
+        &mut self,
+        op: impl FnOnce(&Repository, &[mergewell_core::FileChange]) -> mergewell_core::Result<()>,
+    ) {
+        let View::Local(local) = &self.view else {
+            return;
+        };
+        let result =
+            Repository::discover(&local.workdir).and_then(|repo| op(&repo, local.changes()));
+        self.clear_messages();
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+        }
+        self.reload();
+    }
+
     /// Runs a network operation on the open local repository off the UI thread.
     fn run_local(
         &mut self,
@@ -427,6 +522,11 @@ impl App {
     fn open(&mut self, path: PathBuf, report_errors: bool) {
         match LocalRepo::load(&path) {
             Ok(repo) => {
+                // A different repo gets a fresh commit message.
+                if !matches!(&self.view, View::Local(old) if old.workdir == repo.workdir) {
+                    self.commit_summary.clear();
+                    self.commit_body = text_editor::Content::new();
+                }
                 self.path_input = repo.workdir.display().to_string();
                 self.view = View::Local(repo);
                 self.clear_messages();
@@ -502,7 +602,13 @@ impl App {
         }
 
         content = content.push(match &self.view {
-            View::Local(repo) => repo.view(idle),
+            View::Local(repo) => repo.view(
+                idle,
+                CommitDraft {
+                    summary: &self.commit_summary,
+                    body: &self.commit_body,
+                },
+            ),
             View::Remote(repo) => repo.view(idle),
             View::Empty => container(
                 column![

@@ -1,16 +1,19 @@
-//! A repository on disk: files, history and changes read locally, plus
-//! fetch and pull. Nothing here talks to the forge's API.
+//! A repository on disk: files, history and changes read locally; stage,
+//! commit, fetch, pull and push. Nothing here talks to the forge's API.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{Space, button, column, row, scrollable, text};
+use iced::widget::{
+    Space, button, checkbox, column, container, row, scrollable, text, text_editor, text_input,
+};
 use iced::{Element, Fill, Length};
 use mergewell_core::{ChangeKind, FileChange, Repository, UpstreamStatus};
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
 
 use crate::browser::{Browser, Tab, tab_button};
+use crate::commit::PreparedDiff;
 use crate::{Message, bold};
 
 const LOG_LIMIT: usize = 50;
@@ -24,6 +27,16 @@ pub struct LocalRepo {
     changes: Vec<FileChange>,
     browser: Browser,
     tab: Tab,
+    has_commits: bool,
+    /// The change selected in the Changes tab and its diff.
+    selected: Option<String>,
+    selected_diff: Option<PreparedDiff>,
+}
+
+/// What the commit box shows; owned by the app so a refresh keeps it.
+pub struct CommitDraft<'a> {
+    pub summary: &'a str,
+    pub body: &'a text_editor::Content,
 }
 
 impl LocalRepo {
@@ -64,7 +77,11 @@ impl LocalRepo {
             Tab::Changes
         };
 
-        Ok(Self {
+        let has_commits = repo.has_commits();
+        let mut this = Self {
+            has_commits,
+            selected: None,
+            selected_diff: None,
             branch: repo.current_branch(),
             upstream: repo.upstream_status(),
             forge: remote_url.as_deref().and_then(mergewell_forge::detect),
@@ -73,15 +90,48 @@ impl LocalRepo {
             browser: Browser::new(tree, commits, readme),
             tab,
             workdir,
-        })
+        };
+        if let Some(first) = this.changes.first().map(|c| c.path.clone()) {
+            this.select_change(first);
+        }
+        Ok(this)
     }
 
-    /// Reloads from disk, keeping the current tab and folder.
+    /// Reloads from disk, keeping the current tab, folder and selection.
     pub fn reloaded(&self) -> mergewell_core::Result<Self> {
         let mut fresh = Self::load(&self.workdir)?;
         fresh.tab = self.tab;
         fresh.browser.keep_position(&self.browser);
+        if let Some(path) = &self.selected
+            && fresh.changes.iter().any(|c| &c.path == path)
+        {
+            fresh.select_change(path.clone());
+        }
         Ok(fresh)
+    }
+
+    /// Shows the diff of one uncommitted change.
+    pub fn select_change(&mut self, path: String) {
+        let diff = self
+            .changes
+            .iter()
+            .find(|c| c.path == path)
+            .and_then(|change| {
+                Repository::discover(&self.workdir)
+                    .and_then(|r| r.working_diff(change))
+                    .ok()
+                    .flatten()
+            });
+        self.selected_diff = diff.map(PreparedDiff::new);
+        self.selected = Some(path);
+    }
+
+    pub fn changes(&self) -> &[FileChange] {
+        &self.changes
+    }
+
+    pub fn staged_count(&self) -> usize {
+        self.changes.iter().filter(|c| c.staged.is_some()).count()
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -100,7 +150,7 @@ impl LocalRepo {
         }
     }
 
-    pub fn view(&self, idle: bool) -> Element<'_, Message> {
+    pub fn view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
         let name = self
             .workdir
             .file_name()
@@ -130,6 +180,15 @@ impl LocalRepo {
             Some(up) if up.behind > 0 => format!("Pull ↓{}", up.behind),
             _ => "Pull".to_string(),
         };
+        let (push_label, can_push) = match &self.upstream {
+            Some(up) if up.ahead > 0 => (format!("Push ↑{}", up.ahead), true),
+            Some(_) => ("Push".to_string(), false),
+            // A branch that's never been pushed: publish it.
+            None => (
+                "Publish branch".to_string(),
+                self.has_commits && self.branch.is_some() && self.remote_url.is_some(),
+            ),
+        };
 
         let header = row![
             column![
@@ -148,6 +207,9 @@ impl LocalRepo {
                 .padding([8, 16]),
             button(text(pull_label))
                 .on_press_maybe((idle && self.upstream.is_some()).then_some(Message::Pull))
+                .padding([8, 16]),
+            button(text(push_label))
+                .on_press_maybe((idle && can_push).then_some(Message::Push))
                 .padding([8, 16]),
         ]
         .spacing(8)
@@ -169,7 +231,7 @@ impl LocalRepo {
         let body = match self.tab {
             Tab::Files => self.browser.files_view(),
             Tab::Commits => self.browser.commits_view(),
-            Tab::Changes => self.changes_view(),
+            Tab::Changes => self.changes_view(idle, draft),
         };
 
         column![header, self.browser.languages_view(), tabs, body]
@@ -177,32 +239,110 @@ impl LocalRepo {
             .into()
     }
 
-    fn changes_view(&self) -> Element<'_, Message> {
-        if self.changes.is_empty() {
-            return text("No changes. Working tree is clean.").into();
-        }
-        let rows = self.changes.iter().map(|change| {
-            let kind = change.display_kind();
-            let staged = if change.staged.is_some() && kind != ChangeKind::Conflicted {
-                "staged"
-            } else {
-                ""
-            };
-            let path = match &change.original_path {
-                Some(orig) => format!("{orig} → {}", change.path),
-                None => change.path.clone(),
-            };
-            row![
-                text(kind.label())
-                    .width(Length::Fixed(110.0))
-                    .style(kind_style(kind)),
-                text(staged).width(Length::Fixed(60.0)).size(12),
-                text(path),
-            ]
-            .spacing(8)
-            .into()
-        });
-        scrollable(column(rows).spacing(6)).height(Fill).into()
+    fn changes_view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
+        let staged = self.staged_count();
+        let total = self.changes.len();
+
+        let list: Element<'a, Message> = if self.changes.is_empty() {
+            text("No changes. Working tree is clean.").size(14).into()
+        } else {
+            let rows = self.changes.iter().map(|change| {
+                let kind = change.display_kind();
+                let is_staged = change.staged.is_some();
+                let partly =
+                    is_staged && change.unstaged.is_some() && kind != ChangeKind::Conflicted;
+                let path = change.path.clone();
+                let name = change.path.rsplit('/').next().unwrap_or(&change.path);
+                let mut label = row![
+                    text(kind.label())
+                        .size(11)
+                        .style(kind_style(kind))
+                        .width(Length::Fixed(62.0)),
+                    text(name.to_string()).size(13).width(Fill),
+                ]
+                .spacing(6)
+                .align_y(iced::Center);
+                if partly {
+                    label = label.push(text("partly").size(11).style(text::secondary));
+                }
+                let selected = self.selected.as_deref() == Some(change.path.as_str());
+                row![
+                    checkbox(is_staged).on_toggle_maybe(idle.then(|| {
+                        let path = path.clone();
+                        move |stage| Message::ToggleStage(path.clone(), stage)
+                    })),
+                    button(label)
+                        .style(if selected {
+                            button::secondary
+                        } else {
+                            button::text
+                        })
+                        .width(Fill)
+                        .padding([3, 6])
+                        .on_press(Message::SelectChange(path)),
+                ]
+                .spacing(4)
+                .align_y(iced::Center)
+                .into()
+            });
+            scrollable(column(rows).spacing(1)).height(Fill).into()
+        };
+
+        let bulk = row![
+            text(format!("{staged} of {total} staged"))
+                .size(12)
+                .style(text::secondary)
+                .width(Fill),
+            button(text("Stage all").size(12))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press_maybe((idle && staged < total).then_some(Message::StageAll)),
+            button(text("Unstage all").size(12))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press_maybe((idle && staged > 0).then_some(Message::UnstageAll)),
+        ]
+        .spacing(6)
+        .align_y(iced::Center);
+
+        let branch = self.branch.as_deref().unwrap_or("HEAD");
+        let can_commit = idle && staged > 0 && !draft.summary.trim().is_empty();
+        let commit_label = match staged {
+            0 => "Stage files to commit".to_string(),
+            1 => format!("Commit 1 file to {branch}"),
+            n => format!("Commit {n} files to {branch}"),
+        };
+        let commit_box = column![
+            text_input("Summary (required)", draft.summary)
+                .on_input(Message::CommitSummaryChanged)
+                .on_submit_maybe(can_commit.then_some(Message::Commit))
+                .padding(8),
+            text_editor(draft.body)
+                .placeholder("Description")
+                .on_action(Message::CommitBodyAction)
+                .height(Length::Fixed(80.0))
+                .padding(8),
+            button(text(commit_label).width(Fill).align_x(iced::Center))
+                .width(Fill)
+                .padding([8, 12])
+                .on_press_maybe(can_commit.then_some(Message::Commit)),
+        ]
+        .spacing(6);
+
+        let left = column![bulk, list, commit_box]
+            .spacing(10)
+            .width(Length::Fixed(340.0))
+            .height(Fill);
+
+        let right: Element<'a, Message> = match (&self.selected_diff, &self.selected) {
+            (Some(diff), _) => diff.view(),
+            (None, Some(_)) => text("No text changes to show.").into(),
+            (None, None) => container(text("Select a file to see its changes.").size(14))
+                .center(Fill)
+                .into(),
+        };
+
+        row![left, right].spacing(14).height(Fill).into()
     }
 }
 

@@ -165,6 +165,30 @@ impl CommitView {
     }
 }
 
+/// One file's diff with its parsed and coloured lines, ready to show.
+#[derive(Debug, Clone)]
+pub struct PreparedDiff {
+    file: FileDiff,
+    lines: Vec<DiffLine>,
+    colored: Option<Vec<highlight::Line>>,
+}
+
+impl PreparedDiff {
+    pub fn new(file: FileDiff) -> Self {
+        let lines = file.lines();
+        let colored = highlight::diff(&file.path, &lines);
+        Self {
+            file,
+            lines,
+            colored,
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        file_diff_view(&self.file, &self.lines, self.colored.as_deref())
+    }
+}
+
 fn file_diff_view<'a>(
     file: &'a FileDiff,
     lines: &'a [DiffLine],

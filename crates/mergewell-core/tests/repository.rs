@@ -228,3 +228,103 @@ fn clone_and_pull_public_github_repo() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stage_commit_and_push() {
+    use mergewell_core::{DiffStatus, clone_repository};
+
+    // A bare "remote" seeded with one commit.
+    let seed = TempRepo::new("push-seed");
+    seed.write("README.md", "v1\n");
+    seed.git(&["add", "."]);
+    seed.git(&["commit", "-q", "-m", "v1"]);
+    let base = std::env::temp_dir().join(format!("mergewell-test-push-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let bare = base.join("remote.git");
+    git_in(
+        &base,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &seed.path().to_string_lossy(),
+            "remote.git",
+        ],
+    );
+
+    let dest = base.join("work");
+    let repo = clone_repository(&bare.to_string_lossy(), &dest).unwrap();
+    git_in(&dest, &["config", "user.name", "Test"]);
+    git_in(&dest, &["config", "user.email", "test@example.com"]);
+    git_in(&dest, &["config", "commit.gpgsign", "false"]);
+
+    // An edit and a new file.
+    std::fs::write(dest.join("README.md"), "v1\nmore\n").unwrap();
+    std::fs::write(dest.join("new.txt"), "a\nb\n").unwrap();
+    let changes = repo.status().unwrap();
+    assert_eq!(changes.len(), 2);
+
+    // Diffs of uncommitted work.
+    let readme = changes.iter().find(|c| c.path == "README.md").unwrap();
+    let d = repo.working_diff(readme).unwrap().unwrap();
+    assert_eq!((d.additions, d.deletions), (1, 0));
+    let new = changes.iter().find(|c| c.path == "new.txt").unwrap();
+    let d = repo.working_diff(new).unwrap().unwrap();
+    assert_eq!((d.status, d.additions), (DiffStatus::Added, 2));
+
+    // Stage one file, then unstage it again.
+    repo.stage(&[readme]).unwrap();
+    let staged: Vec<_> = repo
+        .status()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.staged.is_some())
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(staged, ["README.md"]);
+    repo.unstage(&[readme]).unwrap();
+    assert!(repo.status().unwrap().iter().all(|c| c.staged.is_none()));
+
+    // Stage everything and commit with a description.
+    repo.stage_all().unwrap();
+    let sha = repo.commit("Add notes", "Longer\nexplanation").unwrap();
+    assert_eq!(sha.len(), 40);
+    assert!(repo.status().unwrap().is_empty());
+    let detail = repo.commit_detail(&sha).unwrap();
+    assert_eq!(detail.summary(), "Add notes");
+    assert_eq!(detail.body(), "Longer\nexplanation");
+    assert_eq!(repo.upstream_status().unwrap().ahead, 1);
+
+    // Push it.
+    repo.push().unwrap();
+    assert_eq!(repo.upstream_status().unwrap().ahead, 0);
+
+    // A new branch without an upstream gets one on first push.
+    git_in(&dest, &["switch", "-q", "-c", "feature"]);
+    assert!(repo.upstream_status().is_none());
+    std::fs::write(dest.join("f.txt"), "f\n").unwrap();
+    repo.stage_all().unwrap();
+    repo.commit("Feature", "").unwrap();
+    repo.push().unwrap();
+    let up = repo.upstream_status().unwrap();
+    assert_eq!((up.upstream.as_str(), up.ahead), ("origin/feature", 0));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn staging_in_a_repo_without_commits() {
+    let t = TempRepo::new("fresh");
+    t.write("a.txt", "a\n");
+    let repo = Repository::discover(t.path()).unwrap();
+    assert!(!repo.has_commits());
+    let changes = repo.status().unwrap();
+    repo.stage(&[&changes[0]]).unwrap();
+    assert!(repo.status().unwrap()[0].staged.is_some());
+    repo.unstage(&[&changes[0]]).unwrap();
+    assert!(repo.status().unwrap()[0].staged.is_none());
+    repo.stage_all().unwrap();
+    repo.commit("First", "").unwrap();
+    assert!(repo.has_commits());
+}
