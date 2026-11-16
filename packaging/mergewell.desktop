@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mergewell
+GenericName=Git Client
+Comment=Lightweight Git client for GitHub, GitLab and Codeberg
+Exec=mergewell
+Icon=mergewell
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;github;gitlab;codeberg;forgejo;version control;
+StartupWMClass=mergewell

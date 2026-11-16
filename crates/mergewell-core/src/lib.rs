@@ -385,6 +385,72 @@ impl Repository {
         Ok(())
     }
 
+    /// Whether any of these changed paths should refresh the view: Git's own
+    /// state (HEAD, index, refs) or working-tree files Git doesn't ignore.
+    /// Lets a file watcher skip churn in `target/`, `node_modules/` etc.
+    pub fn is_relevant_change(&self, paths: &[PathBuf]) -> bool {
+        let git_dir = self.inner.git_dir().to_path_buf();
+        let mut worktree = Vec::new();
+        for path in paths {
+            if let Ok(rel) = path.strip_prefix(&git_dir) {
+                let rel = rel.to_string_lossy();
+                if rel == "HEAD"
+                    || rel == "index"
+                    || rel == "packed-refs"
+                    || rel.starts_with("refs/")
+                    || rel == "logs/refs/stash"
+                {
+                    return true;
+                }
+            } else if let Ok(rel) = path.strip_prefix(&self.workdir)
+                && !rel.as_os_str().is_empty()
+            {
+                worktree.push(rel.to_path_buf());
+            }
+        }
+        if worktree.is_empty() {
+            return false;
+        }
+        match self.ignored(&worktree) {
+            Ok(ignored) => worktree.iter().any(|p| !ignored.contains(p)),
+            Err(_) => true, // when unsure, refresh
+        }
+    }
+
+    /// Which of `paths` (relative to the working tree) Git ignores.
+    fn ignored(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        use std::io::Write;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.workdir)
+            .args(["check-ignore", "-z", "--stdin"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            for p in paths {
+                stdin.write_all(p.to_string_lossy().as_bytes())?;
+                stdin.write_all(b"\0")?;
+            }
+        }
+        let out = child.wait_with_output()?;
+        // 0: some ignored, 1: none ignored, anything else: error.
+        match out.status.code() {
+            Some(0) | Some(1) => Ok(String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()),
+            _ => Err(Error::GitCommand {
+                command: "check-ignore".into(),
+                stderr: "failed".into(),
+            }),
+        }
+    }
+
     fn head_id(&self) -> Result<String> {
         Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
     }

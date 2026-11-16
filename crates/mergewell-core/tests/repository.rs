@@ -534,3 +534,28 @@ fn deletes_branch_on_remote_and_shows_stash_contents() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn decides_which_file_changes_matter() {
+    let t = TempRepo::new("relevant");
+    t.write(".gitignore", "target/\n*.log\n");
+    t.write("src/lib.rs", "x\n");
+    t.git(&["add", "."]);
+    t.git(&["commit", "-q", "-m", "init"]);
+    let repo = Repository::discover(t.path()).unwrap();
+    let root = repo.workdir().to_path_buf();
+    let git = root.join(".git");
+
+    assert!(repo.is_relevant_change(&[root.join("src/lib.rs")]));
+    assert!(repo.is_relevant_change(&[root.join("new-file.txt")]));
+    assert!(!repo.is_relevant_change(&[root.join("target/debug/app"), root.join("x.log")]));
+    // One relevant path in a noisy batch is enough.
+    assert!(repo.is_relevant_change(&[root.join("target/a"), root.join("src/lib.rs")]));
+    // Git state that matters vs internal churn.
+    assert!(repo.is_relevant_change(&[git.join("HEAD")]));
+    assert!(repo.is_relevant_change(&[git.join("index")]));
+    assert!(repo.is_relevant_change(&[git.join("refs/heads/main")]));
+    assert!(!repo.is_relevant_change(&[git.join("objects/ab/cdef")]));
+    assert!(!repo.is_relevant_change(&[git.join("index.lock")]));
+    assert!(!repo.is_relevant_change(&[]));
+}

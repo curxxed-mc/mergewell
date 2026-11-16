@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Two branches flowing down and merging into a well. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5865f2"/>
+      <stop offset="1" stop-color="#3b44b8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round">
+    <path d="M40 26 V54 C40 70 64 70 64 86"/>
+    <path d="M88 26 V54 C88 70 64 70 64 86"/>
+    <path d="M64 86 V92"/>
+  </g>
+  <g fill="#ffffff">
+    <circle cx="40" cy="26" r="9"/>
+    <circle cx="88" cy="26" r="9"/>
+  </g>
+  <path d="M38 94 H90 C90 104 79 112 64 112 C49 112 38 104 38 94 Z" fill="#ffffff" opacity="0.95"/>
+</svg>

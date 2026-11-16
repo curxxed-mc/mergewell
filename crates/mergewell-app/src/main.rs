@@ -5,6 +5,7 @@ mod commit;
 mod highlight;
 mod local;
 mod remote;
+mod watch;
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,18 @@ use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
+        .subscription(App::subscription)
         .title("Mergewell")
-        .window_size((1000.0, 720.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1000.0, 720.0),
+            // Matches StartupWMClass in mergewell.desktop, so the desktop
+            // shows the right name and icon for the window.
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "mergewell".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .run()
 }
 
@@ -105,6 +116,8 @@ enum Message {
     DropStashStart(usize),
     DropStashConfirm(usize),
     DeleteRemoteToggled(bool),
+    /// The watcher saw relevant changes on disk.
+    FilesChanged,
     SelectStash(usize),
     SelectStashFile(usize),
     RemoteDone(Result<String, String>),
@@ -468,6 +481,13 @@ impl App {
                     *also_remote = on;
                 }
             }
+            Message::FilesChanged => {
+                // A background operation reloads when it finishes; don't
+                // refresh underneath it.
+                if self.busy.is_none() {
+                    self.reload();
+                }
+            }
             Message::SelectStash(index) => {
                 if let View::Local(repo) = &mut self.view {
                     repo.select_stash(index);
@@ -796,6 +816,14 @@ impl App {
                 Ok(repo) => self.view = View::Local(repo),
                 Err(e) => self.error = Some(e.to_string()),
             }
+        }
+    }
+
+    /// Watch the repository on disk, if one is open.
+    fn subscription(&self) -> iced::Subscription<Message> {
+        match &self.view {
+            View::Local(repo) => watch::repo(repo.workdir.clone()),
+            _ => iced::Subscription::none(),
         }
     }
 

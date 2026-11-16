@@ -24,6 +24,15 @@ cargo run --release -- github.com/owner/repo     # browse without cloning
 cargo test
 ```
 
+## Installing (current user)
+
+```bash
+scripts/install-local.sh     # builds, installs to ~/.cargo/bin, adds a menu entry
+scripts/uninstall-local.sh   # removes both
+```
+
+Mergewell then shows up in your application menu (KDE, GNOME, etc.).
+
 ## Roadmap
 
 Done:
@@ -34,16 +43,17 @@ Done:
 - [x] Stage / unstage, commit
 - [x] Branches: switch, create, rename, delete (locally and on the remote)
 - [x] Stash: when switching branches, manually, and a list of all stashes
+- [x] Auto-refresh when files change on disk
+- [x] Application menu entry and icon
 
 Next:
 
-- [ ] Auto-refresh when files change on disk
 - [ ] Sign in: GitHub (device flow), GitLab and Codeberg (OAuth), tokens in the system keyring
 - [ ] Browse GitLab and Codeberg/Forgejo repos (files, commits, diffs)
 - [ ] Clone from your forge accounts
 - [ ] Pull / merge requests
 - [ ] Resolve merge conflicts
-- [ ] Packaging: `.desktop` file, `.deb`, AppImage, Flatpak; CI builds
+- [ ] Packaging: `.deb`, AppImage, Flatpak; CI builds
 - [ ] Plugins: an embedded scripting language (Lua via `mlua`, or Rhai) for
       custom actions and integrations without recompiling
 
