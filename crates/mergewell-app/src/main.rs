@@ -104,6 +104,9 @@ enum Message {
     RestoreStash(usize),
     DropStashStart(usize),
     DropStashConfirm(usize),
+    DeleteRemoteToggled(bool),
+    SelectStash(usize),
+    SelectStashFile(usize),
     RemoteDone(Result<String, String>),
 }
 
@@ -437,17 +440,42 @@ impl App {
             Message::DeleteBranchStart => self.start_delete_branch(),
             Message::DeleteBranchConfirm => {
                 if let BranchUi::ConfirmDelete {
-                    name, switch_to, ..
-                } = self.branch_ui.clone()
+                    name,
+                    switch_to,
+                    also_remote,
+                    upstream,
+                    ..
+                } = std::mem::take(&mut self.branch_ui)
                 {
-                    let done = self.with_local_repo(|repo, _| {
+                    let also_remote = also_remote && upstream.is_some();
+                    // Deleting on the remote needs the network, so run it in
+                    // the background either way.
+                    return self.run_local("Deleting branch…", move |repo| {
                         repo.switch_branch(&switch_to, SwitchMode::BringChanges)?;
-                        repo.delete_branch(&name)
+                        if also_remote {
+                            repo.delete_remote_branch(&name)?;
+                        }
+                        repo.delete_branch(&name)?;
+                        Ok(match upstream.filter(|_| also_remote) {
+                            Some(up) => format!("Deleted branch {name} and {up}."),
+                            None => format!("Deleted branch {name}."),
+                        })
                     });
-                    if done {
-                        self.notice = Some(format!("Deleted branch {name}."));
-                    }
-                    self.branch_ui = BranchUi::Idle;
+                }
+            }
+            Message::DeleteRemoteToggled(on) => {
+                if let BranchUi::ConfirmDelete { also_remote, .. } = &mut self.branch_ui {
+                    *also_remote = on;
+                }
+            }
+            Message::SelectStash(index) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_stash(index);
+                }
+            }
+            Message::SelectStashFile(index) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_stash_file(index);
                 }
             }
             Message::StashChanges => {
@@ -696,13 +724,30 @@ impl App {
             ));
             return;
         };
-        let unmerged = Repository::discover(&local.workdir)
-            .and_then(|r| r.unmerged_commits(&name, &switch_to))
+        let repo = Repository::discover(&local.workdir).ok();
+        let unmerged = repo
+            .as_ref()
+            .and_then(|r| r.unmerged_commits(&name, &switch_to).ok())
             .unwrap_or(0);
+        let unmerged_total = repo
+            .as_ref()
+            .and_then(|r| r.commits_not_on(&name, &switch_to).ok())
+            .unwrap_or(0);
+        // Only offer deleting on the remote if the remote branch still exists.
+        let upstream_gone = branches.current().is_some_and(|b| b.upstream_gone);
+        let upstream = repo
+            .as_ref()
+            .and_then(|r| r.upstream_of(&name))
+            .filter(|_| !upstream_gone)
+            .map(|(remote, branch)| format!("{remote}/{branch}"));
+        self.clear_messages();
         self.branch_ui = BranchUi::ConfirmDelete {
             name,
             switch_to,
             unmerged,
+            upstream,
+            unmerged_total,
+            also_remote: false,
         };
     }
 

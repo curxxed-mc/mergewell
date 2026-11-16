@@ -15,6 +15,8 @@ pub enum Tab {
     Changes,
     Files,
     Commits,
+    /// Stashed changes from any branch (local repos only).
+    Stashes,
 }
 
 #[derive(Debug, Clone)]

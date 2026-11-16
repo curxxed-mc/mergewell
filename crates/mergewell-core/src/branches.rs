@@ -1,7 +1,7 @@
 //! Branches and stashes: list, switch, create, rename, delete; stash
 //! uncommitted work per branch and bring it back later.
 
-use crate::{Error, Repository, Result};
+use crate::{Error, FileDiff, Repository, Result, diff};
 
 /// Prefix of stash messages Mergewell creates, followed by the branch name.
 const STASH_PREFIX: &str = "mergewell: ";
@@ -228,6 +228,41 @@ impl Repository {
         Ok(self.git(&args)?.trim().parse().unwrap_or(0))
     }
 
+    /// Commits on `name` that aren't on `into`, ignoring its upstream. This
+    /// is what would be lost if the branch were deleted on the remote too.
+    pub fn commits_not_on(&self, name: &str, into: &str) -> Result<usize> {
+        Ok(self
+            .git(&["rev-list", "--count", name, "--not", into, "--"])?
+            .trim()
+            .parse()
+            .unwrap_or(0))
+    }
+
+    /// The remote and branch name `name` tracks, e.g. ("origin", "feature").
+    pub fn upstream_of(&self, name: &str) -> Option<(String, String)> {
+        let remote = self
+            .git(&["config", "--get", &format!("branch.{name}.remote")])
+            .ok()?
+            .trim()
+            .to_string();
+        let merge = self
+            .git(&["config", "--get", &format!("branch.{name}.merge")])
+            .ok()?;
+        let branch = merge.trim().strip_prefix("refs/heads/")?.to_string();
+        (!remote.is_empty() && remote != ".").then_some((remote, branch))
+    }
+
+    /// Deletes the branch `name` tracks on its remote. Call before deleting
+    /// the local branch, which forgets the tracking info.
+    pub fn delete_remote_branch(&self, name: &str) -> Result<()> {
+        let (remote, branch) = self.upstream_of(name).ok_or_else(|| Error::GitCommand {
+            command: "push --delete".into(),
+            stderr: format!("{name} doesn't track a branch on a remote"),
+        })?;
+        self.git(&["push", "--quiet", &remote, "--delete", &branch])?;
+        Ok(())
+    }
+
     /// Deletes a local branch, even if it has unmerged commits; callers
     /// should check [`Self::unmerged_commits`] and confirm first. Refuses to
     /// delete the current branch.
@@ -276,6 +311,23 @@ impl Repository {
     pub fn restore_stash(&self, index: usize) -> Result<()> {
         self.git(&["stash", "pop", "--quiet", &format!("stash@{{{index}}}")])?;
         Ok(())
+    }
+
+    /// The changes in a stash, new files included.
+    pub fn stash_diff(&self, index: usize) -> Result<Vec<FileDiff>> {
+        let out = self.git(&[
+            "-c",
+            "core.quotePath=false",
+            "stash",
+            "show",
+            "--patch",
+            "--include-untracked",
+            "--find-renames",
+            "--no-color",
+            "--no-ext-diff",
+            &format!("stash@{{{index}}}"),
+        ])?;
+        Ok(diff::parse_git_diff(&out))
     }
 
     pub fn drop_stash(&self, index: usize) -> Result<()> {

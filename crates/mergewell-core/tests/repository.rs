@@ -482,3 +482,55 @@ fn stashing_when_switching_and_restoring() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn deletes_branch_on_remote_and_shows_stash_contents() {
+    use mergewell_core::{DiffStatus, SwitchMode};
+    let (base, repo) = branchy_clone("remote-delete");
+    let dest = repo.workdir().to_path_buf();
+
+    // feature tracks origin/feature.
+    repo.switch_branch("feature", SwitchMode::BringChanges)
+        .unwrap();
+    assert_eq!(
+        repo.upstream_of("feature"),
+        Some(("origin".to_string(), "feature".to_string()))
+    );
+    assert_eq!(repo.upstream_of("nope"), None);
+    // Pushed, so safe locally, but its commit isn't on main.
+    repo.switch_branch("main", SwitchMode::BringChanges)
+        .unwrap();
+    assert_eq!(repo.unmerged_commits("feature", "main").unwrap(), 0);
+    assert_eq!(repo.commits_not_on("feature", "main").unwrap(), 1);
+
+    repo.delete_remote_branch("feature").unwrap();
+    repo.delete_branch("feature").unwrap();
+    repo.fetch().unwrap();
+    let b = repo.branches().unwrap();
+    assert!(!b.exists("feature"));
+    assert!(
+        b.remote_only.is_empty(),
+        "still on remote: {:?}",
+        b.remote_only
+    );
+
+    // Stash contents: an edit and a new file.
+    std::fs::write(dest.join("a.txt"), "a\nmore\n").unwrap();
+    std::fs::write(dest.join("brand-new.txt"), "x\ny\n").unwrap();
+    repo.stash_changes().unwrap();
+    let files = repo.stash_diff(0).unwrap();
+    let summary: Vec<_> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status, f.additions))
+        .collect();
+    assert!(
+        summary.contains(&("a.txt", DiffStatus::Modified, 1)),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&("brand-new.txt", DiffStatus::Added, 2)),
+        "{summary:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

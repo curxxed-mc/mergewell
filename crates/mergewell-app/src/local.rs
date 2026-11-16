@@ -10,7 +10,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::{
-    Branches, ChangeKind, FileChange, Repository, StashEntry, SwitchMode, UpstreamStatus,
+    Branches, ChangeKind, FileChange, FileDiff, Repository, StashEntry, SwitchMode, UpstreamStatus,
 };
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
@@ -36,6 +36,11 @@ pub struct LocalRepo {
     /// The change selected in the Changes tab and its diff.
     selected: Option<String>,
     selected_diff: Option<PreparedDiff>,
+    /// The stash open in the Stashes tab, its files and the shown diff.
+    stash_selected: Option<usize>,
+    stash_files: Vec<FileDiff>,
+    stash_file: usize,
+    stash_diff: Option<PreparedDiff>,
 }
 
 /// UI state owned by the app (so a refresh keeps it) that the local view shows.
@@ -66,7 +71,14 @@ pub enum BranchUi {
     ConfirmDelete {
         name: String,
         switch_to: String,
+        /// Commits lost if only the local branch goes (not on `switch_to`
+        /// and not pushed).
         unmerged: usize,
+        /// The remote branch it tracks, e.g. `origin/feature`, if it exists.
+        upstream: Option<String>,
+        /// Commits not on `switch_to` at all: lost if the remote goes too.
+        unmerged_total: usize,
+        also_remote: bool,
     },
     ConfirmDropStash {
         index: usize,
@@ -131,6 +143,10 @@ impl LocalRepo {
             stashes: repo.stashes()?,
             selected: None,
             selected_diff: None,
+            stash_selected: None,
+            stash_files: Vec::new(),
+            stash_file: 0,
+            stash_diff: None,
             branch: repo.current_branch(),
             upstream: repo.upstream_status(),
             forge: remote_url.as_deref().and_then(mergewell_forge::detect),
@@ -156,7 +172,29 @@ impl LocalRepo {
         {
             fresh.select_change(path.clone());
         }
+        if let Some(index) = self.stash_selected
+            && index < fresh.stashes.len()
+        {
+            fresh.select_stash(index);
+        }
+        if fresh.tab == Tab::Stashes && fresh.stashes.is_empty() {
+            fresh.tab = Tab::Changes;
+        }
         Ok(fresh)
+    }
+
+    /// Opens a stash in the Stashes tab and shows its first file.
+    pub fn select_stash(&mut self, index: usize) {
+        self.stash_selected = Some(index);
+        self.stash_files = Repository::discover(&self.workdir)
+            .and_then(|r| r.stash_diff(index))
+            .unwrap_or_default();
+        self.select_stash_file(0);
+    }
+
+    pub fn select_stash_file(&mut self, index: usize) {
+        self.stash_file = index;
+        self.stash_diff = self.stash_files.get(index).cloned().map(PreparedDiff::new);
     }
 
     /// Shows the diff of one uncommitted change.
@@ -281,10 +319,22 @@ impl LocalRepo {
         .align_y(iced::Center);
 
         let changes_label = format!("Changes ({})", self.changes.len());
-        let tabs = row![
+        let mut tabs = row![
             tab_button("Files", Tab::Files, self.tab),
             tab_button("Commits", Tab::Commits, self.tab),
             tab_button(changes_label, Tab::Changes, self.tab),
+        ]
+        .spacing(8)
+        .align_y(iced::Center);
+        if !self.stashes.is_empty() || self.tab == Tab::Stashes {
+            tabs = tabs.push(tab_button(
+                format!("Stashes ({})", self.stashes.len()),
+                Tab::Stashes,
+                self.tab,
+            ));
+        }
+        let tabs = row![
+            tabs,
             Space::new().width(Fill),
             text(format!("{} files", self.browser.tree().len()))
                 .size(12)
@@ -297,6 +347,7 @@ impl LocalRepo {
             Tab::Files => self.browser.files_view(),
             Tab::Commits => self.browser.commits_view(),
             Tab::Changes => self.changes_view(idle, draft),
+            Tab::Stashes => self.stashes_view(idle, draft.branch_ui),
         };
 
         column![
@@ -452,45 +503,63 @@ impl LocalRepo {
                 name,
                 switch_to,
                 unmerged,
+                upstream,
+                unmerged_total,
+                also_remote,
             } => {
-                let warning = match unmerged {
-                    0 => String::new(),
-                    1 => format!(
+                let lost = if *also_remote {
+                    *unmerged_total
+                } else {
+                    *unmerged
+                };
+                let warning = match (lost, also_remote) {
+                    (0, _) => String::new(),
+                    (1, false) => format!(
                         " It has 1 commit that isn't on {switch_to} or pushed anywhere; it will be lost."
                     ),
-                    n => format!(
+                    (n, false) => format!(
                         " It has {n} commits that aren't on {switch_to} or pushed anywhere; they will be lost."
                     ),
+                    (1, true) => {
+                        format!(" It has 1 commit that isn't on {switch_to}; it will be lost.")
+                    }
+                    (n, true) => {
+                        format!(
+                            " It has {n} commits that aren't on {switch_to}; they will be lost."
+                        )
+                    }
                 };
-                Some(
+                let mut c = column![
                     row![
                         text(format!(
                             "Delete branch {name}? You'll be switched to {switch_to}.{warning}"
                         ))
                         .size(13)
                         .width(Fill)
-                        .style(if *unmerged > 0 {
+                        .style(if lost > 0 {
                             text::danger
                         } else {
                             text::default
                         }),
-                        button(
-                            text(if *unmerged > 0 {
-                                "Delete anyway"
-                            } else {
-                                "Delete"
-                            })
-                            .size(13)
-                        )
-                        .style(button::danger)
-                        .padding([5, 10])
-                        .on_press_maybe(idle.then_some(Message::DeleteBranchConfirm)),
+                        button(text(if lost > 0 { "Delete anyway" } else { "Delete" }).size(13))
+                            .style(button::danger)
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then_some(Message::DeleteBranchConfirm)),
                         small("Cancel", Some(Message::BranchUiCancel)),
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
-                    .into(),
-                )
+                ]
+                .spacing(6);
+                if let Some(upstream) = upstream {
+                    c = c.push(
+                        checkbox(*also_remote)
+                            .label(format!("Also delete {upstream} on the remote"))
+                            .text_size(13)
+                            .on_toggle_maybe(idle.then_some(Message::DeleteRemoteToggled)),
+                    );
+                }
+                Some(c.into())
             }
             BranchUi::ConfirmDropStash { .. } => None,
         };
@@ -539,6 +608,131 @@ impl LocalRepo {
         }
 
         col.into()
+    }
+
+    /// Every stash, from any branch: pick one to see its files and diff,
+    /// then restore it onto the current branch or discard it.
+    fn stashes_view<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
+        if self.stashes.is_empty() {
+            return text("No stashed changes.").size(14).into();
+        }
+        let here = self.branch.as_deref().unwrap_or("HEAD");
+        let list = self.stashes.iter().map(|s| {
+            let from = s.branch.as_deref().unwrap_or("unknown branch");
+            let title = if s.message.starts_with("mergewell: ") {
+                format!("Changes from {from}")
+            } else {
+                s.message.clone()
+            };
+            let mut where_ = format!("on {from}  ·  {}", s.date);
+            if from == here {
+                where_.push_str("  ·  this branch");
+            }
+            button(column![
+                text(title).size(13),
+                text(where_).size(11).style(text::secondary),
+            ])
+            .style(if self.stash_selected == Some(s.index) {
+                button::secondary
+            } else {
+                button::text
+            })
+            .width(Fill)
+            .padding([4, 8])
+            .on_press(Message::SelectStash(s.index))
+            .into()
+        });
+        let mut left = column![scrollable(column(list).spacing(2)).height(Fill)]
+            .spacing(8)
+            .width(Length::Fixed(280.0))
+            .height(Fill);
+
+        let Some(selected) = self
+            .stash_selected
+            .and_then(|i| self.stashes.iter().find(|s| s.index == i))
+        else {
+            return row![
+                left,
+                container(text("Select a stash to see what's in it.").size(14)).center(Fill)
+            ]
+            .spacing(14)
+            .into();
+        };
+
+        let actions: Element<'a, Message> = if *ui
+            == (BranchUi::ConfirmDropStash {
+                index: selected.index,
+            }) {
+            column![
+                text("Discard this stash? This can't be undone.")
+                    .size(12)
+                    .style(text::danger),
+                row![
+                    button(text("Discard").size(13))
+                        .style(button::danger)
+                        .padding([5, 10])
+                        .on_press_maybe(idle.then_some(Message::DropStashConfirm(selected.index))),
+                    button(text("Cancel").size(13))
+                        .style(button::secondary)
+                        .padding([5, 10])
+                        .on_press(Message::BranchUiCancel),
+                ]
+                .spacing(6),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            let free = idle && *ui == BranchUi::Idle;
+            row![
+                button(text(format!("Restore onto {here}")).size(13))
+                    .padding([5, 10])
+                    .on_press_maybe(free.then_some(Message::RestoreStash(selected.index))),
+                button(text("Discard").size(13))
+                    .style(button::secondary)
+                    .padding([5, 10])
+                    .on_press_maybe(free.then_some(Message::DropStashStart(selected.index))),
+            ]
+            .spacing(6)
+            .into()
+        };
+        left = left.push(actions);
+
+        let files = self.stash_files.iter().enumerate().map(|(i, f)| {
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+            button(
+                row![
+                    text(f.status.letter().to_string()).size(12),
+                    text(name).size(13).width(Fill),
+                    text(format!("+{}", f.additions))
+                        .size(11)
+                        .style(text::success),
+                    text(format!("−{}", f.deletions))
+                        .size(11)
+                        .style(text::danger),
+                ]
+                .spacing(6)
+                .align_y(iced::Center),
+            )
+            .style(if i == self.stash_file {
+                button::secondary
+            } else {
+                button::text
+            })
+            .width(Fill)
+            .padding([3, 6])
+            .on_press(Message::SelectStashFile(i))
+            .into()
+        });
+        let files = scrollable(column(files).spacing(1))
+            .width(Length::Fixed(240.0))
+            .height(Fill);
+
+        let diff: Element<'a, Message> = match &self.stash_diff {
+            Some(d) => d.view(),
+            None => text("No file changes in this stash.").into(),
+        };
+
+        row![left, files, diff].spacing(14).height(Fill).into()
     }
 
     fn changes_view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
