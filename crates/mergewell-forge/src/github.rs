@@ -66,6 +66,18 @@ impl GitHubBrowser {
         })
     }
 
+    /// Up to 100 branches, and whether there are more.
+    pub fn branches(&self, owner: &str, name: &str) -> Result<(Vec<String>, bool), ForgeError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        let batch: Vec<Branch> =
+            self.get_json(&format!("{API}/repos/{owner}/{name}/branches?per_page=100"))?;
+        let more = batch.len() == 100;
+        Ok((batch.into_iter().map(|b| b.name).collect(), more))
+    }
+
     /// The latest commits on `branch`, newest first.
     pub fn commits(
         &self,
@@ -122,6 +134,7 @@ impl GitHubBrowser {
                 // No patch but lines changed means GitHub left it out (too big);
                 // no patch and nothing changed is binary or a pure rename.
                 let binary = f.patch.is_none() && f.changes == 0 && status != DiffStatus::Renamed;
+                let too_large = f.patch.is_none() && f.changes > 0;
                 FileDiff {
                     path: f.filename,
                     old_path: f.previous_filename,
@@ -132,6 +145,7 @@ impl GitHubBrowser {
                     patch: f
                         .patch
                         .map(|p| if p.ends_with('\n') { p } else { p + "\n" }),
+                    too_large,
                 }
             })
             .collect();

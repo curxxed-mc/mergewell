@@ -1,0 +1,438 @@
+//! Read-only browsing of GitLab projects (gitlab.com or self-hosted) over
+//! the v4 REST API.
+
+use serde::Deserialize;
+
+use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use crate::github::MAX_FILE_BYTES;
+use crate::http::{Http, encode_component};
+use crate::languages::{self, LanguageShare};
+use crate::{ForgeError, ForgeKind, accounts};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
+
+/// Page limits, so a huge project can't hang the app.
+const MAX_TREE_PAGES: u32 = 50; // 5,000 entries
+const MAX_LIST_PAGES: u32 = 10;
+
+#[derive(Clone)]
+pub struct GitLabBrowser {
+    http: Http,
+    api: String,
+}
+
+impl GitLabBrowser {
+    pub fn new(host: &str, token: Option<String>) -> Self {
+        let auth = token.map(|t| accounts::auth_header(ForgeKind::GitLab, &t));
+        Self {
+            http: Http::new(host, auth),
+            api: accounts::api_base(ForgeKind::GitLab, host),
+        }
+    }
+
+    fn project(&self, full_name: &str) -> String {
+        format!("{}/projects/{}", self.api, encode_component(full_name))
+    }
+
+    pub fn repo(&self, full_name: &str) -> Result<RepoInfo, ForgeError> {
+        #[derive(Deserialize)]
+        struct Project {
+            path_with_namespace: String,
+            description: Option<String>,
+            default_branch: Option<String>,
+            #[serde(default)]
+            star_count: u64,
+            visibility: Option<String>,
+            web_url: String,
+        }
+        let p: Project = self.http.get_json(&self.project(full_name))?;
+        Ok(RepoInfo {
+            full_name: p.path_with_namespace,
+            description: p.description.filter(|d| !d.trim().is_empty()),
+            default_branch: p
+                .default_branch
+                .ok_or_else(|| self.http.error("the repository is empty"))?,
+            stars: p.star_count,
+            private: p.visibility.as_deref() != Some("public"),
+            web_url: p.web_url,
+        })
+    }
+
+    /// The 100 most recently updated branches, and whether there are more.
+    /// One request: a picker doesn't need every branch of a big project.
+    pub fn branches(&self, full_name: &str) -> Result<(Vec<String>, bool), ForgeError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        let url = format!(
+            "{}/repository/branches?per_page=100&sort=updated_desc",
+            self.project(full_name)
+        );
+        let (batch, headers): (Vec<Branch>, _) = self.http.get_json_with_headers(&url)?;
+        Ok((
+            batch.into_iter().map(|b| b.name).collect(),
+            has_next_page(&headers),
+        ))
+    }
+
+    /// The whole file tree. GitLab pages it 100 entries at a time; after the
+    /// first page says how many there are, the rest are fetched in parallel.
+    pub fn tree(&self, full_name: &str, branch: &str) -> Result<Tree, ForgeError> {
+        #[derive(Deserialize)]
+        struct Entry {
+            path: String,
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let base = format!(
+            "{}/repository/tree?ref={}&recursive=true&per_page=100",
+            self.project(full_name),
+            encode_component(branch)
+        );
+        let fetch = |page: u32| -> Result<(Vec<Entry>, ureq::http::HeaderMap), ForgeError> {
+            self.http
+                .get_json_with_headers(&format!("{base}&page={page}"))
+        };
+
+        let (first, headers) = fetch(1)?;
+        let mut pages: Vec<Vec<Entry>> = vec![first];
+        let mut truncated = false;
+        let total_pages = headers
+            .get("x-total-pages")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u32>().ok());
+
+        match total_pages {
+            Some(total) if total > 1 => {
+                let last = total.min(MAX_TREE_PAGES);
+                truncated = total > MAX_TREE_PAGES;
+                let rest = fetch_pages_parallel(2..=last, |page| fetch(page).map(|(e, _)| e))?;
+                pages.extend(rest);
+            }
+            Some(_) => {}
+            // Very large projects omit the total: page through one by one.
+            None => {
+                let mut more = has_next_page(&headers);
+                let mut page = 2;
+                while more {
+                    if page > MAX_TREE_PAGES {
+                        truncated = true;
+                        break;
+                    }
+                    let (batch, h) = fetch(page)?;
+                    more = has_next_page(&h);
+                    pages.push(batch);
+                    page += 1;
+                }
+            }
+        }
+
+        let entries = pages
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let kind = match e.kind.as_str() {
+                    "blob" => EntryKind::File,
+                    "tree" => EntryKind::Dir,
+                    "commit" => EntryKind::Submodule,
+                    _ => return None,
+                };
+                // GitLab's tree has no sizes.
+                Some(TreeEntry {
+                    path: e.path,
+                    kind,
+                    size: None,
+                })
+            })
+            .collect();
+        Ok(Tree::new(entries, truncated))
+    }
+
+    pub fn commits(&self, full_name: &str, branch: &str) -> Result<Vec<CommitSummary>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Commit {
+            id: String,
+            title: String,
+            author_name: String,
+            committed_date: String,
+        }
+        let url = format!(
+            "{}/repository/commits?ref_name={}&per_page=50",
+            self.project(full_name),
+            encode_component(branch)
+        );
+        let commits: Vec<Commit> = self.http.get_json(&url)?;
+        Ok(commits
+            .into_iter()
+            .map(|c| CommitSummary {
+                sha: c.id,
+                summary: c.title,
+                author: c.author_name,
+                date: c.committed_date.get(..10).unwrap_or_default().to_string(),
+            })
+            .collect())
+    }
+
+    pub fn commit(&self, full_name: &str, sha: &str) -> Result<CommitDetail, ForgeError> {
+        #[derive(Deserialize)]
+        struct Commit {
+            id: String,
+            message: String,
+            author_name: String,
+            committed_date: String,
+            #[serde(default)]
+            parent_ids: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Diff {
+            old_path: String,
+            new_path: String,
+            #[serde(default)]
+            new_file: bool,
+            #[serde(default)]
+            renamed_file: bool,
+            #[serde(default)]
+            deleted_file: bool,
+            #[serde(default)]
+            diff: String,
+            #[serde(default)]
+            too_large: bool,
+            #[serde(default)]
+            collapsed: bool,
+        }
+        let base = format!("{}/repository/commits/{}", self.project(full_name), sha);
+        let c: Commit = self.http.get_json(&base)?;
+
+        let mut files = Vec::new();
+        let mut truncated = false;
+        for page in 1..=MAX_LIST_PAGES {
+            let (batch, headers): (Vec<Diff>, _) = self
+                .http
+                .get_json_with_headers(&format!("{base}/diff?per_page=100&page={page}"))?;
+            files.extend(batch.into_iter().map(|d| {
+                let status = if d.new_file {
+                    DiffStatus::Added
+                } else if d.deleted_file {
+                    DiffStatus::Deleted
+                } else if d.renamed_file {
+                    DiffStatus::Renamed
+                } else {
+                    DiffStatus::Modified
+                };
+                let omitted = d.too_large || d.collapsed;
+                let has_hunks = d.diff.starts_with("@@");
+                let (additions, deletions) = count_changes(&d.diff);
+                FileDiff {
+                    path: d.new_path,
+                    old_path: d.renamed_file.then_some(d.old_path),
+                    status,
+                    additions,
+                    deletions,
+                    // Binary files come back with no hunks.
+                    binary: !omitted
+                        && !has_hunks
+                        && status != DiffStatus::Renamed
+                        && !d.diff.is_empty(),
+                    patch: has_hunks.then(|| {
+                        if d.diff.ends_with('\n') {
+                            d.diff
+                        } else {
+                            d.diff + "\n"
+                        }
+                    }),
+                    too_large: omitted,
+                }
+            }));
+            if !has_next_page(&headers) {
+                break;
+            }
+            truncated = page == MAX_LIST_PAGES;
+        }
+
+        Ok(CommitDetail {
+            sha: c.id,
+            message: c.message.trim_end().to_string(),
+            author: c.author_name,
+            date: c.committed_date.get(..10).unwrap_or_default().to_string(),
+            parents: c.parent_ids,
+            files,
+            truncated,
+        })
+    }
+
+    pub fn file(
+        &self,
+        full_name: &str,
+        branch: &str,
+        path: &str,
+    ) -> Result<FileContent, ForgeError> {
+        let url = format!(
+            "{}/repository/files/{}/raw?ref={}",
+            self.project(full_name),
+            encode_component(path),
+            encode_component(branch)
+        );
+        self.http.get_file(&url, MAX_FILE_BYTES)
+    }
+
+    /// GitLab's own language statistics (percentages), since its tree has
+    /// no file sizes to compute them from.
+    pub fn languages(&self, full_name: &str) -> Result<Vec<LanguageShare>, ForgeError> {
+        let stats: std::collections::BTreeMap<String, f64> = self
+            .http
+            .get_json(&format!("{}/languages", self.project(full_name)))?;
+        Ok(languages::from_stats(stats))
+    }
+}
+
+/// Requests that run at once when fetching pages in parallel.
+const PARALLEL_REQUESTS: usize = 8;
+
+/// Fetches `pages` with up to [`PARALLEL_REQUESTS`] at a time, returning
+/// the results in page order. The first error wins.
+fn fetch_pages_parallel<T: Send>(
+    pages: std::ops::RangeInclusive<u32>,
+    fetch: impl Fn(u32) -> Result<T, ForgeError> + Sync,
+) -> Result<Vec<T>, ForgeError> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages: Vec<u32> = pages.collect();
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<T, ForgeError>>>> =
+        Mutex::new((0..pages.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL_REQUESTS.min(pages.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&page) = pages.get(i) else { break };
+                    let result = fetch(page);
+                    let failed = result.is_err();
+                    results.lock().expect("results lock")[i] = Some(result);
+                    if failed {
+                        // Stop handing out work; others finish their page.
+                        next.store(pages.len(), Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(pages.len());
+    for slot in results.into_inner().expect("results lock") {
+        match slot {
+            Some(Ok(v)) => out.push(v),
+            Some(Err(e)) => return Err(e),
+            None => {} // skipped after an error elsewhere
+        }
+    }
+    Ok(out)
+}
+
+fn has_next_page(headers: &ureq::http::HeaderMap) -> bool {
+    headers
+        .get("x-next-page")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Added and removed lines in hunk text.
+fn count_changes(diff: &str) -> (usize, usize) {
+    let mut add = 0;
+    let mut del = 0;
+    for line in diff.lines() {
+        match line.as_bytes().first() {
+            Some(b'+') => add += 1,
+            Some(b'-') => del += 1,
+            _ => {}
+        }
+    }
+    (add, del)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_pages_keep_order_and_report_errors() {
+        let ok = fetch_pages_parallel(1..=20, |p| Ok::<_, ForgeError>(p * 10)).unwrap();
+        assert_eq!(ok, (1..=20).map(|p| p * 10).collect::<Vec<_>>());
+        let err = fetch_pages_parallel(1..=20, |p| {
+            if p == 7 {
+                Err(ForgeError::NotImplemented(ForgeKind::GitLab))
+            } else {
+                Ok(p)
+            }
+        });
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn counts_hunk_lines() {
+        assert_eq!(count_changes("@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"), (2, 1));
+        assert_eq!(count_changes(""), (0, 0));
+    }
+
+    /// Browses a public gitlab.com project. `cargo test -p mergewell-forge gitlab -- --ignored`
+    #[test]
+    #[ignore]
+    fn browses_a_public_gitlab_project() {
+        let gl = GitLabBrowser::new("gitlab.com", None);
+        let name = "gitlab-org/gitlab-shell";
+        let info = gl.repo(name).unwrap();
+        assert_eq!(info.full_name, name);
+        assert!(!info.private);
+        let (branches, _more) = gl.branches(name).unwrap();
+        assert!(!branches.is_empty() && branches.len() <= 100);
+        // Several pages (313 entries at the time of writing), fetched in parallel.
+        let tree = gl.tree(name, &info.default_branch).unwrap();
+        assert!(tree.len() > 100, "tree pagination: {} entries", tree.len());
+        assert!(tree.get("go.mod").is_some());
+        let readme = tree.readme().unwrap();
+        assert!(matches!(
+            gl.file(name, &info.default_branch, &readme.path).unwrap(),
+            FileContent::Text(t) if !t.is_empty()
+        ));
+        let commits = gl.commits(name, &info.default_branch).unwrap();
+        assert!(!commits.is_empty());
+        let detail = gl.commit(name, &commits[0].sha).unwrap();
+        assert_eq!(detail.sha, commits[0].sha);
+        assert!(!detail.files.is_empty());
+        let langs = gl.languages(name).unwrap();
+        assert_eq!(langs[0].name, "Go");
+        assert!(matches!(
+            gl.repo("gitlab-org/definitely-not-a-project-xyz"),
+            Err(ForgeError::NotFound { .. })
+        ));
+    }
+
+    /// The same tree fetched page by page and in parallel must match.
+    #[test]
+    #[ignore]
+    fn parallel_tree_matches_sequential() {
+        let gl = GitLabBrowser::new("gitlab.com", None);
+        let name = "gitlab-org/gitlab-shell";
+        let parallel = gl.tree(name, "main").unwrap();
+        let mut sequential = Vec::new();
+        for page in 1..=MAX_TREE_PAGES {
+            #[derive(Deserialize)]
+            struct Entry {
+                path: String,
+            }
+            let url = format!(
+                "{}/repository/tree?ref=main&recursive=true&per_page=100&page={page}",
+                gl.project(name)
+            );
+            let (batch, headers): (Vec<Entry>, _) = gl.http.get_json_with_headers(&url).unwrap();
+            sequential.extend(batch.into_iter().map(|e| e.path));
+            if !has_next_page(&headers) {
+                break;
+            }
+        }
+        let mut got: Vec<_> = parallel.entries().iter().map(|e| e.path.clone()).collect();
+        got.sort();
+        sequential.sort();
+        assert_eq!(got, sequential);
+    }
+}

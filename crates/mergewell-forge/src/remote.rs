@@ -29,8 +29,18 @@ impl RepoRef {
 /// aren't recognised; self-hosted instances on custom domains will be
 /// configured explicitly by the user later.
 pub fn detect(remote_url: &str) -> Option<RepoRef> {
+    detect_with(remote_url, |_| None)
+}
+
+/// Like [`detect`], but `known_host` can say what kind of forge an
+/// otherwise unrecognised host is (e.g. a self-hosted GitLab on a custom
+/// domain the user has an account on). Well-known hosts win.
+pub fn detect_with(
+    remote_url: &str,
+    known_host: impl Fn(&str) -> Option<ForgeKind>,
+) -> Option<RepoRef> {
     let (host, path) = split_host_and_path(remote_url.trim())?;
-    let kind = kind_for_host(&host)?;
+    let kind = kind_for_host(&host).or_else(|| known_host(&host))?;
 
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -167,6 +177,23 @@ mod tests {
         assert_eq!(detect("https://example.com/a/b.git"), None);
         assert_eq!(detect("/home/me/repos/thing"), None);
         assert_eq!(detect("https://github.com/a/b/c"), None);
+    }
+
+    #[test]
+    fn custom_domains_via_known_hosts() {
+        let known = |h: &str| (h == "framagit.org").then_some(ForgeKind::GitLab);
+        let r = detect_with("https://framagit.org/group/sub/app.git", known).unwrap();
+        assert_eq!(
+            (r.kind, r.owner.as_str(), r.name.as_str()),
+            (ForgeKind::GitLab, "group/sub", "app")
+        );
+        assert_eq!(detect("https://framagit.org/group/app"), None);
+        // Well-known hosts aren't overridden.
+        let wrong = |_: &str| Some(ForgeKind::GitLab);
+        assert_eq!(
+            detect_with("https://github.com/a/b", wrong).unwrap().kind,
+            ForgeKind::GitHub
+        );
     }
 
     #[test]

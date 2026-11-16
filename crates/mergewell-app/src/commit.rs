@@ -203,7 +203,7 @@ fn file_diff_view<'a>(
     let body: Element<'_, Message> = if file.binary {
         text("Binary file changed; no text diff.").into()
     } else if file.patch.is_none() {
-        if file.additions + file.deletions > 0 {
+        if file.too_large || file.additions + file.deletions > 0 {
             text("This diff is too large to show here.").into()
         } else if file.status == DiffStatus::Renamed {
             text("Renamed without changes.").into()

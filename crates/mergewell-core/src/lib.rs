@@ -312,6 +312,7 @@ impl Repository {
             deletions: 0,
             binary,
             patch,
+            too_large: false,
         }
     }
 

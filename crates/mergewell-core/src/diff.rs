@@ -35,6 +35,8 @@ pub struct FileDiff {
     /// Hunks, starting at the first `@@` line. `None` when there's no
     /// textual diff (binary, pure rename, or the forge left it out).
     pub patch: Option<String>,
+    /// The forge left this diff out for being too large.
+    pub too_large: bool,
 }
 
 impl FileDiff {
@@ -183,6 +185,7 @@ pub fn parse_git_diff(output: &str) -> Vec<FileDiff> {
                 deletions: 0,
                 binary: false,
                 patch: None,
+                too_large: false,
             });
             continue;
         }

@@ -1,0 +1,293 @@
+//! Read-only browsing of Forgejo and Gitea repositories (Codeberg,
+//! gitea.com, self-hosted) over the v1 REST API.
+
+use serde::Deserialize;
+
+use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use crate::github::{MAX_FILE_BYTES, encode_path};
+use crate::http::{Http, encode_component};
+use crate::{ForgeError, ForgeKind, accounts};
+use mergewell_core::{CommitDetail, diff};
+
+const MAX_TREE_PAGES: u32 = 20; // 1,000 entries per page
+/// Diffs bigger than this are cut off.
+const MAX_DIFF_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct ForgejoBrowser {
+    http: Http,
+    api: String,
+}
+
+impl ForgejoBrowser {
+    pub fn new(host: &str, token: Option<String>) -> Self {
+        let auth = token.map(|t| accounts::auth_header(ForgeKind::Forgejo, &t));
+        Self {
+            http: Http::new(host, auth),
+            api: accounts::api_base(ForgeKind::Forgejo, host),
+        }
+    }
+
+    fn repo_url(&self, owner: &str, name: &str) -> String {
+        format!(
+            "{}/repos/{}/{}",
+            self.api,
+            encode_component(owner),
+            encode_component(name)
+        )
+    }
+
+    pub fn repo(&self, owner: &str, name: &str) -> Result<RepoInfo, ForgeError> {
+        #[derive(Deserialize)]
+        struct Repo {
+            full_name: String,
+            description: Option<String>,
+            default_branch: String,
+            #[serde(default)]
+            stars_count: u64,
+            #[serde(default)]
+            private: bool,
+            html_url: String,
+            #[serde(default)]
+            empty: bool,
+        }
+        let r: Repo = self.http.get_json(&self.repo_url(owner, name))?;
+        if r.empty {
+            return Err(self.http.error("the repository is empty"));
+        }
+        Ok(RepoInfo {
+            full_name: r.full_name,
+            description: r.description.filter(|d| !d.trim().is_empty()),
+            default_branch: r.default_branch,
+            stars: r.stars_count,
+            private: r.private,
+            web_url: r.html_url,
+        })
+    }
+
+    /// Up to 100 branches (two pages of 50), and whether there are more.
+    pub fn branches(&self, owner: &str, name: &str) -> Result<(Vec<String>, bool), ForgeError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        const LIMIT: usize = 50;
+        let base = format!("{}/branches?limit={LIMIT}", self.repo_url(owner, name));
+        let mut names = Vec::new();
+        for page in 1..=2 {
+            let batch: Vec<Branch> = self.http.get_json(&format!("{base}&page={page}"))?;
+            let full = batch.len() == LIMIT;
+            names.extend(batch.into_iter().map(|b| b.name));
+            if !full {
+                return Ok((names, false));
+            }
+        }
+        Ok((names, true))
+    }
+
+    pub fn tree(&self, owner: &str, name: &str, branch: &str) -> Result<Tree, ForgeError> {
+        #[derive(Deserialize)]
+        struct Page {
+            #[serde(default)]
+            tree: Vec<Entry>,
+            #[serde(default)]
+            truncated: bool,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            path: String,
+            #[serde(rename = "type")]
+            kind: String,
+            size: Option<u64>,
+        }
+        let base = format!(
+            "{}/git/trees/{}?recursive=true&per_page=1000",
+            self.repo_url(owner, name),
+            encode_component(branch)
+        );
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for page in 1..=MAX_TREE_PAGES {
+            let p: Page = self.http.get_json(&format!("{base}&page={page}"))?;
+            entries.extend(p.tree.into_iter().filter_map(|e| {
+                let kind = match e.kind.as_str() {
+                    "blob" => EntryKind::File,
+                    "tree" => EntryKind::Dir,
+                    "commit" => EntryKind::Submodule,
+                    _ => return None,
+                };
+                Some(TreeEntry {
+                    path: e.path,
+                    size: (kind == EntryKind::File).then_some(e.size).flatten(),
+                    kind,
+                })
+            }));
+            if !p.truncated {
+                break;
+            }
+            truncated = page == MAX_TREE_PAGES;
+        }
+        Ok(Tree::new(entries, truncated))
+    }
+
+    pub fn commits(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+    ) -> Result<Vec<CommitSummary>, ForgeError> {
+        let url = format!(
+            "{}/commits?sha={}&limit=50&stat=false&files=false&verification=false",
+            self.repo_url(owner, name),
+            encode_component(branch)
+        );
+        let commits: Vec<ApiCommit> = self.http.get_json(&url)?;
+        Ok(commits
+            .into_iter()
+            .map(|c| CommitSummary {
+                summary: c
+                    .commit
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+                date: c
+                    .commit
+                    .author
+                    .date
+                    .get(..10)
+                    .unwrap_or_default()
+                    .to_string(),
+                sha: c.sha,
+            })
+            .collect())
+    }
+
+    /// Message from the commit endpoint; diff from the `.diff` endpoint,
+    /// which returns standard git diff text.
+    pub fn commit(&self, owner: &str, name: &str, sha: &str) -> Result<CommitDetail, ForgeError> {
+        #[derive(Deserialize)]
+        struct Parent {
+            sha: String,
+        }
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(flatten)]
+            base: ApiCommit,
+            #[serde(default)]
+            parents: Vec<Parent>,
+        }
+        let base = format!(
+            "{}/git/commits/{}",
+            self.repo_url(owner, name),
+            encode_component(sha)
+        );
+        let c: Full = self
+            .http
+            .get_json(&format!("{base}?stat=false&files=false&verification=false"))?;
+        let diff_text = self
+            .http
+            .get_text(&format!("{base}.diff"), MAX_DIFF_BYTES)?;
+        Ok(CommitDetail {
+            files: diff::parse_git_diff(&diff_text),
+            message: c.base.commit.message.trim_end().to_string(),
+            author: c
+                .base
+                .author
+                .map(|a| a.login)
+                .unwrap_or(c.base.commit.author.name),
+            date: c
+                .base
+                .commit
+                .author
+                .date
+                .get(..10)
+                .unwrap_or_default()
+                .to_string(),
+            parents: c.parents.into_iter().map(|p| p.sha).collect(),
+            sha: c.base.sha,
+            truncated: false,
+        })
+    }
+
+    pub fn file(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        path: &str,
+        size: Option<u64>,
+    ) -> Result<FileContent, ForgeError> {
+        if size.is_some_and(|s| s > MAX_FILE_BYTES) {
+            return Ok(FileContent::TooLarge(size.unwrap_or_default()));
+        }
+        let url = format!(
+            "{}/raw/{}?ref={}",
+            self.repo_url(owner, name),
+            encode_path(path),
+            encode_component(branch)
+        );
+        self.http.get_file(&url, MAX_FILE_BYTES)
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiCommit {
+    sha: String,
+    commit: ApiCommitDetail,
+    author: Option<ApiUser>,
+}
+
+#[derive(Deserialize)]
+struct ApiCommitDetail {
+    message: String,
+    author: ApiGitAuthor,
+}
+
+#[derive(Deserialize)]
+struct ApiGitAuthor {
+    name: String,
+    date: String,
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    login: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Browses a public Codeberg repo. `cargo test -p mergewell-forge forgejo -- --ignored`
+    #[test]
+    #[ignore]
+    fn browses_a_public_codeberg_repo() {
+        let fj = ForgejoBrowser::new("codeberg.org", None);
+        let (owner, name) = ("Codeberg", "pages-server");
+        let info = fj.repo(owner, name).unwrap();
+        assert_eq!(info.full_name, "Codeberg/pages-server");
+        let (branches, _more) = fj.branches(owner, name).unwrap();
+        assert!(branches.contains(&info.default_branch));
+        let tree = fj.tree(owner, name, &info.default_branch).unwrap();
+        assert!(tree.get("go.mod").is_some());
+        assert!(tree.get("go.mod").unwrap().size.is_some());
+        let readme = tree.readme().unwrap();
+        assert!(matches!(
+            fj.file(owner, name, &info.default_branch, &readme.path, readme.size).unwrap(),
+            FileContent::Text(t) if !t.is_empty()
+        ));
+        let commits = fj.commits(owner, name, &info.default_branch).unwrap();
+        assert!(!commits.is_empty());
+        let detail = fj.commit(owner, name, &commits[0].sha).unwrap();
+        assert_eq!(detail.sha, commits[0].sha);
+        assert_eq!(detail.summary(), commits[0].summary);
+        assert!(!detail.files.is_empty());
+        assert!(matches!(
+            fj.repo("Codeberg", "definitely-not-a-repo-xyz"),
+            Err(ForgeError::NotFound { .. })
+        ));
+    }
+}

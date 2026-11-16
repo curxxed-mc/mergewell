@@ -1,0 +1,105 @@
+//! One read-only browsing API over GitHub, GitLab and Forgejo/Gitea, so the
+//! app doesn't care which forge a repository lives on.
+
+use mergewell_core::CommitDetail;
+
+use crate::browse::{CommitSummary, FileContent, RepoInfo, Tree};
+use crate::forgejo::ForgejoBrowser;
+use crate::github::GitHubBrowser;
+use crate::gitlab::GitLabBrowser;
+use crate::languages::{self, LanguageShare};
+use crate::{ForgeError, ForgeKind, RepoRef};
+
+#[derive(Clone)]
+pub enum ForgeClient {
+    GitHub(GitHubBrowser),
+    GitLab(GitLabBrowser),
+    Forgejo(ForgejoBrowser),
+}
+
+impl std::fmt::Debug for ForgeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GitHub(_) => "ForgeClient::GitHub",
+            Self::GitLab(_) => "ForgeClient::GitLab",
+            Self::Forgejo(_) => "ForgeClient::Forgejo",
+        })
+    }
+}
+
+impl ForgeClient {
+    /// A client for `kind` at `host`, signed in with `token` if given.
+    /// For github.com without a token, prefer [`GitHubBrowser::from_env`].
+    pub fn new(kind: ForgeKind, host: &str, token: Option<String>) -> Self {
+        match kind {
+            ForgeKind::GitHub => Self::GitHub(GitHubBrowser::new(token)),
+            ForgeKind::GitLab => Self::GitLab(GitLabBrowser::new(host, token)),
+            ForgeKind::Forgejo => Self::Forgejo(ForgejoBrowser::new(host, token)),
+        }
+    }
+
+    pub fn repo(&self, r: &RepoRef) -> Result<RepoInfo, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.repo(&r.owner, &r.name),
+            Self::GitLab(c) => c.repo(&r.full_name()),
+            Self::Forgejo(c) => c.repo(&r.owner, &r.name),
+        }
+    }
+
+    /// Up to ~100 branches, and whether the forge has more.
+    pub fn branches(&self, r: &RepoRef) -> Result<(Vec<String>, bool), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.branches(&r.owner, &r.name),
+            Self::GitLab(c) => c.branches(&r.full_name()),
+            Self::Forgejo(c) => c.branches(&r.owner, &r.name),
+        }
+    }
+
+    pub fn tree(&self, r: &RepoRef, branch: &str) -> Result<Tree, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.tree(&r.owner, &r.name, branch),
+            Self::GitLab(c) => c.tree(&r.full_name(), branch),
+            Self::Forgejo(c) => c.tree(&r.owner, &r.name, branch),
+        }
+    }
+
+    pub fn commits(&self, r: &RepoRef, branch: &str) -> Result<Vec<CommitSummary>, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.commits(&r.owner, &r.name, branch),
+            Self::GitLab(c) => c.commits(&r.full_name(), branch),
+            Self::Forgejo(c) => c.commits(&r.owner, &r.name, branch),
+        }
+    }
+
+    pub fn commit(&self, r: &RepoRef, sha: &str) -> Result<CommitDetail, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.commit(&r.owner, &r.name, sha),
+            Self::GitLab(c) => c.commit(&r.full_name(), sha),
+            Self::Forgejo(c) => c.commit(&r.owner, &r.name, sha),
+        }
+    }
+
+    /// `size` comes from the tree, when known, to skip downloading big files.
+    pub fn file(
+        &self,
+        r: &RepoRef,
+        branch: &str,
+        path: &str,
+        size: Option<u64>,
+    ) -> Result<FileContent, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.file(&r.owner, &r.name, branch, path, size),
+            Self::GitLab(c) => c.file(&r.full_name(), branch, path),
+            Self::Forgejo(c) => c.file(&r.owner, &r.name, branch, path, size),
+        }
+    }
+
+    /// Language breakdown: from the tree's file sizes where the forge gives
+    /// them (consistent vendored/prose rules), else the forge's own stats.
+    pub fn languages(&self, r: &RepoRef, tree: &Tree) -> Vec<LanguageShare> {
+        match self {
+            Self::GitLab(c) => c.languages(&r.full_name()).unwrap_or_default(),
+            _ => languages::breakdown(tree),
+        }
+    }
+}

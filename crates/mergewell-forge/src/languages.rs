@@ -8,7 +8,7 @@ use crate::browse::{EntryKind, Tree};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageShare {
-    pub name: &'static str,
+    pub name: String,
     /// `0xRRGGBB`.
     pub color: u32,
     pub bytes: u64,
@@ -38,15 +38,101 @@ pub fn breakdown(tree: &Tree) -> Vec<LanguageShare> {
     let mut shares: Vec<_> = totals
         .into_iter()
         .map(|(name, color, bytes)| LanguageShare {
-            name,
+            name: name.to_string(),
             color,
             bytes,
             percent: bytes as f32 * 100.0 / sum as f32,
         })
         .collect();
-    shares.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(b.name)));
+    shares.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
     shares
 }
+
+/// Builds a breakdown from a forge's own statistics: language name to
+/// bytes (Forgejo) or to percent (GitLab). Values only need to be
+/// proportional.
+pub fn from_stats(stats: impl IntoIterator<Item = (String, f64)>) -> Vec<LanguageShare> {
+    let stats: Vec<(String, f64)> = stats.into_iter().filter(|(_, v)| *v > 0.0).collect();
+    let sum: f64 = stats.iter().map(|(_, v)| v).sum();
+    if sum <= 0.0 {
+        return Vec::new();
+    }
+    let mut shares: Vec<_> = stats
+        .into_iter()
+        .map(|(name, value)| LanguageShare {
+            color: color_for_name(&name),
+            bytes: value.round() as u64,
+            percent: (value * 100.0 / sum) as f32,
+            name,
+        })
+        .collect();
+    shares.sort_by(|a, b| b.percent.total_cmp(&a.percent).then(a.name.cmp(&b.name)));
+    shares
+}
+
+/// Linguist colour for a language name; grey for unknown ones.
+pub fn color_for_name(name: &str) -> u32 {
+    COLORS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map_or(0x8b949e, |(_, c)| *c)
+}
+
+const COLORS: &[(&str, u32)] = &[
+    ("Dockerfile", 0x384d54),
+    ("Makefile", 0x427819),
+    ("CMake", 0xDA3434),
+    ("Rust", 0xdea584),
+    ("Kotlin", 0xA97BFF),
+    ("Java", 0xb07219),
+    ("Python", 0x3572A5),
+    ("JavaScript", 0xf1e05a),
+    ("TypeScript", 0x3178c6),
+    ("Go", 0x00ADD8),
+    ("C", 0x555555),
+    ("C++", 0xf34b7d),
+    ("C#", 0x178600),
+    ("Swift", 0xF05138),
+    ("Objective-C", 0x438eff),
+    ("Ruby", 0x701516),
+    ("PHP", 0x4F5D95),
+    ("Shell", 0x89e051),
+    ("PowerShell", 0x012456),
+    ("Batchfile", 0xC1F12E),
+    ("HTML", 0xe34c26),
+    ("CSS", 0x663399),
+    ("SCSS", 0xc6538c),
+    ("Vue", 0x41b883),
+    ("Svelte", 0xff3e00),
+    ("Dart", 0x00B4AB),
+    ("Lua", 0x000080),
+    ("Zig", 0xec915c),
+    ("Haskell", 0x5e5086),
+    ("Elixir", 0x6e4a7e),
+    ("Erlang", 0xB83998),
+    ("Scala", 0xc22d40),
+    ("Clojure", 0xdb5855),
+    ("Groovy", 0x4298b8),
+    ("Nix", 0x7e7eff),
+    ("R", 0x198CE7),
+    ("Julia", 0xa270ba),
+    ("Perl", 0x0298c3),
+    ("OCaml", 0x3be133),
+    ("F#", 0xb845fc),
+    ("Vim Script", 0x199f4b),
+    ("Emacs Lisp", 0xc065db),
+    ("Assembly", 0x6E4C13),
+    ("Shader", 0x5686a5),
+    ("TeX", 0x3D6117),
+    ("QML", 0x44a51c),
+    ("Markdown", 0x083fa1),
+    ("Jupyter Notebook", 0xDA5B0B),
+    ("Roff", 0xecdebe),
+    ("Smarty", 0xf0c040),
+    ("Starlark", 0x76d275),
+    ("Meson", 0x007800),
+    ("Vala", 0xa56de2),
+];
 
 fn is_vendored(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -149,10 +235,26 @@ mod tests {
             ("web/app.min.js".to_string(), Some(4_000)),
         ]);
         let shares = breakdown(&tree);
-        let names: Vec<_> = shares.iter().map(|s| (s.name, s.bytes)).collect();
+        let names: Vec<_> = shares.iter().map(|s| (s.name.as_str(), s.bytes)).collect();
         assert_eq!(names, [("Kotlin", 900), ("Shell", 250)]);
         assert!((shares[0].percent - 900.0 * 100.0 / 1150.0).abs() < 0.01);
         assert!((shares.iter().map(|s| s.percent).sum::<f32>() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn breakdown_from_forge_stats() {
+        let shares = from_stats([
+            ("Rust".to_string(), 75.0),
+            ("Shell".to_string(), 25.0),
+            ("Brainfuck".to_string(), 0.0),
+        ]);
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0].name, "Rust");
+        assert_eq!(shares[0].color, 0xdea584);
+        assert!((shares[0].percent - 75.0).abs() < 0.01);
+        assert_eq!(color_for_name("rust"), 0xdea584);
+        assert_eq!(color_for_name("Nonexistent"), 0x8b949e);
+        assert!(from_stats(Vec::new()).is_empty());
     }
 
     #[test]

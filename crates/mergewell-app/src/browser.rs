@@ -81,6 +81,15 @@ impl Browser {
         }
     }
 
+    /// Uses a forge's own language stats instead of computing them from the
+    /// tree (GitLab's tree has no file sizes). Empty keeps the computed ones.
+    pub fn with_languages(mut self, languages: Vec<LanguageShare>) -> Self {
+        if !languages.is_empty() {
+            self.languages = languages;
+        }
+        self
+    }
+
     pub fn tree(&self) -> &Tree {
         &self.tree
     }
@@ -149,7 +158,7 @@ impl Browser {
         let legend = row(self.languages.iter().map(|l| {
             row![
                 text("●").size(13).color(color(l.color)),
-                text(l.name).size(13),
+                text(l.name.as_str()).size(13),
                 text(format!("{:.1}%", l.percent))
                     .size(12)
                     .style(text::secondary),

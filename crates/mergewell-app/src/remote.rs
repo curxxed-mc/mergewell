@@ -3,7 +3,7 @@
 use iced::widget::{Space, button, column, pick_list, row, text};
 use iced::{Element, Fill};
 use mergewell_core::{list_remote_branches, normalize_clone_url};
-use mergewell_forge::{FileContent, ForgeKind, GitHubBrowser, RepoInfo, RepoRef};
+use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
 
 use crate::browser::{Browser, Tab, tab_button};
 use crate::{Message, bold};
@@ -22,58 +22,80 @@ pub struct RemoteRepo {
     forge: Option<RepoRef>,
     info: Option<RepoInfo>,
     branches: Vec<String>,
+    /// The forge has more branches than were listed.
+    more_branches: bool,
     branch: Option<String>,
     /// `None` while the selected branch is loading.
     content: Option<BranchContent>,
-    /// Why files/history aren't available (non-GitHub hosts for now).
+    /// Why files/history aren't available (unrecognised host).
     note: Option<String>,
     tab: Tab,
+    /// The API client for this repo's forge, if recognised.
+    client: Option<ForgeClient>,
 }
 
 impl RemoteRepo {
-    /// Fetches branches, repo info and the default branch. Blocking.
-    pub fn load(gh: &GitHubBrowser, input: &str) -> Result<Self, String> {
+    /// Loads repo info, branches and the default branch's content through
+    /// the forge's API, or just the branch list via `git ls-remote` when the
+    /// host isn't recognised. Blocking.
+    pub fn load(
+        input: &str,
+        forge: Option<RepoRef>,
+        client: Option<ForgeClient>,
+    ) -> Result<Self, String> {
         let url = normalize_clone_url(input);
-        let forge = mergewell_forge::detect(&url);
-        let refs = list_remote_branches(&url).map_err(|e| e.to_string())?;
-
         let mut repo = Self {
             url,
             forge: forge.clone(),
             info: None,
-            branches: refs.branches,
-            branch: refs.default_branch,
+            branches: Vec::new(),
+            more_branches: false,
+            branch: None,
             content: None,
             note: None,
             tab: Tab::Files,
+            client: client.clone(),
         };
 
-        match forge {
-            Some(r) if r.kind == ForgeKind::GitHub => {
-                let info = gh.repo(&r.owner, &r.name).map_err(|e| e.to_string())?;
+        match (forge, client) {
+            (Some(r), Some(client)) => {
+                let info = client.repo(&r).map_err(|e| e.to_string())?;
                 let branch = info.default_branch.clone();
-                repo.content = Some(load_branch(gh, &r, &branch)?);
+                // The branch list and the default branch's content don't
+                // depend on each other: fetch them at the same time.
+                let (listed, content) = std::thread::scope(|s| {
+                    let listed = s.spawn(|| client.branches(&r).unwrap_or_default());
+                    let content = load_branch(&client, &r, &branch);
+                    (listed.join().unwrap_or_default(), content)
+                });
+                let (mut branches, more) = listed;
+                // Big projects only list some branches; always include the default.
+                if !branches.contains(&branch) {
+                    branches.push(branch.clone());
+                }
+                branches.sort_by_key(|b| (*b != branch, b.to_lowercase()));
+                repo.more_branches = more;
+                repo.content = Some(content?);
+                repo.branches = branches;
                 repo.branch = Some(branch);
                 repo.info = Some(info);
             }
-            Some(r) => {
-                repo.note = Some(format!(
-                    "Showing branches only. Browsing files and history on {} is coming next.",
-                    r.kind
-                ));
-            }
-            None => {
+            _ => {
+                let refs = list_remote_branches(&repo.url).map_err(|e| e.to_string())?;
+                repo.branches = refs.branches;
+                repo.branch = refs.default_branch;
                 repo.note = Some(
-                    "Showing branches only: this host isn't one Mergewell recognises yet.".into(),
+                    "Showing branches only: Mergewell doesn't recognise this host. If it's a self-hosted GitLab, Forgejo or Gitea, add an account for it in Accounts to browse files and history."
+                        .into(),
                 );
             }
         }
         Ok(repo)
     }
 
-    /// The forge to load files and history from (GitHub only for now).
-    pub fn forge(&self) -> Option<&RepoRef> {
-        self.forge.as_ref().filter(|r| r.kind == ForgeKind::GitHub)
+    /// The forge to load files and history from, with its client.
+    pub fn loader(&self) -> Option<(ForgeClient, RepoRef)> {
+        Some((self.client.clone()?, self.forge.clone()?))
     }
 
     pub fn browser_mut(&mut self) -> Option<&mut Browser> {
@@ -88,7 +110,7 @@ impl RemoteRepo {
     pub fn select_branch(&mut self, branch: String) -> bool {
         let changed = self.branch.as_ref() != Some(&branch);
         self.branch = Some(branch);
-        if changed && self.forge().is_some() {
+        if changed && self.loader().is_some() {
             self.content = None;
             return true;
         }
@@ -122,7 +144,11 @@ impl RemoteRepo {
             meta.push(if info.private { "private" } else { "public" }.into());
             meta.push(format!("★ {}", info.stars));
         }
-        meta.push(format!("{} branch(es)", self.branches.len()));
+        meta.push(if self.more_branches {
+            format!("{}+ branches (most recent shown)", self.branches.len())
+        } else {
+            format!("{} branch(es)", self.branches.len())
+        });
         meta.push("not on disk".into());
 
         let mut info_col = column![text(title).size(24).font(bold())].spacing(4);
@@ -160,7 +186,7 @@ impl RemoteRepo {
         ]
         .spacing(8)
         .align_y(iced::Center);
-        if self.forge().is_some() {
+        if self.loader().is_some() {
             controls = controls
                 .push(Space::new().width(16))
                 .push(tab_button("Files", Tab::Files, self.tab))
@@ -187,24 +213,67 @@ impl RemoteRepo {
     }
 }
 
-/// Loads tree, commits and README for one branch from GitHub. Blocking.
-pub fn load_branch(gh: &GitHubBrowser, r: &RepoRef, branch: &str) -> Result<BranchContent, String> {
-    let tree = gh
-        .tree(&r.owner, &r.name, branch)
-        .map_err(|e| e.to_string())?;
-    let commits = gh
-        .commits(&r.owner, &r.name, branch)
-        .map_err(|e| e.to_string())?;
+/// Loads tree, commits, README and languages for one branch, running the
+/// independent requests in parallel. Blocking.
+pub fn load_branch(
+    client: &ForgeClient,
+    r: &RepoRef,
+    branch: &str,
+) -> Result<BranchContent, String> {
+    let (tree, commits, gitlab_languages) = std::thread::scope(|s| {
+        let commits = s.spawn(|| client.commits(r, branch));
+        // GitLab's language stats don't need the tree; fetch them alongside.
+        let languages = s.spawn(|| match client {
+            ForgeClient::GitLab(_) => client.languages(r, &mergewell_forge::Tree::default()),
+            _ => Vec::new(),
+        });
+        let tree = client.tree(r, branch);
+        (
+            tree,
+            commits.join().expect("commits thread"),
+            languages.join().unwrap_or_default(),
+        )
+    });
+    let tree = tree.map_err(|e| e.to_string())?;
+    let commits = commits.map_err(|e| e.to_string())?;
     // A README that fails to load just isn't shown.
-    let readme =
-        tree.readme().and_then(
-            |e| match gh.file(&r.owner, &r.name, branch, &e.path, e.size) {
-                Ok(FileContent::Text(t)) => Some(t),
-                _ => None,
-            },
-        );
+    let readme = tree
+        .readme()
+        .and_then(|e| match client.file(r, branch, &e.path, e.size) {
+            Ok(FileContent::Text(t)) => Some(t),
+            _ => None,
+        });
+    let languages = if gitlab_languages.is_empty() {
+        client.languages(r, &tree)
+    } else {
+        gitlab_languages
+    };
     Ok(BranchContent {
         branch: branch.to_string(),
-        browser: Browser::new(tree, commits, readme),
+        browser: Browser::new(tree, commits, readme).with_languages(languages),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opens a large public GitLab project the way the app does.
+    /// `cargo test -p mergewell-app opens_large -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn opens_large_gitlab_project_quickly() {
+        let url = "https://gitlab.com/gitlab-org/editor-extensions/gitlab-lsp";
+        let forge = mergewell_forge::detect(url);
+        let client = forge
+            .as_ref()
+            .map(|r| ForgeClient::new(r.kind, &r.host, None));
+        let start = std::time::Instant::now();
+        let repo = RemoteRepo::load(url, forge, client).unwrap();
+        let elapsed = start.elapsed();
+        println!("opened in {elapsed:?}: {} branches", repo.branches.len());
+        assert!(repo.content.is_some());
+        assert!(repo.more_branches);
+        assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+    }
 }

@@ -1,0 +1,147 @@
+//! A small blocking HTTP client shared by the GitLab and Forgejo browsers:
+//! auth header, timeouts, and mapping HTTP errors to [`ForgeError`].
+
+use std::io::Read;
+use std::time::Duration;
+
+use ureq::Agent;
+use ureq::http::{HeaderMap, Response};
+
+use crate::{FileContent, ForgeError};
+
+#[derive(Clone)]
+pub(crate) struct Http {
+    agent: Agent,
+    host: String,
+    auth: Option<(&'static str, String)>,
+}
+
+impl Http {
+    pub fn new(host: &str, auth: Option<(&'static str, String)>) -> Self {
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .user_agent(concat!("mergewell/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Self {
+            agent,
+            host: host.to_string(),
+            auth,
+        }
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    pub fn error(&self, message: impl Into<String>) -> ForgeError {
+        ForgeError::Request {
+            host: self.host.clone(),
+            message: message.into(),
+        }
+    }
+
+    pub fn send(&self, url: &str) -> Result<Response<ureq::Body>, ForgeError> {
+        let mut req = self.agent.get(url).header("Accept", "application/json");
+        if let Some((name, value)) = &self.auth {
+            req = req.header(*name, value);
+        }
+        let resp = req.call().map_err(|e| self.error(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(resp);
+        }
+        Err(match status {
+            401 if self.signed_in() => {
+                self.error("your token was rejected; it may have expired (re-add the account)")
+            }
+            401 | 403 if !self.signed_in() => ForgeError::NotFound {
+                host: self.host.clone(),
+                signed_in: false,
+            },
+            403 => self.error("your token doesn't have access to this"),
+            404 => ForgeError::NotFound {
+                host: self.host.clone(),
+                signed_in: self.signed_in(),
+            },
+            429 => ForgeError::RateLimited {
+                host: self.host.clone(),
+                signed_in: self.signed_in(),
+            },
+            409 => self.error("the repository is empty"),
+            other => self.error(format!("HTTP {other}")),
+        })
+    }
+
+    pub fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ForgeError> {
+        Ok(self.get_json_with_headers(url)?.0)
+    }
+
+    /// JSON plus response headers (for pagination headers).
+    pub fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<(T, HeaderMap), ForgeError> {
+        let mut resp = self.send(url)?;
+        let headers = resp.headers().clone();
+        let value = resp
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_json()
+            .map_err(|e| self.error(format!("unexpected response: {e}")))?;
+        Ok((value, headers))
+    }
+
+    /// A text response (diffs), up to `max` bytes.
+    pub fn get_text(&self, url: &str, max: u64) -> Result<String, ForgeError> {
+        let mut resp = self.send(url)?;
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(max)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.error(e.to_string()))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A file's contents for preview, classified as text, binary or too large.
+    pub fn get_file(&self, url: &str, max: u64) -> Result<FileContent, ForgeError> {
+        let mut resp = self.send(url)?;
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(max + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.error(e.to_string()))?;
+        Ok(FileContent::from_bytes(bytes, max))
+    }
+}
+
+/// Percent-encodes a whole string, slashes included (GitLab project ids
+/// and file paths).
+pub(crate) fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn encodes_components() {
+        assert_eq!(
+            super::encode_component("group/sub/proj"),
+            "group%2Fsub%2Fproj"
+        );
+        assert_eq!(super::encode_component("a b.md"), "a%20b.md");
+    }
+}

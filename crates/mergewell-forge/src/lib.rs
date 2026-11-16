@@ -5,15 +5,20 @@
 
 pub mod accounts;
 pub mod browse;
+pub mod client;
+pub mod forgejo;
 pub mod github;
+pub mod gitlab;
+mod http;
 pub mod languages;
 mod remote;
 
 pub use accounts::{Account, AccountStore};
 pub use browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+pub use client::ForgeClient;
 pub use github::GitHubBrowser;
 pub use languages::LanguageShare;
-pub use remote::{RepoRef, detect};
+pub use remote::{RepoRef, detect, detect_with};
 
 use std::fmt;
 

@@ -14,7 +14,7 @@ use accounts_ui::{AccountsUi, Provider, Secret};
 use iced::widget::{button, column, container, row, text, text_editor, text_input};
 use iced::{Element, Fill, Font, Length, Task};
 use mergewell_core::{PullOutcome, Repository};
-use mergewell_forge::{Account, AccountStore, FileContent, GitHubBrowser};
+use mergewell_forge::{Account, AccountStore, FileContent, ForgeClient, GitHubBrowser, RepoRef};
 
 use browser::{Browser, Tab};
 use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
@@ -191,12 +191,11 @@ impl App {
             Message::BranchSelected(branch) => {
                 if let View::Remote(repo) = &mut self.view
                     && repo.select_branch(branch.clone())
-                    && let Some(forge) = repo.forge().cloned()
+                    && let Some((client, forge)) = repo.loader()
                 {
-                    let gh = self.github.clone();
                     return Task::perform(
                         in_background(move || {
-                            remote::load_branch(&gh, &forge, &branch).map(Box::new)
+                            remote::load_branch(&client, &forge, &branch).map(Box::new)
                         }),
                         Message::BranchLoaded,
                     );
@@ -225,16 +224,15 @@ impl App {
                 View::Local(repo) => repo.open_file(path),
                 // Browsing: download it from the forge.
                 View::Remote(repo) => {
-                    if let (Some(forge), Some(branch)) =
-                        (repo.forge().cloned(), repo.branch().map(str::to_string))
+                    if let (Some((client, forge)), Some(branch)) =
+                        (repo.loader(), repo.branch().map(str::to_string))
                         && let Some(size) =
                             repo.browser_mut().and_then(|b| b.start_file(path.clone()))
                     {
-                        let gh = self.github.clone();
                         return Task::perform(
                             in_background(move || {
-                                let result = gh
-                                    .file(&forge.owner, &forge.name, &branch, &path, size)
+                                let result = client
+                                    .file(&forge, &branch, &path, size)
                                     .map_err(|e| e.to_string());
                                 (path, result)
                             }),
@@ -284,13 +282,11 @@ impl App {
                     }
                     // Browsing: one API request.
                     View::Remote(repo) => {
-                        if let Some(forge) = repo.forge().cloned() {
-                            let gh = self.github.clone();
+                        if let Some((client, forge)) = repo.loader() {
                             return Task::perform(
                                 in_background(move || {
-                                    let result = gh
-                                        .commit(&forge.owner, &forge.name, &sha)
-                                        .map_err(|e| e.to_string());
+                                    let result =
+                                        client.commit(&forge, &sha).map_err(|e| e.to_string());
                                     (sha, result)
                                 }),
                                 |(sha, result)| Message::CommitLoaded(sha, result),
@@ -674,6 +670,23 @@ impl App {
         self.error = None;
     }
 
+    /// Which forge and repo a URL points at: well-known hosts, plus hosts
+    /// you have an account on (self-hosted servers on custom domains).
+    fn detect_forge(&self, url: &str) -> Option<RepoRef> {
+        mergewell_forge::detect_with(url, |host| self.accounts.for_host(host).map(|a| a.kind))
+    }
+
+    /// An API client for a repo's forge, signed in with your account for
+    /// that host if you have one. github.com falls back to `GITHUB_TOKEN` or
+    /// the GitHub CLI login.
+    fn client_for(&self, r: &RepoRef) -> ForgeClient {
+        if r.host == "github.com" {
+            return ForgeClient::GitHub(self.github.clone());
+        }
+        let token = self.accounts.for_host(&r.host).and_then(|a| a.token().ok());
+        ForgeClient::new(r.kind, &r.host, token)
+    }
+
     /// The Files/Commits browser of whatever is open.
     fn browser_mut(&mut self) -> Option<&mut Browser> {
         match &mut self.view {
@@ -709,15 +722,16 @@ impl App {
         if let Some(dest) = self.existing_clone(&url) {
             self.open(dest.clone(), true);
             self.notice = Some(format!(
-                "Already on your drive at {}, so this is your local copy (nothing downloaded). Use Fetch to check GitHub for new commits.",
+                "Already on your drive at {}, so this is your local copy (nothing downloaded). Use Fetch to check for new commits.",
                 dest.display()
             ));
             return Task::none();
         }
         self.busy = Some("Loading repository…");
-        let gh = self.github.clone();
+        let forge = self.detect_forge(&url);
+        let client = forge.as_ref().map(|r| self.client_for(r));
         Task::perform(
-            in_background(move || RemoteRepo::load(&gh, &input).map(Box::new)),
+            in_background(move || RemoteRepo::load(&input, forge, client).map(Box::new)),
             Message::Browsed,
         )
     }
