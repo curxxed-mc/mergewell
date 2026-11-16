@@ -328,3 +328,157 @@ fn staging_in_a_repo_without_commits() {
     repo.commit("First", "").unwrap();
     assert!(repo.has_commits());
 }
+
+/// A clone of a bare remote with `main` and `feature` on the remote.
+fn branchy_clone(tag: &str) -> (PathBuf, Repository) {
+    let seed = TempRepo::new(&format!("{tag}-seed"));
+    seed.write("a.txt", "a\n");
+    seed.git(&["add", "."]);
+    seed.git(&["commit", "-q", "-m", "a"]);
+    seed.git(&["switch", "-q", "-c", "feature"]);
+    seed.write("f.txt", "f\n");
+    seed.git(&["add", "."]);
+    seed.git(&["commit", "-q", "-m", "f"]);
+    seed.git(&["switch", "-q", "main"]);
+
+    let base = std::env::temp_dir().join(format!("mergewell-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    git_in(
+        &base,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &seed.path().to_string_lossy(),
+            "remote.git",
+        ],
+    );
+    let dest = base.join("work");
+    let repo = mergewell_core::clone_repository(&base.join("remote.git").to_string_lossy(), &dest)
+        .unwrap();
+    for (k, v) in [
+        ("user.name", "Test"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_in(&dest, &["config", k, v]);
+    }
+    (base, repo)
+}
+
+#[test]
+fn lists_switches_creates_renames_and_deletes_branches() {
+    use mergewell_core::SwitchMode;
+    let (base, repo) = branchy_clone("branches");
+    let dest = repo.workdir().to_path_buf();
+
+    let b = repo.branches().unwrap();
+    assert_eq!(b.current().unwrap().name, "main");
+    assert_eq!(
+        b.current().unwrap().upstream.as_deref(),
+        Some("origin/main")
+    );
+    assert_eq!(b.remote_only, ["feature"]);
+    assert_eq!(b.default.as_deref(), Some("main"));
+
+    // Remote-only branch: switching creates a tracking branch.
+    repo.switch_branch("feature", SwitchMode::BringChanges)
+        .unwrap();
+    assert!(dest.join("f.txt").exists());
+    let b = repo.branches().unwrap();
+    assert_eq!(b.current().unwrap().name, "feature");
+    assert_eq!(
+        b.current().unwrap().upstream.as_deref(),
+        Some("origin/feature")
+    );
+    assert!(b.remote_only.is_empty());
+
+    // Name validation.
+    assert!(repo.validate_new_branch_name("").is_err());
+    assert!(repo.validate_new_branch_name("has space").is_err());
+    assert!(repo.validate_new_branch_name("a..b").is_err());
+    assert!(repo.validate_new_branch_name("main").is_err());
+    assert!(repo.validate_new_branch_name("fix/thing-2").is_ok());
+
+    // Create (changes come along), commit, then rename.
+    std::fs::write(dest.join("wip.txt"), "wip\n").unwrap();
+    repo.create_branch("fix/thing").unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("fix/thing"));
+    assert!(dest.join("wip.txt").exists());
+    repo.stage_all().unwrap();
+    repo.commit("wip", "").unwrap();
+    repo.rename_current_branch("fix/better-name").unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("fix/better-name"));
+
+    // Unmerged work is counted; deleting the current branch is refused.
+    assert_eq!(repo.unmerged_commits("fix/better-name", "main").unwrap(), 2);
+    assert!(repo.delete_branch("fix/better-name").is_err());
+    repo.switch_branch("main", SwitchMode::BringChanges)
+        .unwrap();
+    // feature is pushed, so nothing would be lost.
+    assert_eq!(repo.unmerged_commits("feature", "main").unwrap(), 0);
+    repo.delete_branch("fix/better-name").unwrap();
+    assert!(!repo.branches().unwrap().exists("fix/better-name"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stashing_when_switching_and_restoring() {
+    use mergewell_core::SwitchMode;
+    let (base, repo) = branchy_clone("stash");
+    let dest = repo.workdir().to_path_buf();
+    repo.switch_branch("feature", SwitchMode::BringChanges)
+        .unwrap();
+    repo.switch_branch("main", SwitchMode::BringChanges)
+        .unwrap();
+
+    // Uncommitted edit + new file on main.
+    std::fs::write(dest.join("a.txt"), "a\nedited\n").unwrap();
+    std::fs::write(dest.join("new.txt"), "new\n").unwrap();
+
+    // Stash and switch: feature gets a clean tree.
+    repo.switch_branch("feature", SwitchMode::StashChanges)
+        .unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("feature"));
+    assert!(repo.status().unwrap().is_empty());
+    assert!(!dest.join("new.txt").exists());
+    let stashes = repo.stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0].branch.as_deref(), Some("main"));
+
+    // Back on main, restore them.
+    repo.switch_branch("main", SwitchMode::BringChanges)
+        .unwrap();
+    repo.restore_stash(stashes[0].index).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest.join("a.txt")).unwrap(),
+        "a\nedited\n"
+    );
+    assert!(dest.join("new.txt").exists());
+    assert!(repo.stashes().unwrap().is_empty());
+
+    // Bringing conflicting changes fails, and nothing is lost.
+    std::fs::write(dest.join("f.txt"), "conflict\n").unwrap(); // untracked on main, tracked on feature
+    assert!(
+        repo.switch_branch("feature", SwitchMode::BringChanges)
+            .is_err()
+    );
+    assert_eq!(repo.current_branch().as_deref(), Some("main"));
+    // Stashing first makes the same switch work.
+    repo.switch_branch("feature", SwitchMode::StashChanges)
+        .unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("feature"));
+
+    // Manual stash + drop.
+    std::fs::write(dest.join("f.txt"), "f\nchanged\n").unwrap();
+    repo.stash_changes().unwrap();
+    let s = repo.stashes().unwrap();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].branch.as_deref(), Some("feature"));
+    repo.drop_stash(s[0].index).unwrap();
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

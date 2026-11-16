@@ -5,10 +5,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, row, scrollable, text, text_editor, text_input,
+    Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_editor,
+    text_input,
 };
 use iced::{Element, Fill, Length};
-use mergewell_core::{ChangeKind, FileChange, Repository, UpstreamStatus};
+use mergewell_core::{
+    Branches, ChangeKind, FileChange, Repository, StashEntry, SwitchMode, UpstreamStatus,
+};
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
 
@@ -28,15 +31,59 @@ pub struct LocalRepo {
     browser: Browser,
     tab: Tab,
     has_commits: bool,
+    branches: Branches,
+    stashes: Vec<StashEntry>,
     /// The change selected in the Changes tab and its diff.
     selected: Option<String>,
     selected_diff: Option<PreparedDiff>,
 }
 
-/// What the commit box shows; owned by the app so a refresh keeps it.
+/// UI state owned by the app (so a refresh keeps it) that the local view shows.
+#[derive(Clone, Copy)]
 pub struct CommitDraft<'a> {
     pub summary: &'a str,
     pub body: &'a text_editor::Content,
+    pub branch_ui: &'a BranchUi,
+}
+
+/// The branch bar's current step, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BranchUi {
+    #[default]
+    Idle,
+    /// Switching with uncommitted changes: stash or bring them?
+    ConfirmSwitch {
+        target: String,
+    },
+    NewBranch {
+        name: String,
+        error: Option<String>,
+    },
+    Rename {
+        name: String,
+        error: Option<String>,
+    },
+    ConfirmDelete {
+        name: String,
+        switch_to: String,
+        unmerged: usize,
+    },
+    ConfirmDropStash {
+        index: usize,
+    },
+}
+
+/// An entry in the branch picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchOption {
+    pub name: String,
+    label: String,
+}
+
+impl std::fmt::Display for BranchOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 impl LocalRepo {
@@ -80,6 +127,8 @@ impl LocalRepo {
         let has_commits = repo.has_commits();
         let mut this = Self {
             has_commits,
+            branches: repo.branches()?,
+            stashes: repo.stashes()?,
             selected: None,
             selected_diff: None,
             branch: repo.current_branch(),
@@ -128,6 +177,22 @@ impl LocalRepo {
 
     pub fn changes(&self) -> &[FileChange] {
         &self.changes
+    }
+
+    pub fn branches(&self) -> &Branches {
+        &self.branches
+    }
+
+    pub fn current_branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// Stashes made on the branch you're on, newest first.
+    fn stashes_here(&self) -> impl Iterator<Item = &StashEntry> {
+        let here = self.branch.as_deref().unwrap_or("HEAD");
+        self.stashes
+            .iter()
+            .filter(move |s| s.branch.as_deref() == Some(here))
     }
 
     pub fn staged_count(&self) -> usize {
@@ -234,9 +299,246 @@ impl LocalRepo {
             Tab::Changes => self.changes_view(idle, draft),
         };
 
-        column![header, self.browser.languages_view(), tabs, body]
-            .spacing(14)
-            .into()
+        column![
+            header,
+            self.branch_bar(idle, draft.branch_ui),
+            self.browser.languages_view(),
+            tabs,
+            body
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    /// Branch picker and actions, plus whatever step is in progress
+    /// (switch prompt, new/rename name box, delete confirmation) and a
+    /// banner for changes stashed on this branch.
+    fn branch_bar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
+        let current = self.branch.as_deref();
+        let mut options: Vec<BranchOption> = self
+            .branches
+            .local
+            .iter()
+            .map(|b| {
+                let mut label = b.name.clone();
+                if b.ahead > 0 {
+                    label.push_str(&format!("  ↑{}", b.ahead));
+                }
+                if b.behind > 0 {
+                    label.push_str(&format!("  ↓{}", b.behind));
+                }
+                if b.upstream_gone {
+                    label.push_str("  (deleted on remote)");
+                }
+                BranchOption {
+                    name: b.name.clone(),
+                    label,
+                }
+            })
+            .collect();
+        options.extend(self.branches.remote_only.iter().map(|n| BranchOption {
+            name: n.clone(),
+            label: format!("{n}  (remote)"),
+        }));
+        let selected = options
+            .iter()
+            .find(|o| Some(o.name.as_str()) == current)
+            .cloned();
+
+        let small = |label: &'static str, msg: Option<Message>| {
+            button(text(label).size(13))
+                .style(button::secondary)
+                .padding([5, 10])
+                .on_press_maybe(msg)
+        };
+        let free = idle && *ui == BranchUi::Idle;
+        let bar = row![
+            text("Branch").size(14),
+            pick_list(options, selected, Message::BranchPicked)
+                .placeholder("detached HEAD")
+                .padding([5, 10]),
+            small(
+                "New branch",
+                (free && self.has_commits).then_some(Message::NewBranchStart)
+            ),
+            small(
+                "Rename",
+                (free && current.is_some()).then_some(Message::RenameBranchStart)
+            ),
+            small(
+                "Delete",
+                (free && current.is_some()).then_some(Message::DeleteBranchStart)
+            ),
+        ]
+        .spacing(8)
+        .align_y(iced::Center);
+
+        let mut col = column![bar].spacing(8);
+
+        let step: Option<Element<'a, Message>> = match ui {
+            BranchUi::Idle => None,
+            BranchUi::ConfirmSwitch { target } => {
+                let n = self.changes.len();
+                let from = current.unwrap_or("this branch");
+                Some(
+                    row![
+                        text(format!(
+                            "You have {n} uncommitted change{}. Leave them stashed on {from}, or bring them to {target}?",
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .size(13)
+                        .width(Fill),
+                        button(text(format!("Stash on {from}")).size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| {
+                                Message::SwitchBranch(target.clone(), SwitchMode::StashChanges)
+                            })),
+                        button(text(format!("Bring to {target}")).size(13))
+                            .style(button::secondary)
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| {
+                                Message::SwitchBranch(target.clone(), SwitchMode::BringChanges)
+                            })),
+                        small("Cancel", Some(Message::BranchUiCancel)),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                )
+            }
+            BranchUi::NewBranch { name, error } | BranchUi::Rename { name, error } => {
+                let creating = matches!(ui, BranchUi::NewBranch { .. });
+                let hint = if creating {
+                    format!(
+                        "Starts from {}; uncommitted changes come along.",
+                        current.unwrap_or("the current commit")
+                    )
+                } else {
+                    format!("Rename {}.", current.unwrap_or("this branch"))
+                };
+                let mut c = column![
+                    row![
+                        text_input(
+                            if creating {
+                                "new-branch-name"
+                            } else {
+                                "new name"
+                            },
+                            name
+                        )
+                        .on_input(Message::BranchNameInput)
+                        .on_submit(Message::BranchNameSubmit)
+                        .padding(6)
+                        .width(Length::Fixed(280.0)),
+                        button(text(if creating { "Create" } else { "Rename" }).size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(
+                                (idle && !name.trim().is_empty())
+                                    .then_some(Message::BranchNameSubmit)
+                            ),
+                        small("Cancel", Some(Message::BranchUiCancel)),
+                        text(hint).size(12).style(text::secondary),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                ]
+                .spacing(4);
+                if let Some(e) = error {
+                    c = c.push(text(e).size(12).style(text::danger));
+                }
+                Some(c.into())
+            }
+            BranchUi::ConfirmDelete {
+                name,
+                switch_to,
+                unmerged,
+            } => {
+                let warning = match unmerged {
+                    0 => String::new(),
+                    1 => format!(
+                        " It has 1 commit that isn't on {switch_to} or pushed anywhere; it will be lost."
+                    ),
+                    n => format!(
+                        " It has {n} commits that aren't on {switch_to} or pushed anywhere; they will be lost."
+                    ),
+                };
+                Some(
+                    row![
+                        text(format!(
+                            "Delete branch {name}? You'll be switched to {switch_to}.{warning}"
+                        ))
+                        .size(13)
+                        .width(Fill)
+                        .style(if *unmerged > 0 {
+                            text::danger
+                        } else {
+                            text::default
+                        }),
+                        button(
+                            text(if *unmerged > 0 {
+                                "Delete anyway"
+                            } else {
+                                "Delete"
+                            })
+                            .size(13)
+                        )
+                        .style(button::danger)
+                        .padding([5, 10])
+                        .on_press_maybe(idle.then_some(Message::DeleteBranchConfirm)),
+                        small("Cancel", Some(Message::BranchUiCancel)),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                )
+            }
+            BranchUi::ConfirmDropStash { .. } => None,
+        };
+        if let Some(step) = step {
+            col = col.push(container(step).padding(8).style(container::rounded_box));
+        }
+
+        for stash in self.stashes_here() {
+            let confirming = *ui == BranchUi::ConfirmDropStash { index: stash.index };
+            let banner: Element<'a, Message> = if confirming {
+                row![
+                    text("Discard these stashed changes? This can't be undone.")
+                        .size(13)
+                        .width(Fill)
+                        .style(text::danger),
+                    button(text("Discard").size(13))
+                        .style(button::danger)
+                        .padding([5, 10])
+                        .on_press_maybe(idle.then_some(Message::DropStashConfirm(stash.index))),
+                    small("Cancel", Some(Message::BranchUiCancel)),
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+                .into()
+            } else {
+                row![
+                    text(format!(
+                        "You have changes stashed on this branch ({}).",
+                        stash.date
+                    ))
+                    .size(13)
+                    .width(Fill),
+                    button(text("Restore").size(13))
+                        .padding([5, 10])
+                        .on_press_maybe(free.then_some(Message::RestoreStash(stash.index))),
+                    small(
+                        "Discard",
+                        free.then_some(Message::DropStashStart(stash.index))
+                    ),
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+                .into()
+            };
+            col = col.push(container(banner).padding(8).style(container::rounded_box));
+        }
+
+        col.into()
     }
 
     fn changes_view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
@@ -301,6 +603,10 @@ impl LocalRepo {
                 .style(button::secondary)
                 .padding([3, 8])
                 .on_press_maybe((idle && staged > 0).then_some(Message::UnstageAll)),
+            button(text("Stash").size(12))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press_maybe((idle && total > 0).then_some(Message::StashChanges)),
         ]
         .spacing(6)
         .align_y(iced::Center);

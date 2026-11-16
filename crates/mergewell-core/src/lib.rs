@@ -4,12 +4,14 @@
 //! touches the working tree or the network shells out to the user's `git`, so
 //! their config, credential helpers, SSH keys, hooks and signing all just work.
 
+pub mod branches;
 pub mod diff;
 mod status;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
 pub use diff::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 

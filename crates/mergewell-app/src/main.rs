@@ -14,7 +14,8 @@ use mergewell_core::{PullOutcome, Repository};
 use mergewell_forge::{FileContent, GitHubBrowser};
 
 use browser::{Browser, Tab};
-use local::{CommitDraft, LocalRepo};
+use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
+use mergewell_core::SwitchMode;
 use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
@@ -36,6 +37,8 @@ struct App {
     /// The commit message being written; survives refreshes.
     commit_summary: String,
     commit_body: text_editor::Content,
+    /// The step in progress in the branch bar.
+    branch_ui: BranchUi,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
     notice: Option<String>,
@@ -88,6 +91,19 @@ enum Message {
     CommitBodyAction(text_editor::Action),
     Commit,
     Committed(Result<String, String>),
+    BranchPicked(BranchOption),
+    SwitchBranch(String, SwitchMode),
+    BranchUiCancel,
+    NewBranchStart,
+    RenameBranchStart,
+    BranchNameInput(String),
+    BranchNameSubmit,
+    DeleteBranchStart,
+    DeleteBranchConfirm,
+    StashChanges,
+    RestoreStash(usize),
+    DropStashStart(usize),
+    DropStashConfirm(usize),
     RemoteDone(Result<String, String>),
 }
 
@@ -101,6 +117,7 @@ impl App {
             github: GitHubBrowser::from_env(),
             commit_summary: String::new(),
             commit_body: text_editor::Content::new(),
+            branch_ui: BranchUi::Idle,
             busy: None,
             notice: None,
             error: None,
@@ -334,8 +351,12 @@ impl App {
                     }
                 });
             }
-            Message::StageAll => self.with_local_repo(|repo, _| repo.stage_all()),
-            Message::UnstageAll => self.with_local_repo(|repo, _| repo.unstage_all()),
+            Message::StageAll => {
+                self.with_local_repo(|repo, _| repo.stage_all());
+            }
+            Message::UnstageAll => {
+                self.with_local_repo(|repo, _| repo.unstage_all());
+            }
             Message::CommitSummaryChanged(v) => self.commit_summary = v,
             Message::CommitBodyAction(action) => self.commit_body.perform(action),
             Message::Commit => {
@@ -373,6 +394,83 @@ impl App {
                     Err(e) => self.error = Some(e),
                 }
                 self.reload();
+            }
+            Message::BranchPicked(option) => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                if local.current_branch() == Some(option.name.as_str()) {
+                    return Task::none();
+                }
+                if local.changes().is_empty() {
+                    self.switch_branch(option.name, SwitchMode::BringChanges);
+                } else {
+                    self.branch_ui = BranchUi::ConfirmSwitch {
+                        target: option.name,
+                    };
+                }
+            }
+            Message::SwitchBranch(target, mode) => self.switch_branch(target, mode),
+            Message::BranchUiCancel => self.branch_ui = BranchUi::Idle,
+            Message::NewBranchStart => {
+                self.branch_ui = BranchUi::NewBranch {
+                    name: String::new(),
+                    error: None,
+                };
+            }
+            Message::RenameBranchStart => {
+                if let View::Local(local) = &self.view {
+                    self.branch_ui = BranchUi::Rename {
+                        name: local.current_branch().unwrap_or_default().to_string(),
+                        error: None,
+                    };
+                }
+            }
+            Message::BranchNameInput(value) => match &mut self.branch_ui {
+                BranchUi::NewBranch { name, error } | BranchUi::Rename { name, error } => {
+                    *name = value;
+                    *error = None;
+                }
+                _ => {}
+            },
+            Message::BranchNameSubmit => self.submit_branch_name(),
+            Message::DeleteBranchStart => self.start_delete_branch(),
+            Message::DeleteBranchConfirm => {
+                if let BranchUi::ConfirmDelete {
+                    name, switch_to, ..
+                } = self.branch_ui.clone()
+                {
+                    let done = self.with_local_repo(|repo, _| {
+                        repo.switch_branch(&switch_to, SwitchMode::BringChanges)?;
+                        repo.delete_branch(&name)
+                    });
+                    if done {
+                        self.notice = Some(format!("Deleted branch {name}."));
+                    }
+                    self.branch_ui = BranchUi::Idle;
+                }
+            }
+            Message::StashChanges => {
+                if self.with_local_repo(|repo, _| repo.stash_changes()) {
+                    self.notice = Some(
+                        "Stashed your changes on this branch. Restore them from the banner above."
+                            .into(),
+                    );
+                }
+            }
+            Message::RestoreStash(index) => {
+                if self.with_local_repo(|repo, _| repo.restore_stash(index)) {
+                    self.notice = Some("Restored your stashed changes.".into());
+                }
+            }
+            Message::DropStashStart(index) => {
+                self.branch_ui = BranchUi::ConfirmDropStash { index };
+            }
+            Message::DropStashConfirm(index) => {
+                if self.with_local_repo(|repo, _| repo.drop_stash(index)) {
+                    self.notice = Some("Discarded the stashed changes.".into());
+                }
+                self.branch_ui = BranchUi::Idle;
             }
             Message::RemoteDone(result) => {
                 self.busy = None;
@@ -480,22 +578,132 @@ impl App {
         )
     }
 
-    /// Runs a quick local Git change (staging) on the open repo, then
-    /// refreshes so the list and diff reflect it.
+    /// Runs a quick local Git change (staging, branches, stashes) on the open
+    /// repo, then refreshes. Returns whether it succeeded; errors are shown.
     fn with_local_repo(
         &mut self,
         op: impl FnOnce(&Repository, &[mergewell_core::FileChange]) -> mergewell_core::Result<()>,
-    ) {
+    ) -> bool {
         let View::Local(local) = &self.view else {
-            return;
+            return false;
         };
         let result =
             Repository::discover(&local.workdir).and_then(|repo| op(&repo, local.changes()));
         self.clear_messages();
-        if let Err(e) = result {
-            self.error = Some(e.to_string());
-        }
+        let ok = match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        };
         self.reload();
+        ok
+    }
+
+    fn switch_branch(&mut self, target: String, mode: SwitchMode) {
+        let ok = self.with_local_repo(|repo, _| repo.switch_branch(&target, mode));
+        self.branch_ui = BranchUi::Idle;
+        if ok {
+            self.notice = Some(match mode {
+                SwitchMode::StashChanges => format!(
+                    "Switched to {target}. Your changes are stashed on the previous branch."
+                ),
+                SwitchMode::BringChanges => format!("Switched to {target}."),
+            });
+        } else if mode == SwitchMode::BringChanges
+            && let Some(e) = &mut self.error
+        {
+            e.push_str("\n\nTip: choose \"Stash\" to put your changes aside first.");
+        }
+    }
+
+    /// Creates or renames a branch from the name box.
+    fn submit_branch_name(&mut self) {
+        let View::Local(local) = &self.view else {
+            return;
+        };
+        let (creating, name) = match &self.branch_ui {
+            BranchUi::NewBranch { name, .. } => (true, name.trim().to_string()),
+            BranchUi::Rename { name, .. } => (false, name.trim().to_string()),
+            _ => return,
+        };
+        if !creating && local.current_branch() == Some(name.as_str()) {
+            self.branch_ui = BranchUi::Idle;
+            return;
+        }
+        let result = Repository::discover(&local.workdir)
+            .map_err(|e| e.to_string())
+            .and_then(|repo| {
+                repo.validate_new_branch_name(&name)?;
+                if creating {
+                    repo.create_branch(&name)
+                } else {
+                    repo.rename_current_branch(&name)
+                }
+                .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.clear_messages();
+                self.notice = Some(if creating {
+                    format!("Created and switched to {name}.")
+                } else {
+                    format!("Renamed the branch to {name}.")
+                });
+                self.branch_ui = BranchUi::Idle;
+                self.reload();
+            }
+            Err(e) => {
+                if let BranchUi::NewBranch { error, .. } | BranchUi::Rename { error, .. } =
+                    &mut self.branch_ui
+                {
+                    *error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Works out where to go after deleting the current branch and what
+    /// would be lost, then asks for confirmation.
+    fn start_delete_branch(&mut self) {
+        let View::Local(local) = &self.view else {
+            return;
+        };
+        let Some(name) = local.current_branch().map(str::to_string) else {
+            return;
+        };
+        if !local.changes().is_empty() {
+            self.clear_messages();
+            self.error = Some("Commit or stash your changes before deleting this branch.".into());
+            return;
+        }
+        let branches = local.branches();
+        let switch_to = branches
+            .default
+            .clone()
+            .filter(|d| *d != name && branches.exists(d))
+            .or_else(|| {
+                branches
+                    .local
+                    .iter()
+                    .find(|b| b.name != name)
+                    .map(|b| b.name.clone())
+            });
+        let Some(switch_to) = switch_to else {
+            self.error = Some(format!(
+                "{name} is the only branch, so there's nowhere to switch to."
+            ));
+            return;
+        };
+        let unmerged = Repository::discover(&local.workdir)
+            .and_then(|r| r.unmerged_commits(&name, &switch_to))
+            .unwrap_or(0);
+        self.branch_ui = BranchUi::ConfirmDelete {
+            name,
+            switch_to,
+            unmerged,
+        };
     }
 
     /// Runs a network operation on the open local repository off the UI thread.
@@ -524,6 +732,7 @@ impl App {
             Ok(repo) => {
                 // A different repo gets a fresh commit message.
                 if !matches!(&self.view, View::Local(old) if old.workdir == repo.workdir) {
+                    self.branch_ui = BranchUi::Idle;
                     self.commit_summary.clear();
                     self.commit_body = text_editor::Content::new();
                 }
@@ -607,6 +816,7 @@ impl App {
                 CommitDraft {
                     summary: &self.commit_summary,
                     body: &self.commit_body,
+                    branch_ui: &self.branch_ui,
                 },
             ),
             View::Remote(repo) => repo.view(idle),

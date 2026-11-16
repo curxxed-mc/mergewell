@@ -1,0 +1,361 @@
+//! Branches and stashes: list, switch, create, rename, delete; stash
+//! uncommitted work per branch and bring it back later.
+
+use crate::{Error, Repository, Result};
+
+/// Prefix of stash messages Mergewell creates, followed by the branch name.
+const STASH_PREFIX: &str = "mergewell: ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    /// e.g. `origin/main`.
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    /// The upstream was deleted on the remote.
+    pub upstream_gone: bool,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Branches {
+    /// Local branches, current first, then by name.
+    pub local: Vec<BranchInfo>,
+    /// Branches on the primary remote with no local branch of that name.
+    pub remote_only: Vec<String>,
+    /// The remote's default branch (from `origin/HEAD`), else `main`/`master`.
+    pub default: Option<String>,
+}
+
+impl Branches {
+    pub fn current(&self) -> Option<&BranchInfo> {
+        self.local.iter().find(|b| b.is_current)
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.local.iter().any(|b| b.name == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchMode {
+    /// Carry uncommitted changes to the new branch (git's default).
+    BringChanges,
+    /// Stash them on the current branch first, to restore later.
+    StashChanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    /// Position in `git stash list` (`stash@{index}`). Changes as stashes
+    /// are added and removed, so re-read the list before using it.
+    pub index: usize,
+    /// Branch the changes were stashed from.
+    pub branch: Option<String>,
+    pub message: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+}
+
+impl Repository {
+    pub fn branches(&self) -> Result<Branches> {
+        let out = self.git(&[
+            "for-each-ref",
+            "refs/heads",
+            "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)",
+        ])?;
+        let mut local: Vec<BranchInfo> = out
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split('\0');
+                let name = f.next().filter(|n| !n.is_empty())?.to_string();
+                let upstream = f.next().filter(|u| !u.is_empty()).map(str::to_string);
+                let track = f.next().unwrap_or_default();
+                let is_current = f.next() == Some("*");
+                let (ahead, behind) = parse_track(track);
+                Some(BranchInfo {
+                    name,
+                    upstream_gone: track == "gone",
+                    upstream,
+                    ahead,
+                    behind,
+                    is_current,
+                })
+            })
+            .collect();
+        local.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let remote = self.primary_remote().map(|r| r.name);
+        let mut remote_only = Vec::new();
+        if let Some(remote) = &remote {
+            let out = self.git(&[
+                "for-each-ref",
+                &format!("refs/remotes/{remote}"),
+                "--format=%(refname:short)%00%(symref)",
+            ])?;
+            let prefix = format!("{remote}/");
+            for line in out.lines() {
+                let mut f = line.split('\0');
+                let (Some(name), symref) = (f.next(), f.next().unwrap_or_default()) else {
+                    continue;
+                };
+                // Skip `origin/HEAD` (a symbolic ref).
+                if !symref.is_empty() {
+                    continue;
+                }
+                if let Some(short) = name.strip_prefix(&prefix)
+                    && short != "HEAD"
+                    && !local.iter().any(|b| b.name == short)
+                {
+                    remote_only.push(short.to_string());
+                }
+            }
+        }
+        remote_only.sort_by_key(|n| n.to_lowercase());
+
+        let default = remote
+            .as_deref()
+            .and_then(|r| {
+                self.git(&["symbolic-ref", "--short", &format!("refs/remotes/{r}/HEAD")])
+                    .ok()
+                    .and_then(|s| s.trim().strip_prefix(&format!("{r}/")).map(str::to_string))
+            })
+            .or_else(|| {
+                ["main", "master"]
+                    .into_iter()
+                    .find(|n| local.iter().any(|b| b.name == *n))
+                    .map(str::to_string)
+            });
+
+        Ok(Branches {
+            local,
+            remote_only,
+            default,
+        })
+    }
+
+    /// Checks a new branch name: valid for Git and not already taken.
+    pub fn validate_new_branch_name(&self, name: &str) -> std::result::Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a branch name.".into());
+        }
+        if self.git(&["check-ref-format", "--branch", name]).is_err() || name.starts_with('-') {
+            return Err(format!(
+                "\"{name}\" isn't a valid branch name (no spaces, \"..\", \"~\", \"^\", \":\" or a trailing \".lock\")."
+            ));
+        }
+        if self
+            .git(&[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ])
+            .is_ok()
+        {
+            return Err(format!("A branch called \"{name}\" already exists."));
+        }
+        Ok(())
+    }
+
+    /// Switches to `name`. A branch that only exists on the remote gets a
+    /// local branch tracking it.
+    ///
+    /// With [`SwitchMode::StashChanges`], uncommitted changes (including new
+    /// files) are stashed on the current branch first; if the switch then
+    /// fails they're restored, so nothing is lost.
+    pub fn switch_branch(&self, name: &str, mode: SwitchMode) -> Result<()> {
+        let stashed = match mode {
+            SwitchMode::StashChanges if !self.status()?.is_empty() => {
+                let from = self.current_branch().unwrap_or_else(|| "HEAD".into());
+                self.stash_changes_for(&from)?;
+                true
+            }
+            _ => false,
+        };
+        if let Err(e) = self.git(&["switch", "--quiet", name]) {
+            if stashed {
+                let _ = self.git(&["stash", "pop", "--quiet"]);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Creates `name` from the current commit and switches to it.
+    /// Uncommitted changes come along.
+    pub fn create_branch(&self, name: &str) -> Result<()> {
+        if let Err(msg) = self.validate_new_branch_name(name) {
+            return Err(Error::GitCommand {
+                command: "switch -c".into(),
+                stderr: msg,
+            });
+        }
+        self.git(&["switch", "--quiet", "-c", name.trim()])?;
+        Ok(())
+    }
+
+    /// Renames the current branch.
+    pub fn rename_current_branch(&self, new_name: &str) -> Result<()> {
+        if let Err(msg) = self.validate_new_branch_name(new_name) {
+            return Err(Error::GitCommand {
+                command: "branch -m".into(),
+                stderr: msg,
+            });
+        }
+        self.git(&["branch", "-m", new_name.trim()])?;
+        Ok(())
+    }
+
+    /// Commits on `name` that are neither on `into` nor pushed to its
+    /// upstream; deleting the branch would lose these.
+    pub fn unmerged_commits(&self, name: &str, into: &str) -> Result<usize> {
+        let mut args = vec!["rev-list", "--count", name, "--not", into];
+        let upstream = format!("{name}@{{upstream}}");
+        let has_upstream = self
+            .git(&["rev-parse", "--verify", "--quiet", &upstream])
+            .is_ok();
+        if has_upstream {
+            args.push(&upstream);
+        }
+        args.push("--");
+        Ok(self.git(&args)?.trim().parse().unwrap_or(0))
+    }
+
+    /// Deletes a local branch, even if it has unmerged commits; callers
+    /// should check [`Self::unmerged_commits`] and confirm first. Refuses to
+    /// delete the current branch.
+    pub fn delete_branch(&self, name: &str) -> Result<()> {
+        if self.current_branch().as_deref() == Some(name) {
+            return Err(Error::GitCommand {
+                command: "branch -D".into(),
+                stderr: "can't delete the branch you're on; switch to another branch first".into(),
+            });
+        }
+        self.git(&["branch", "-D", "--", name])?;
+        Ok(())
+    }
+
+    /// Stashes all uncommitted changes, including new files, labelled with
+    /// the current branch so they can be offered back there.
+    pub fn stash_changes(&self) -> Result<()> {
+        let branch = self.current_branch().unwrap_or_else(|| "HEAD".into());
+        self.stash_changes_for(&branch)
+    }
+
+    fn stash_changes_for(&self, branch: &str) -> Result<()> {
+        self.git(&[
+            "stash",
+            "push",
+            "--quiet",
+            "--include-untracked",
+            "-m",
+            &format!("{STASH_PREFIX}{branch}"),
+        ])?;
+        Ok(())
+    }
+
+    pub fn stashes(&self) -> Result<Vec<StashEntry>> {
+        let out = self.git(&[
+            "stash",
+            "list",
+            // %cs, not --date=short: that would turn stash@{0} into a date.
+            "--format=%gd%x00%gs%x00%cs",
+        ])?;
+        Ok(parse_stash_list(&out))
+    }
+
+    /// Applies a stash and removes it. If it conflicts with the working
+    /// tree, Git keeps the stash and the error says so.
+    pub fn restore_stash(&self, index: usize) -> Result<()> {
+        self.git(&["stash", "pop", "--quiet", &format!("stash@{{{index}}}")])?;
+        Ok(())
+    }
+
+    pub fn drop_stash(&self, index: usize) -> Result<()> {
+        self.git(&["stash", "drop", "--quiet", &format!("stash@{{{index}}}")])?;
+        Ok(())
+    }
+}
+
+/// `ahead 2, behind 1` → (2, 1).
+fn parse_track(track: &str) -> (usize, usize) {
+    let (mut ahead, mut behind) = (0, 0);
+    for part in track.split(',') {
+        let mut words = part.split_whitespace();
+        match (words.next(), words.next().and_then(|n| n.parse().ok())) {
+            (Some("ahead"), Some(n)) => ahead = n,
+            (Some("behind"), Some(n)) => behind = n,
+            _ => {}
+        }
+    }
+    (ahead, behind)
+}
+
+fn parse_stash_list(out: &str) -> Vec<StashEntry> {
+    out.lines()
+        .filter_map(|line| {
+            let mut f = line.split('\0');
+            let index = f
+                .next()?
+                .strip_prefix("stash@{")?
+                .strip_suffix('}')?
+                .parse()
+                .ok()?;
+            let subject = f.next().unwrap_or_default();
+            let date = f.next().unwrap_or_default().to_string();
+            // "On main: mergewell: main" or "WIP on main: abc123 msg".
+            let (branch, message) = match subject.split_once(": ") {
+                Some((head, rest)) => {
+                    let branch = head
+                        .strip_prefix("On ")
+                        .or_else(|| head.strip_prefix("WIP on "))
+                        .map(str::to_string);
+                    (branch, rest.to_string())
+                }
+                None => (None, subject.to_string()),
+            };
+            let branch = message
+                .strip_prefix(STASH_PREFIX)
+                .map(str::to_string)
+                .or(branch);
+            Some(StashEntry {
+                index,
+                branch,
+                message,
+                date,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tracking() {
+        assert_eq!(parse_track("ahead 2, behind 1"), (2, 1));
+        assert_eq!(parse_track("behind 3"), (0, 3));
+        assert_eq!(parse_track(""), (0, 0));
+        assert_eq!(parse_track("gone"), (0, 0));
+    }
+
+    #[test]
+    fn parses_stashes() {
+        let out = "stash@{0}\0On feature: mergewell: feature\u{0}2026-11-16\n\
+                   stash@{1}\0WIP on main: abc1234 Fix thing\u{0}2026-11-15\n";
+        let s = parse_stash_list(out);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].index, s[0].branch.as_deref()), (0, Some("feature")));
+        assert_eq!((s[1].index, s[1].branch.as_deref()), (1, Some("main")));
+        assert_eq!(s[1].message, "abc1234 Fix thing");
+        assert_eq!(s[1].date, "2026-11-15");
+    }
+}
