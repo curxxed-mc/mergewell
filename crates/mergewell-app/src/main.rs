@@ -1,5 +1,6 @@
 //! Mergewell: a lightweight Git client for GitHub, GitLab and Codeberg.
 
+mod accounts_ui;
 mod browser;
 mod commit;
 mod highlight;
@@ -9,10 +10,11 @@ mod watch;
 
 use std::path::{Path, PathBuf};
 
+use accounts_ui::{AccountsUi, Provider, Secret};
 use iced::widget::{button, column, container, row, text, text_editor, text_input};
 use iced::{Element, Fill, Font, Length, Task};
 use mergewell_core::{PullOutcome, Repository};
-use mergewell_forge::{FileContent, GitHubBrowser};
+use mergewell_forge::{Account, AccountStore, FileContent, GitHubBrowser};
 
 use browser::{Browser, Tab};
 use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
@@ -45,6 +47,9 @@ struct App {
     path_input: String,
     view: View,
     github: GitHubBrowser,
+    accounts: AccountStore,
+    /// `Some` while the Accounts screen is open.
+    accounts_ui: Option<AccountsUi>,
     /// The commit message being written; survives refreshes.
     commit_summary: String,
     commit_body: text_editor::Content,
@@ -118,6 +123,18 @@ enum Message {
     DeleteRemoteToggled(bool),
     /// The watcher saw relevant changes on disk.
     FilesChanged,
+    ShowAccounts,
+    HideAccounts,
+    ProviderPicked(Provider),
+    AccountHostChanged(String),
+    AccountTokenChanged(String),
+    OpenTokenPage,
+    SignIn,
+    ImportGhCli,
+    SignedIn(Result<(Account, Secret), String>),
+    RemoveAccountStart(usize),
+    RemoveAccountConfirm(usize),
+    RemoveAccountCancel,
     SelectStash(usize),
     SelectStashFile(usize),
     RemoteDone(Result<String, String>),
@@ -125,12 +142,15 @@ enum Message {
 
 impl App {
     fn boot() -> (Self, Task<Message>) {
+        let accounts = AccountStore::load(AccountStore::default_path());
         let mut app = Self {
             url_input: String::new(),
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             path_input: String::new(),
             view: View::Empty,
-            github: GitHubBrowser::from_env(),
+            github: github_client(&accounts),
+            accounts,
+            accounts_ui: None,
             commit_summary: String::new(),
             commit_body: text_editor::Content::new(),
             branch_ui: BranchUi::Idle,
@@ -479,6 +499,123 @@ impl App {
             Message::DeleteRemoteToggled(on) => {
                 if let BranchUi::ConfirmDelete { also_remote, .. } = &mut self.branch_ui {
                     *also_remote = on;
+                }
+            }
+            Message::ShowAccounts => {
+                self.accounts_ui = Some(AccountsUi {
+                    gh_available: mergewell_forge::github::gh_cli_token().is_some(),
+                    ..AccountsUi::default()
+                });
+            }
+            Message::HideAccounts => self.accounts_ui = None,
+            Message::ProviderPicked(p) => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.provider = p;
+                    ui.error = None;
+                }
+            }
+            Message::AccountHostChanged(v) => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.host = v;
+                    ui.error = None;
+                }
+            }
+            Message::AccountTokenChanged(v) => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.token = v;
+                    ui.error = None;
+                }
+            }
+            Message::OpenTokenPage => {
+                if let Some(ui) = &self.accounts_ui {
+                    let url = mergewell_forge::accounts::token_page(ui.provider.kind(), &ui.host());
+                    return self.update(Message::OpenWeb(url));
+                }
+            }
+            Message::SignIn => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    let (kind, host, token) =
+                        (ui.provider.kind(), ui.host(), ui.token.trim().to_string());
+                    ui.signing_in = true;
+                    ui.error = None;
+                    return Task::perform(
+                        in_background(move || {
+                            mergewell_forge::accounts::verify_token(kind, &host, &token)
+                                .map(|account| (account, Secret(token)))
+                                .map_err(|e| e.to_string())
+                        }),
+                        Message::SignedIn,
+                    );
+                }
+            }
+            Message::ImportGhCli => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.signing_in = true;
+                    ui.error = None;
+                    return Task::perform(
+                        in_background(|| {
+                            let token = mergewell_forge::github::gh_cli_token()
+                                .ok_or("The GitHub CLI isn't signed in.")?;
+                            mergewell_forge::accounts::verify_token(
+                                mergewell_forge::ForgeKind::GitHub,
+                                "github.com",
+                                &token,
+                            )
+                            .map(|account| (account, Secret(token)))
+                            .map_err(|e| e.to_string())
+                        }),
+                        Message::SignedIn,
+                    );
+                }
+            }
+            Message::SignedIn(result) => {
+                let saved = result.and_then(|(account, token)| {
+                    self.accounts
+                        .add(account.clone(), &token.0)
+                        .map(|()| account)
+                        .map_err(|e| e.to_string())
+                });
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.signing_in = false;
+                    match saved {
+                        Ok(account) => {
+                            ui.token.clear();
+                            ui.host.clear();
+                            self.notice = Some(format!(
+                                "Signed in to {} as @{}.",
+                                account.host, account.username
+                            ));
+                            self.github = github_client(&self.accounts);
+                        }
+                        Err(e) => ui.error = Some(format!("Couldn't sign in: {e}")),
+                    }
+                }
+            }
+            Message::RemoveAccountStart(i) => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.confirm_remove = Some(i);
+                }
+            }
+            Message::RemoveAccountCancel => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.confirm_remove = None;
+                }
+            }
+            Message::RemoveAccountConfirm(i) => {
+                if let Some(account) = self.accounts.accounts().get(i).cloned() {
+                    match self.accounts.remove(&account) {
+                        Ok(()) => {
+                            self.notice = Some(format!(
+                                "Removed @{} on {}.",
+                                account.username, account.host
+                            ));
+                            self.github = github_client(&self.accounts);
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.confirm_remove = None;
                 }
             }
             Message::FilesChanged => {
@@ -851,6 +988,13 @@ impl App {
                 .on_input(Message::CloneDirChanged)
                 .padding(8)
                 .width(Length::Fixed(160.0)),
+            button(text(match self.accounts.accounts().len() {
+                0 => "Sign in".to_string(),
+                n => format!("Accounts ({n})"),
+            }))
+            .style(button::secondary)
+            .on_press(Message::ShowAccounts)
+            .padding([8, 16]),
         ]
         .spacing(8)
         .align_y(iced::Center);
@@ -881,6 +1025,10 @@ impl App {
         }
         if let Some(error) = &self.error {
             content = content.push(text(error).style(text::danger));
+        }
+
+        if let Some(ui) = &self.accounts_ui {
+            return content.push(ui.view(self.accounts.accounts())).into();
         }
 
         content = content.push(match &self.view {
@@ -943,6 +1091,16 @@ fn same_repository(a: &str, b: &str) -> bool {
             clean(a) == clean(b)
         }
     }
+}
+
+/// The GitHub client: your Mergewell account for github.com if signed in,
+/// otherwise `GITHUB_TOKEN` or the GitHub CLI's login, otherwise anonymous.
+fn github_client(accounts: &AccountStore) -> GitHubBrowser {
+    accounts
+        .for_host("github.com")
+        .and_then(|a| a.token().ok())
+        .map(|token| GitHubBrowser::new(Some(token)))
+        .unwrap_or_else(GitHubBrowser::from_env)
 }
 
 fn looks_like_url(arg: &str) -> bool {

@@ -250,7 +250,8 @@ impl GitHubBrowser {
     }
 }
 
-fn gh_cli_token() -> Option<String> {
+/// The GitHub CLI's token for github.com, if `gh` is installed and signed in.
+pub fn gh_cli_token() -> Option<String> {
     let out = std::process::Command::new("gh")
         .args(["auth", "token", "--hostname", HOST])
         .stdin(std::process::Stdio::null())

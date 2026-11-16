@@ -3,11 +3,13 @@
 //! Every forge implements [`Forge`]. Codeberg runs Forgejo, so one Forgejo
 //! implementation covers Codeberg, Gitea and self-hosted Forgejo.
 
+pub mod accounts;
 pub mod browse;
 pub mod github;
 pub mod languages;
 mod remote;
 
+pub use accounts::{Account, AccountStore};
 pub use browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
 pub use github::GitHubBrowser;
 pub use languages::LanguageShare;
@@ -15,7 +17,7 @@ pub use remote::{RepoRef, detect};
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ForgeKind {
     GitHub,
     GitLab,
@@ -45,6 +47,8 @@ pub enum ForgeError {
     RateLimited { host: String, signed_in: bool },
     #[error("repository not found on {host}{}", if *signed_in { "" } else { " (if it's private, you need to sign in)" })]
     NotFound { host: String, signed_in: bool },
+    #[error("system keyring: {0}")]
+    Keyring(String),
 }
 
 /// A repository as listed by a forge's API.
