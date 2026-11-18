@@ -151,13 +151,7 @@ pub(crate) fn api_message(body: &str) -> String {
     };
     let mut parts = Vec::new();
     for key in ["message", "error", "error_description"] {
-        match &v[key] {
-            serde_json::Value::String(s) => parts.push(s.clone()),
-            serde_json::Value::Array(a) => {
-                parts.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string)))
-            }
-            _ => {}
-        }
+        flatten_message(&v[key], None, &mut parts);
     }
     // GitHub puts details in errors[].message.
     if let Some(errors) = v["errors"].as_array() {
@@ -171,6 +165,30 @@ pub(crate) fn api_message(body: &str) -> String {
         body.chars().take(300).collect()
     } else {
         parts.join("; ")
+    }
+}
+
+/// Collects readable text from a message that may be a string, a list, or
+/// (GitLab) an object of field -> list of problems, e.g.
+/// `{"target_branch": ["does not exist"]}` -> "target branch does not exist".
+fn flatten_message(v: &serde_json::Value, field: Option<&str>, out: &mut Vec<String>) {
+    let label = |s: &str| match field {
+        Some(f) => format!("{} {s}", f.replace('_', " ")),
+        None => s.to_string(),
+    };
+    match v {
+        serde_json::Value::String(s) => out.push(label(s)),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                flatten_message(item, field, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, item) in map {
+                flatten_message(item, Some(k), out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -204,6 +222,10 @@ mod tests {
             "Another open merge request already exists"
         );
         assert_eq!(super::api_message("plain text"), "plain text");
+        assert_eq!(
+            super::api_message(r#"{"message":{"target_branch":["does not exist"]}}"#),
+            "target branch does not exist"
+        );
     }
 
     #[test]
