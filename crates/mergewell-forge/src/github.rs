@@ -10,7 +10,9 @@ use serde::Deserialize;
 use ureq::Agent;
 
 use crate::ForgeError;
-use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use crate::browse::{
+    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+};
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
 const API: &str = "https://api.github.com";
@@ -78,6 +80,52 @@ impl GitHubBrowser {
         Ok((batch.into_iter().map(|b| b.name).collect(), more))
     }
 
+    /// Open pull requests, most recently updated first.
+    pub fn pull_requests(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>, ForgeError> {
+        let prs: Vec<ApiPull> = self.get_json(&format!(
+            "{API}/repos/{owner}/{name}/pulls?state=open&sort=updated&direction=desc&per_page=50"
+        ))?;
+        Ok(prs.into_iter().map(|p| p.into_pull(owner, name)).collect())
+    }
+
+    /// The files a pull request changes, with patches (up to 300 files).
+    pub fn pull_request_files(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Vec<FileDiff>, ForgeError> {
+        let mut files = Vec::new();
+        for page in 1..=3 {
+            let batch: Vec<ApiCommitFile> = self.get_json(&format!(
+                "{API}/repos/{owner}/{name}/pulls/{number}/files?per_page=100&page={page}"
+            ))?;
+            let done = batch.len() < 100;
+            files.extend(batch);
+            if done {
+                break;
+            }
+        }
+        Ok(map_files(files))
+    }
+
+    pub fn create_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        let body = serde_json::json!({
+            "title": new.title,
+            "body": new.body,
+            "head": new.source_branch,
+            "base": new.target_branch,
+            "draft": new.draft,
+        });
+        let p: ApiPull = self.post_json(&format!("{API}/repos/{owner}/{name}/pulls"), &body)?;
+        Ok(p.into_pull(owner, name))
+    }
+
     /// The latest commits on `branch`, newest first.
     pub fn commits(
         &self,
@@ -120,35 +168,7 @@ impl GitHubBrowser {
             "{API}/repos/{owner}/{name}/commits/{}",
             encode_path(sha)
         ))?;
-        let files: Vec<FileDiff> = c
-            .files
-            .into_iter()
-            .map(|f| {
-                let status = match f.status.as_str() {
-                    "added" => DiffStatus::Added,
-                    "removed" => DiffStatus::Deleted,
-                    "renamed" => DiffStatus::Renamed,
-                    "copied" => DiffStatus::Copied,
-                    _ => DiffStatus::Modified,
-                };
-                // No patch but lines changed means GitHub left it out (too big);
-                // no patch and nothing changed is binary or a pure rename.
-                let binary = f.patch.is_none() && f.changes == 0 && status != DiffStatus::Renamed;
-                let too_large = f.patch.is_none() && f.changes > 0;
-                FileDiff {
-                    path: f.filename,
-                    old_path: f.previous_filename,
-                    status,
-                    additions: f.additions,
-                    deletions: f.deletions,
-                    binary,
-                    patch: f
-                        .patch
-                        .map(|p| if p.ends_with('\n') { p } else { p + "\n" }),
-                    too_large,
-                }
-            })
-            .collect();
+        let files = map_files(c.files);
         Ok(CommitDetail {
             truncated: files.len() >= 300,
             files,
@@ -230,6 +250,35 @@ impl GitHubBrowser {
             .map_err(|e| request_error(format!("unexpected response: {e}")))
     }
 
+    fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, ForgeError> {
+        let mut req = self
+            .agent
+            .post(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        let mut resp = req
+            .send_json(body)
+            .map_err(|e| request_error(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let detail = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(request_error(format!(
+                "HTTP {status}: {}",
+                crate::http::api_message(&detail)
+            )));
+        }
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| request_error(format!("unexpected response: {e}")))
+    }
+
     fn send(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, ForgeError> {
         let mut req = self
             .agent
@@ -273,6 +322,38 @@ pub fn gh_cli_token() -> Option<String> {
         .ok()?;
     let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !token.is_empty()).then_some(token)
+}
+
+/// GitHub's per-file change list (commits and pull requests) as diffs.
+fn map_files(files: Vec<ApiCommitFile>) -> Vec<FileDiff> {
+    files
+        .into_iter()
+        .map(|f| {
+            let status = match f.status.as_str() {
+                "added" => DiffStatus::Added,
+                "removed" => DiffStatus::Deleted,
+                "renamed" => DiffStatus::Renamed,
+                "copied" => DiffStatus::Copied,
+                _ => DiffStatus::Modified,
+            };
+            // No patch but lines changed means GitHub left it out (too big);
+            // no patch and nothing changed is binary or a pure rename.
+            let binary = f.patch.is_none() && f.changes == 0 && status != DiffStatus::Renamed;
+            let too_large = f.patch.is_none() && f.changes > 0;
+            FileDiff {
+                path: f.filename,
+                old_path: f.previous_filename,
+                status,
+                additions: f.additions,
+                deletions: f.deletions,
+                binary,
+                patch: f
+                    .patch
+                    .map(|p| if p.ends_with('\n') { p } else { p + "\n" }),
+                too_large,
+            }
+        })
+        .collect()
 }
 
 fn request_error(message: String) -> ForgeError {
@@ -347,6 +428,55 @@ struct ApiParent {
 }
 
 #[derive(Deserialize)]
+struct ApiPull {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: Option<ApiUser>,
+    #[serde(default)]
+    draft: bool,
+    head: ApiPullRef,
+    base: ApiPullRef,
+    updated_at: String,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiPullRef {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<ApiPullRepo>,
+}
+
+#[derive(Deserialize)]
+struct ApiPullRepo {
+    full_name: String,
+}
+
+impl ApiPull {
+    fn into_pull(self, owner: &str, name: &str) -> PullRequest {
+        let this_repo = format!("{owner}/{name}");
+        PullRequest {
+            number: self.number,
+            title: self.title,
+            author: self.user.map(|u| u.login).unwrap_or_default(),
+            from_fork: self
+                .head
+                .repo
+                .as_ref()
+                .is_none_or(|r| !r.full_name.eq_ignore_ascii_case(&this_repo)),
+            source_branch: self.head.branch,
+            target_branch: self.base.branch,
+            draft: self.draft,
+            updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
+            web_url: self.html_url,
+            body: self.body.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ApiCommitFile {
     filename: String,
     previous_filename: Option<String>,
@@ -405,6 +535,12 @@ mod tests {
         assert_eq!(detail.summary(), commits[0].summary);
         assert!(!detail.files.is_empty());
         assert!(detail.files.iter().any(|f| !f.lines().is_empty()));
+        let prs = gh.pull_requests("rust-lang", "rust").unwrap();
+        assert!(!prs.is_empty());
+        let files = gh
+            .pull_request_files("rust-lang", "rust", prs[0].number)
+            .unwrap();
+        assert!(!files.is_empty());
         let readme = tree.readme().expect("switchboard has a README");
         let content = gh
             .file(

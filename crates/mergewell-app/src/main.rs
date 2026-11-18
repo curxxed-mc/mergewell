@@ -5,6 +5,7 @@ mod browser;
 mod commit;
 mod highlight;
 mod local;
+mod prs;
 mod remote;
 mod watch;
 
@@ -19,6 +20,7 @@ use mergewell_forge::{Account, AccountStore, FileContent, ForgeClient, GitHubBro
 use browser::{Browser, Tab};
 use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
 use mergewell_core::SwitchMode;
+use prs::{NewPrForm, Noun, PrPanel};
 use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
@@ -55,6 +57,8 @@ struct App {
     commit_body: text_editor::Content,
     /// The step in progress in the branch bar.
     branch_ui: BranchUi,
+    /// Pull requests of the open repository.
+    prs: PrPanel,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
     notice: Option<String>,
@@ -123,6 +127,21 @@ enum Message {
     DeleteRemoteToggled(bool),
     /// The watcher saw relevant changes on disk.
     FilesChanged,
+    PrsLoaded(Result<Vec<mergewell_forge::PullRequest>, String>),
+    PrsRefresh,
+    OpenPr(u64),
+    PrFilesLoaded(u64, Result<Vec<mergewell_core::FileDiff>, String>),
+    ClosePr,
+    SelectPrFile(usize),
+    CheckoutPr(u64),
+    NewPrStart,
+    NewPrTitle(String),
+    NewPrBody(text_editor::Action),
+    NewPrTarget(String),
+    NewPrDraft(bool),
+    NewPrSubmit,
+    NewPrCancel,
+    PrCreated(Result<mergewell_forge::PullRequest, String>),
     ShowAccounts,
     HideAccounts,
     ProviderPicked(Provider),
@@ -135,6 +154,12 @@ enum Message {
     RemoveAccountStart(usize),
     RemoveAccountConfirm(usize),
     RemoveAccountCancel,
+    OAuthStart,
+    OAuthCode(Result<mergewell_forge::oauth::DeviceCode, String>),
+    OAuthOpen,
+    OAuthCancel,
+    /// The background renewal job refreshed one or more tokens.
+    TokensRefreshed,
     SelectStash(usize),
     SelectStashFile(usize),
     RemoteDone(Result<String, String>),
@@ -143,6 +168,7 @@ enum Message {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let accounts = AccountStore::load(AccountStore::default_path());
+        sync_git_credentials(&accounts);
         let mut app = Self {
             url_input: String::new(),
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
@@ -154,6 +180,7 @@ impl App {
             commit_summary: String::new(),
             commit_body: text_editor::Content::new(),
             branch_ui: BranchUi::Idle,
+            prs: PrPanel::default(),
             busy: None,
             notice: None,
             error: None,
@@ -184,7 +211,10 @@ impl App {
             Message::Browsed(result) => {
                 self.busy = None;
                 match result {
-                    Ok(repo) => self.view = View::Remote(repo),
+                    Ok(repo) => {
+                        self.prs = PrPanel::default();
+                        self.view = View::Remote(repo);
+                    }
                     Err(e) => self.error = Some(e),
                 }
             }
@@ -209,11 +239,16 @@ impl App {
                 }
                 Err(e) => self.error = Some(e),
             },
-            Message::TabSelected(tab) => match &mut self.view {
-                View::Local(repo) => repo.set_tab(tab),
-                View::Remote(repo) => repo.set_tab(tab),
-                View::Empty => {}
-            },
+            Message::TabSelected(tab) => {
+                match &mut self.view {
+                    View::Local(repo) => repo.set_tab(tab),
+                    View::Remote(repo) => repo.set_tab(tab),
+                    View::Empty => {}
+                }
+                if tab == Tab::PullRequests && self.prs.list.is_none() && !self.prs.loading {
+                    return self.load_prs();
+                }
+            }
             Message::OpenDir(dir) => {
                 if let Some(browser) = self.browser_mut() {
                     browser.open_dir(dir);
@@ -564,7 +599,87 @@ impl App {
                     );
                 }
             }
+            Message::OAuthStart => {
+                if let Some(ui) = &mut self.accounts_ui
+                    && let Some(app) =
+                        mergewell_forge::oauth::app_for(ui.provider.kind(), &ui.host())
+                {
+                    ui.signing_in = true;
+                    ui.error = None;
+                    return Task::perform(
+                        in_background(move || {
+                            mergewell_forge::oauth::start_device_flow(app)
+                                .map_err(|e| e.to_string())
+                        }),
+                        Message::OAuthCode,
+                    );
+                }
+            }
+            Message::OAuthCode(result) => {
+                let Some(ui) = &mut self.accounts_ui else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(code) => {
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        ui.device = Some(code.clone());
+                        ui.cancel = Some(cancel.clone());
+                        let wait = Task::perform(
+                            in_background(move || {
+                                let token = mergewell_forge::oauth::wait_for_token(&code, &cancel)
+                                    .map_err(|e| e.to_string())?;
+                                let mut account = mergewell_forge::accounts::verify_token(
+                                    code.app.kind,
+                                    code.app.host,
+                                    &token.access_token,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                account.method = mergewell_forge::accounts::SignInMethod::Browser;
+                                let secret = token.to_secret();
+                                Ok((account, Secret(secret)))
+                            }),
+                            Message::SignedIn,
+                        );
+                        // Copy the code and open the approval page straight away.
+                        return Task::batch([self.update(Message::OAuthOpen), wait]);
+                    }
+                    Err(e) => {
+                        ui.signing_in = false;
+                        ui.error = Some(format!("Couldn't start signing in: {e}"));
+                    }
+                }
+            }
+            Message::OAuthOpen => {
+                if let Some(code) = self.accounts_ui.as_ref().and_then(|ui| ui.device.clone()) {
+                    let open = self.update(Message::OpenWeb(code.browser_url().to_string()));
+                    return Task::batch([iced::clipboard::write(code.user_code), open]);
+                }
+            }
+            Message::OAuthCancel => {
+                if let Some(ui) = &mut self.accounts_ui {
+                    if let Some(cancel) = ui.cancel.take() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ui.device = None;
+                    ui.signing_in = false;
+                }
+            }
+            Message::TokensRefreshed => {
+                sync_git_credentials(&self.accounts);
+                self.github = github_client(&self.accounts);
+            }
             Message::SignedIn(result) => {
+                // A cancelled browser sign-in finishing late: ignore it.
+                if let (Err(e), Some(ui)) = (&result, &self.accounts_ui)
+                    && e.contains("cancelled")
+                    && ui.device.is_none()
+                {
+                    return Task::none();
+                }
+                if let Some(ui) = &mut self.accounts_ui {
+                    ui.device = None;
+                    ui.cancel = None;
+                }
                 let saved = result.and_then(|(account, token)| {
                     self.accounts
                         .add(account.clone(), &token.0)
@@ -582,6 +697,7 @@ impl App {
                                 account.host, account.username
                             ));
                             self.github = github_client(&self.accounts);
+                            sync_git_credentials(&self.accounts);
                         }
                         Err(e) => ui.error = Some(format!("Couldn't sign in: {e}")),
                     }
@@ -606,6 +722,7 @@ impl App {
                                 account.username, account.host
                             ));
                             self.github = github_client(&self.accounts);
+                            sync_git_credentials(&self.accounts);
                         }
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -614,6 +731,170 @@ impl App {
                     ui.confirm_remove = None;
                 }
             }
+            Message::PrsLoaded(result) => {
+                self.prs.loading = false;
+                self.prs.list = Some(result);
+            }
+            Message::PrsRefresh => return self.load_prs(),
+            Message::OpenPr(number) => {
+                if let Some(pr) = self.prs.find(number).cloned()
+                    && let Some((client, forge)) = self.pr_context()
+                {
+                    self.prs.open_pr(pr);
+                    return Task::perform(
+                        in_background(move || {
+                            let files = client
+                                .pull_request_files(&forge, number)
+                                .map_err(|e| e.to_string());
+                            (number, files)
+                        }),
+                        |(n, files)| Message::PrFilesLoaded(n, files),
+                    );
+                }
+            }
+            Message::PrFilesLoaded(number, files) => self.prs.files_loaded(number, files),
+            Message::ClosePr => self.prs.open = None,
+            Message::SelectPrFile(i) => self.prs.select_file(i),
+            Message::CheckoutPr(number) => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let Some((client, _)) = self.pr_context() else {
+                    return Task::none();
+                };
+                let noun = self.prs.noun;
+                let branch = noun.local_branch(number);
+                let pr_ref = client.pull_request_ref(number);
+                let stash = !local.changes().is_empty();
+                let mode = if stash {
+                    SwitchMode::StashChanges
+                } else {
+                    SwitchMode::BringChanges
+                };
+                let label = noun.number(number);
+                return self.run_local("Checking out…", move |repo| {
+                    repo.checkout_pull_request(&pr_ref, &branch, mode)?;
+                    Ok(if stash {
+                        format!(
+                            "Checked out {label} as {branch}. Your uncommitted changes are stashed on the previous branch."
+                        )
+                    } else {
+                        format!("Checked out {label} as {branch}.")
+                    })
+                });
+            }
+            Message::NewPrStart => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let Some(source) = local.current_branch().map(str::to_string) else {
+                    return Task::none();
+                };
+                let branches = local.branches();
+                let mut targets: Vec<String> = branches
+                    .local
+                    .iter()
+                    .map(|b| b.name.clone())
+                    .chain(branches.remote_only.iter().cloned())
+                    .filter(|b| *b != source)
+                    .collect();
+                targets.dedup();
+                let target = branches
+                    .default
+                    .clone()
+                    .filter(|d| targets.contains(d))
+                    .or_else(|| targets.first().cloned())
+                    .unwrap_or_else(|| "main".into());
+                self.prs.new = Some(NewPrForm {
+                    title: local
+                        .latest_commit_summary()
+                        .unwrap_or_else(|| source.clone()),
+                    body: text_editor::Content::new(),
+                    source,
+                    target,
+                    targets,
+                    draft: false,
+                    error: None,
+                    submitting: false,
+                });
+            }
+            Message::NewPrTitle(v) => {
+                if let Some(f) = &mut self.prs.new {
+                    f.title = v;
+                }
+            }
+            Message::NewPrBody(action) => {
+                if let Some(f) = &mut self.prs.new {
+                    f.body.perform(action);
+                }
+            }
+            Message::NewPrTarget(v) => {
+                if let Some(f) = &mut self.prs.new {
+                    f.target = v;
+                }
+            }
+            Message::NewPrDraft(v) => {
+                if let Some(f) = &mut self.prs.new {
+                    f.draft = v;
+                }
+            }
+            Message::NewPrCancel => self.prs.new = None,
+            Message::NewPrSubmit => {
+                let (View::Local(local), Some((client, forge))) = (&self.view, self.pr_context())
+                else {
+                    return Task::none();
+                };
+                let Some(form) = &mut self.prs.new else {
+                    return Task::none();
+                };
+                let new = mergewell_forge::NewPullRequest {
+                    title: form.title.trim().to_string(),
+                    body: form.body.text().trim().to_string(),
+                    source_branch: form.source.clone(),
+                    target_branch: form.target.clone(),
+                    draft: form.draft,
+                };
+                form.submitting = true;
+                form.error = None;
+                let needs_push = !local.has_upstream();
+                let workdir = local.workdir.clone();
+                return Task::perform(
+                    in_background(move || {
+                        if needs_push {
+                            Repository::discover(&workdir)
+                                .and_then(|r| r.push())
+                                .map_err(|e| format!("Couldn't publish the branch: {e}"))?;
+                        }
+                        client
+                            .create_pull_request(&forge, &new)
+                            .map_err(|e| e.to_string())
+                    }),
+                    Message::PrCreated,
+                );
+            }
+            Message::PrCreated(result) => match result {
+                Ok(pr) => {
+                    let number = pr.number;
+                    self.notice = Some(format!(
+                        "Opened {} {}.",
+                        self.prs.noun.singular(),
+                        self.prs.noun.number(number)
+                    ));
+                    self.prs.new = None;
+                    match &mut self.prs.list {
+                        Some(Ok(list)) => list.insert(0, pr),
+                        _ => self.prs.list = Some(Ok(vec![pr])),
+                    }
+                    self.reload();
+                    return self.update(Message::OpenPr(number));
+                }
+                Err(e) => {
+                    if let Some(f) = &mut self.prs.new {
+                        f.submitting = false;
+                        f.error = Some(e);
+                    }
+                }
+            },
             Message::FilesChanged => {
                 // A background operation reloads when it finishes; don't
                 // refresh underneath it.
@@ -685,6 +966,38 @@ impl App {
         }
         let token = self.accounts.for_host(&r.host).and_then(|a| a.token().ok());
         ForgeClient::new(r.kind, &r.host, token)
+    }
+
+    /// The forge client and repo behind the open repository's PRs.
+    fn pr_context(&self) -> Option<(ForgeClient, RepoRef)> {
+        match &self.view {
+            View::Remote(repo) => repo.loader(),
+            View::Local(repo) => {
+                let forge = repo.forge()?.clone();
+                Some((self.client_for(&forge), forge))
+            }
+            View::Empty => None,
+        }
+    }
+
+    fn load_prs(&mut self) -> Task<Message> {
+        let Some((client, forge)) = self.pr_context() else {
+            return Task::none();
+        };
+        self.prs.noun = Noun::from_client(&client);
+        self.prs.loading = true;
+        Task::perform(
+            in_background(move || client.pull_requests(&forge).map_err(|e| e.to_string())),
+            Message::PrsLoaded,
+        )
+    }
+
+    /// Fills in the forge for a repo on disk, including self-hosted hosts
+    /// you have an account on.
+    fn with_forge(&self, mut repo: LocalRepo) -> LocalRepo {
+        let forge = repo.remote_url().and_then(|u| self.detect_forge(u));
+        repo.set_forge(forge);
+        repo
     }
 
     /// The Files/Commits browser of whatever is open.
@@ -946,8 +1259,10 @@ impl App {
     fn open(&mut self, path: PathBuf, report_errors: bool) {
         match LocalRepo::load(&path) {
             Ok(repo) => {
+                let repo = self.with_forge(repo);
                 // A different repo gets a fresh commit message.
                 if !matches!(&self.view, View::Local(old) if old.workdir == repo.workdir) {
+                    self.prs = PrPanel::default();
                     self.branch_ui = BranchUi::Idle;
                     self.commit_summary.clear();
                     self.commit_body = text_editor::Content::new();
@@ -964,7 +1279,7 @@ impl App {
     fn reload(&mut self) {
         if let View::Local(local) = &self.view {
             match local.reloaded() {
-                Ok(repo) => self.view = View::Local(repo),
+                Ok(repo) => self.view = View::Local(self.with_forge(repo)),
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
@@ -972,10 +1287,21 @@ impl App {
 
     /// Watch the repository on disk, if one is open.
     fn subscription(&self) -> iced::Subscription<Message> {
-        match &self.view {
+        let watcher = match &self.view {
             View::Local(repo) => watch::repo(repo.workdir.clone()),
             _ => iced::Subscription::none(),
-        }
+        };
+        let renewal = if self
+            .accounts
+            .accounts()
+            .iter()
+            .any(|a| a.method == mergewell_forge::accounts::SignInMethod::Browser)
+        {
+            iced::Subscription::run(token_renewal)
+        } else {
+            iced::Subscription::none()
+        };
+        iced::Subscription::batch([watcher, renewal])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1052,9 +1378,10 @@ impl App {
                     summary: &self.commit_summary,
                     body: &self.commit_body,
                     branch_ui: &self.branch_ui,
+                    prs: &self.prs,
                 },
             ),
-            View::Remote(repo) => repo.view(idle),
+            View::Remote(repo) => repo.view(idle, &self.prs),
             View::Empty => container(
                 column![
                     text("Paste a repository URL and press Browse to look around without downloading it.")
@@ -1105,6 +1432,53 @@ fn same_repository(a: &str, b: &str) -> bool {
             clean(a) == clean(b)
         }
     }
+}
+
+/// Every 10 minutes, renews browser sign-ins that expire within 20 minutes
+/// (GitLab's last 2 hours), so API calls and Git never hit an expired token.
+fn token_renewal() -> impl iced::futures::Stream<Item = Message> {
+    use iced::futures::SinkExt;
+    iced::stream::channel(
+        1,
+        async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+            loop {
+                let refreshed = in_background(|| {
+                    let store = AccountStore::load(AccountStore::default_path());
+                    let mut any = false;
+                    for account in store.accounts() {
+                        if account.needs_refresh(std::time::Duration::from_secs(20 * 60)) {
+                            // token() renews and saves it.
+                            any |= account.token().is_ok();
+                        }
+                    }
+                    any
+                })
+                .await;
+                if refreshed && output.send(Message::TokensRefreshed).await.is_err() {
+                    break;
+                }
+                in_background(|| std::thread::sleep(std::time::Duration::from_secs(600))).await;
+            }
+        },
+    )
+}
+
+/// Lets the Git commands Mergewell runs use your accounts for HTTPS
+/// remotes (clone, fetch, pull, push), so Codeberg and GitLab work without
+/// setting up Git credentials yourself.
+fn sync_git_credentials(accounts: &AccountStore) {
+    let creds = accounts
+        .accounts()
+        .iter()
+        .filter_map(|a| {
+            Some(mergewell_core::HttpsCredential {
+                host: a.host.clone(),
+                username: a.git_username(),
+                token: a.token().ok()?,
+            })
+        })
+        .collect();
+    mergewell_core::set_https_credentials(creds);
 }
 
 /// The GitHub client: your Mergewell account for github.com if signed in,

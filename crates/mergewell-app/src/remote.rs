@@ -6,6 +6,7 @@ use mergewell_core::{list_remote_branches, normalize_clone_url};
 use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
 
 use crate::browser::{Browser, Tab, tab_button};
+use crate::prs::PrPanel;
 use crate::{Message, bold};
 
 /// Everything shown for one branch.
@@ -128,7 +129,7 @@ impl RemoteRepo {
         self.tab = tab;
     }
 
-    pub fn view(&self, idle: bool) -> Element<'_, Message> {
+    pub fn view<'a>(&'a self, idle: bool, prs: &'a PrPanel) -> Element<'a, Message> {
         let title = self
             .info
             .as_ref()
@@ -190,11 +191,23 @@ impl RemoteRepo {
             controls = controls
                 .push(Space::new().width(16))
                 .push(tab_button("Files", Tab::Files, self.tab))
-                .push(tab_button("Commits", Tab::Commits, self.tab));
+                .push(tab_button("Commits", Tab::Commits, self.tab))
+                .push(tab_button(
+                    crate::prs::Noun::from_kind(
+                        self.forge
+                            .as_ref()
+                            .map_or(mergewell_forge::ForgeKind::GitHub, |f| f.kind),
+                    )
+                    .plural_title(),
+                    Tab::PullRequests,
+                    self.tab,
+                ));
         }
 
         let body: Element<'_, Message> = if let Some(note) = &self.note {
             text(note).size(14).into()
+        } else if self.tab == Tab::PullRequests {
+            prs.view(idle, None)
         } else {
             match &self.content {
                 None => text("Loading branch…").into(),

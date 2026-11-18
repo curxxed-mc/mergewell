@@ -21,6 +21,37 @@ pub struct CommitSummary {
     pub date: String,
 }
 
+/// An open pull request (merge request on GitLab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequest {
+    /// `#123` on GitHub/Forgejo, `!123` (iid) on GitLab.
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    /// Branch the changes come from.
+    pub source_branch: String,
+    /// Branch they'd be merged into.
+    pub target_branch: String,
+    /// The source branch lives in a fork.
+    pub from_fork: bool,
+    pub draft: bool,
+    /// `YYYY-MM-DD`.
+    pub updated: String,
+    pub web_url: String,
+    /// Description, as written (Markdown).
+    pub body: String,
+}
+
+/// What's needed to open a pull request from a branch in the same repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPullRequest {
+    pub title: String,
+    pub body: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub draft: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
     // Order matters: folders sort before files.

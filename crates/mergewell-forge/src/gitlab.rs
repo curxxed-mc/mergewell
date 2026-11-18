@@ -3,7 +3,9 @@
 
 use serde::Deserialize;
 
-use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use crate::browse::{
+    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+};
 use crate::github::MAX_FILE_BYTES;
 use crate::http::{Http, encode_component};
 use crate::languages::{self, LanguageShare};
@@ -183,23 +185,6 @@ impl GitLabBrowser {
             #[serde(default)]
             parent_ids: Vec<String>,
         }
-        #[derive(Deserialize)]
-        struct Diff {
-            old_path: String,
-            new_path: String,
-            #[serde(default)]
-            new_file: bool,
-            #[serde(default)]
-            renamed_file: bool,
-            #[serde(default)]
-            deleted_file: bool,
-            #[serde(default)]
-            diff: String,
-            #[serde(default)]
-            too_large: bool,
-            #[serde(default)]
-            collapsed: bool,
-        }
         let base = format!("{}/repository/commits/{}", self.project(full_name), sha);
         let c: Commit = self.http.get_json(&base)?;
 
@@ -209,40 +194,7 @@ impl GitLabBrowser {
             let (batch, headers): (Vec<Diff>, _) = self
                 .http
                 .get_json_with_headers(&format!("{base}/diff?per_page=100&page={page}"))?;
-            files.extend(batch.into_iter().map(|d| {
-                let status = if d.new_file {
-                    DiffStatus::Added
-                } else if d.deleted_file {
-                    DiffStatus::Deleted
-                } else if d.renamed_file {
-                    DiffStatus::Renamed
-                } else {
-                    DiffStatus::Modified
-                };
-                let omitted = d.too_large || d.collapsed;
-                let has_hunks = d.diff.starts_with("@@");
-                let (additions, deletions) = count_changes(&d.diff);
-                FileDiff {
-                    path: d.new_path,
-                    old_path: d.renamed_file.then_some(d.old_path),
-                    status,
-                    additions,
-                    deletions,
-                    // Binary files come back with no hunks.
-                    binary: !omitted
-                        && !has_hunks
-                        && status != DiffStatus::Renamed
-                        && !d.diff.is_empty(),
-                    patch: has_hunks.then(|| {
-                        if d.diff.ends_with('\n') {
-                            d.diff
-                        } else {
-                            d.diff + "\n"
-                        }
-                    }),
-                    too_large: omitted,
-                }
-            }));
+            files.extend(batch.into_iter().map(Diff::into_file_diff));
             if !has_next_page(&headers) {
                 break;
             }
@@ -258,6 +210,64 @@ impl GitLabBrowser {
             files,
             truncated,
         })
+    }
+
+    /// Open merge requests, most recently updated first.
+    pub fn pull_requests(&self, full_name: &str) -> Result<Vec<PullRequest>, ForgeError> {
+        let url = format!(
+            "{}/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=50",
+            self.project(full_name)
+        );
+        let mrs: Vec<ApiMergeRequest> = self.http.get_json(&url)?;
+        Ok(mrs.into_iter().map(ApiMergeRequest::into_pull).collect())
+    }
+
+    /// The files a merge request changes, with hunks.
+    pub fn pull_request_files(
+        &self,
+        full_name: &str,
+        iid: u64,
+    ) -> Result<Vec<FileDiff>, ForgeError> {
+        let base = format!(
+            "{}/merge_requests/{iid}/diffs?per_page=100",
+            self.project(full_name)
+        );
+        let mut files = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let (batch, headers): (Vec<Diff>, _) = self
+                .http
+                .get_json_with_headers(&format!("{base}&page={page}"))?;
+            files.extend(batch.into_iter().map(Diff::into_file_diff));
+            if !has_next_page(&headers) {
+                break;
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn create_pull_request(
+        &self,
+        full_name: &str,
+        new: &NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        // GitLab marks drafts with a title prefix.
+        let title = if new.draft && !new.title.starts_with("Draft:") {
+            format!("Draft: {}", new.title)
+        } else {
+            new.title.clone()
+        };
+        let body = serde_json::json!({
+            "title": title,
+            "description": new.body,
+            "source_branch": new.source_branch,
+            "target_branch": new.target_branch,
+            "remove_source_branch": false,
+        });
+        let mr: ApiMergeRequest = self.http.post_json(
+            &format!("{}/merge_requests", self.project(full_name)),
+            &body,
+        )?;
+        Ok(mr.into_pull())
     }
 
     pub fn file(
@@ -282,6 +292,98 @@ impl GitLabBrowser {
             .http
             .get_json(&format!("{}/languages", self.project(full_name)))?;
         Ok(languages::from_stats(stats))
+    }
+}
+
+#[derive(Deserialize)]
+struct Diff {
+    old_path: String,
+    new_path: String,
+    #[serde(default)]
+    new_file: bool,
+    #[serde(default)]
+    renamed_file: bool,
+    #[serde(default)]
+    deleted_file: bool,
+    #[serde(default)]
+    diff: String,
+    #[serde(default)]
+    too_large: bool,
+    #[serde(default)]
+    collapsed: bool,
+}
+
+impl Diff {
+    fn into_file_diff(self) -> FileDiff {
+        let d = self;
+        let status = if d.new_file {
+            DiffStatus::Added
+        } else if d.deleted_file {
+            DiffStatus::Deleted
+        } else if d.renamed_file {
+            DiffStatus::Renamed
+        } else {
+            DiffStatus::Modified
+        };
+        let omitted = d.too_large || d.collapsed;
+        let has_hunks = d.diff.starts_with("@@");
+        let (additions, deletions) = count_changes(&d.diff);
+        FileDiff {
+            path: d.new_path,
+            old_path: d.renamed_file.then_some(d.old_path),
+            status,
+            additions,
+            deletions,
+            // Binary files come back with no hunks.
+            binary: !omitted && !has_hunks && status != DiffStatus::Renamed && !d.diff.is_empty(),
+            patch: has_hunks.then(|| {
+                if d.diff.ends_with('\n') {
+                    d.diff
+                } else {
+                    d.diff + "\n"
+                }
+            }),
+            too_large: omitted,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiMergeRequest {
+    iid: u64,
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    author: Option<ApiUser>,
+    #[serde(default)]
+    draft: bool,
+    source_branch: String,
+    target_branch: String,
+    source_project_id: Option<u64>,
+    target_project_id: Option<u64>,
+    updated_at: String,
+    web_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    username: String,
+}
+
+impl ApiMergeRequest {
+    fn into_pull(self) -> PullRequest {
+        PullRequest {
+            number: self.iid,
+            title: self.title,
+            author: self.author.map(|a| a.username).unwrap_or_default(),
+            from_fork: self.source_project_id != self.target_project_id,
+            source_branch: self.source_branch,
+            target_branch: self.target_branch,
+            draft: self.draft,
+            updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
+            web_url: self.web_url,
+            body: self.description.unwrap_or_default(),
+        }
     }
 }
 
@@ -399,6 +501,13 @@ mod tests {
         let detail = gl.commit(name, &commits[0].sha).unwrap();
         assert_eq!(detail.sha, commits[0].sha);
         assert!(!detail.files.is_empty());
+        let mrs = gl.pull_requests(name).unwrap();
+        if let Some(mr) = mrs.first() {
+            assert!(!mr.title.is_empty() && !mr.source_branch.is_empty());
+            assert!(mr.web_url.contains("/merge_requests/"));
+            let files = gl.pull_request_files(name, mr.number).unwrap();
+            assert!(!files.is_empty());
+        }
         let langs = gl.languages(name).unwrap();
         assert_eq!(langs[0].name, "Go");
         assert!(matches!(

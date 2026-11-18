@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
+use crate::oauth::OAuthToken;
 use crate::{ForgeError, ForgeKind};
 
 const KEYRING_SERVICE: &str = "mergewell";
@@ -23,6 +24,19 @@ pub struct Account {
     /// e.g. `github.com`, `gitlab.com`, `codeberg.org`, `git.example.org`.
     pub host: String,
     pub username: String,
+    /// How the account was added. Older account files have no field: token.
+    #[serde(default)]
+    pub method: SignInMethod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SignInMethod {
+    /// A personal access token the user pasted.
+    #[default]
+    Token,
+    /// OAuth through the browser; the stored secret is an [`OAuthToken`]
+    /// (JSON) that may need renewing.
+    Browser,
 }
 
 impl Account {
@@ -32,7 +46,57 @@ impl Account {
     }
 
     /// The token for this account: from the keyring, else the token file.
+    /// The token to use now. Browser sign-ins are renewed first when they
+    /// expire within five minutes (a network request).
     pub fn token(&self) -> Result<String, ForgeError> {
+        let stored = self.stored_secret()?;
+        if self.method == SignInMethod::Token {
+            return Ok(stored);
+        }
+        let token: OAuthToken = serde_json::from_str(&stored).map_err(|_| {
+            ForgeError::Keyring("saved sign-in is unreadable; sign in again".into())
+        })?;
+        if !token.expires_within(Duration::from_secs(300)) {
+            return Ok(token.access_token);
+        }
+        let (Some(app), Some(refresh)) = (
+            crate::oauth::app_for(self.kind, &self.host),
+            token.refresh_token.as_deref(),
+        ) else {
+            return Err(ForgeError::Keyring(
+                "your sign-in expired; sign in again from Accounts".into(),
+            ));
+        };
+        let mut fresh = crate::oauth::refresh(app, refresh)?;
+        // Some servers don't rotate the refresh token; keep the old one.
+        if fresh.refresh_token.is_none() {
+            fresh.refresh_token = token.refresh_token.clone();
+        }
+        self.store_token(&serde_json::to_string(&fresh).expect("token serializes"))?;
+        Ok(fresh.access_token)
+    }
+
+    /// True if this is a browser sign-in whose token expires within `margin`.
+    pub fn needs_refresh(&self, margin: Duration) -> bool {
+        self.method == SignInMethod::Browser
+            && self
+                .stored_secret()
+                .ok()
+                .and_then(|s| serde_json::from_str::<OAuthToken>(&s).ok())
+                .is_some_and(|t| t.expires_within(margin))
+    }
+
+    /// The username Git should send with the token over HTTPS.
+    pub fn git_username(&self) -> String {
+        match (self.kind, self.method) {
+            // GitLab wants this literal username for OAuth tokens.
+            (ForgeKind::GitLab, SignInMethod::Browser) => "oauth2".into(),
+            _ => self.username.clone(),
+        }
+    }
+
+    /// The raw saved secret: a token, or an OAuth token as JSON.
+    fn stored_secret(&self) -> Result<String, ForgeError> {
         let key = self.keyring_user();
         if keyring_available()
             && let Ok(token) =
@@ -267,6 +331,7 @@ pub fn verify_token(kind: ForgeKind, host: &str, token: &str) -> Result<Account,
         kind,
         host,
         username,
+        method: SignInMethod::Token,
     })
 }
 
@@ -328,7 +393,11 @@ impl AccountStore {
     /// Saves an account and its token, replacing any account for the same
     /// user on the same host.
     pub fn add(&mut self, account: Account, token: &str) -> Result<(), ForgeError> {
-        account.store_token(token.trim())?;
+        let secret = match account.method {
+            SignInMethod::Token => token.trim().to_string(),
+            SignInMethod::Browser => token.to_string(),
+        };
+        account.store_token(&secret)?;
         self.accounts
             .retain(|a| !(a.host == account.host && a.username == account.username));
         self.accounts.push(account);
@@ -401,6 +470,7 @@ mod tests {
             kind: ForgeKind::Forgejo,
             host: "codeberg.org".into(),
             username: "me".into(),
+            method: SignInMethod::Token,
         });
         store.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -434,6 +504,19 @@ mod tests {
     }
 
     #[test]
+    fn older_account_files_still_load() {
+        let old = r#"[{"kind":"GitLab","host":"gitlab.com","username":"lab"}]"#;
+        let accounts: Vec<Account> = serde_json::from_str(old).unwrap();
+        assert_eq!(accounts[0].method, SignInMethod::Token);
+        assert_eq!(accounts[0].git_username(), "lab");
+        let browser = Account {
+            method: SignInMethod::Browser,
+            ..accounts[0].clone()
+        };
+        assert_eq!(browser.git_username(), "oauth2");
+    }
+
+    #[test]
     fn token_file_is_private_and_round_trips() {
         use std::os::unix::fs::PermissionsExt;
         let path =
@@ -461,6 +544,7 @@ mod tests {
             kind: ForgeKind::GitHub,
             host: "example.invalid".into(),
             username: "mergewell-test".into(),
+            method: SignInMethod::Token,
         };
         account.store_token("secret-123").unwrap();
         assert_eq!(account.token().unwrap(), "secret-123");

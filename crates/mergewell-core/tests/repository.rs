@@ -559,3 +559,63 @@ fn decides_which_file_changes_matter() {
     assert!(!repo.is_relevant_change(&[git.join("index.lock")]));
     assert!(!repo.is_relevant_change(&[]));
 }
+
+#[test]
+fn checks_out_pull_request_refs() {
+    use mergewell_core::SwitchMode;
+    let (base, repo) = branchy_clone("pr-checkout");
+    let remote = base.join("remote.git");
+    let dest = repo.workdir().to_path_buf();
+
+    // Simulate a forge's PR ref on the remote, pointing at a commit that
+    // isn't on any branch (like a PR from a fork).
+    let pr_work = TempRepo::new("pr-author");
+    pr_work.git(&["fetch", "-q", &remote.to_string_lossy(), "main"]);
+    pr_work.git(&["switch", "-q", "-c", "work", "FETCH_HEAD"]);
+    pr_work.write("pr.txt", "from the PR\n");
+    pr_work.git(&["add", "."]);
+    pr_work.git(&["commit", "-q", "-m", "PR change"]);
+    pr_work.git(&[
+        "push",
+        "-q",
+        &remote.to_string_lossy(),
+        "HEAD:refs/pull/7/head",
+    ]);
+
+    repo.checkout_pull_request("refs/pull/7/head", "pr/7", SwitchMode::BringChanges)
+        .unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("pr/7"));
+    assert!(dest.join("pr.txt").exists());
+
+    // The author pushes again; checking out while on the branch updates it.
+    pr_work.write("pr.txt", "from the PR\nupdated\n");
+    pr_work.git(&["commit", "-q", "-am", "PR update"]);
+    pr_work.git(&[
+        "push",
+        "-q",
+        &remote.to_string_lossy(),
+        "HEAD:refs/pull/7/head",
+    ]);
+    repo.checkout_pull_request("refs/pull/7/head", "pr/7", SwitchMode::BringChanges)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest.join("pr.txt")).unwrap(),
+        "from the PR\nupdated\n"
+    );
+
+    // From another branch with uncommitted work, stashing first.
+    repo.switch_branch("main", SwitchMode::BringChanges)
+        .unwrap();
+    std::fs::write(dest.join("a.txt"), "a\nlocal edit\n").unwrap();
+    repo.checkout_pull_request("refs/pull/7/head", "pr/7", SwitchMode::StashChanges)
+        .unwrap();
+    assert_eq!(repo.current_branch().as_deref(), Some("pr/7"));
+    assert_eq!(repo.stashes().unwrap().len(), 1);
+
+    // A missing PR fails cleanly.
+    assert!(
+        repo.checkout_pull_request("refs/pull/999/head", "pr/999", SwitchMode::BringChanges)
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

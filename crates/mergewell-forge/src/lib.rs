@@ -11,10 +11,13 @@ pub mod github;
 pub mod gitlab;
 mod http;
 pub mod languages;
+pub mod oauth;
 mod remote;
 
 pub use accounts::{Account, AccountStore};
-pub use browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+pub use browse::{
+    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+};
 pub use client::ForgeClient;
 pub use github::GitHubBrowser;
 pub use languages::LanguageShare;

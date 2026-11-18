@@ -74,6 +74,30 @@ impl Http {
         })
     }
 
+    /// POSTs a JSON body and reads a JSON reply (creating things).
+    pub fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, ForgeError> {
+        let mut req = self.agent.post(url).header("Accept", "application/json");
+        if let Some((name, value)) = &self.auth {
+            req = req.header(*name, value);
+        }
+        let mut resp = req.send_json(body).map_err(|e| self.error(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            // Forges explain refusals (e.g. "a pull request already exists").
+            let detail = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(self.error(format!("HTTP {status}: {}", api_message(&detail))));
+        }
+        resp.body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_json()
+            .map_err(|e| self.error(format!("unexpected response: {e}")))
+    }
+
     pub fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ForgeError> {
         Ok(self.get_json_with_headers(url)?.0)
     }
@@ -119,6 +143,37 @@ impl Http {
     }
 }
 
+/// The human-readable part of a forge's JSON error body, else the raw text.
+pub(crate) fn api_message(body: &str) -> String {
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return body.chars().take(300).collect(),
+    };
+    let mut parts = Vec::new();
+    for key in ["message", "error", "error_description"] {
+        match &v[key] {
+            serde_json::Value::String(s) => parts.push(s.clone()),
+            serde_json::Value::Array(a) => {
+                parts.extend(a.iter().filter_map(|x| x.as_str().map(str::to_string)))
+            }
+            _ => {}
+        }
+    }
+    // GitHub puts details in errors[].message.
+    if let Some(errors) = v["errors"].as_array() {
+        parts.extend(
+            errors
+                .iter()
+                .filter_map(|e| e["message"].as_str().map(str::to_string)),
+        );
+    }
+    if parts.is_empty() {
+        body.chars().take(300).collect()
+    } else {
+        parts.join("; ")
+    }
+}
+
 /// Percent-encodes a whole string, slashes included (GitLab project ids
 /// and file paths).
 pub(crate) fn encode_component(s: &str) -> String {
@@ -136,6 +191,21 @@ pub(crate) fn encode_component(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extracts_api_error_messages() {
+        assert_eq!(
+            super::api_message(
+                r#"{"message":"Validation Failed","errors":[{"message":"A pull request already exists"}]}"#
+            ),
+            "Validation Failed; A pull request already exists"
+        );
+        assert_eq!(
+            super::api_message(r#"{"message":["Another open merge request already exists"]}"#),
+            "Another open merge request already exists"
+        );
+        assert_eq!(super::api_message("plain text"), "plain text");
+    }
+
     #[test]
     fn encodes_components() {
         assert_eq!(

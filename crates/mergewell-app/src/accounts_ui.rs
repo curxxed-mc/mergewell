@@ -6,6 +6,11 @@ use iced::{Element, Fill, Length};
 use mergewell_forge::accounts::{self, TokenStorage};
 use mergewell_forge::{Account, ForgeKind};
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use mergewell_forge::oauth::{self, DeviceCode};
+
 use crate::{Message, bold};
 
 /// Where an account lives, as offered in the "Add account" form.
@@ -80,6 +85,10 @@ pub struct AccountsUi {
     pub confirm_remove: Option<usize>,
     /// Whether `gh` has a login we can import.
     pub gh_available: bool,
+    /// A browser sign-in in progress: the code the user approves.
+    pub device: Option<DeviceCode>,
+    /// Set to stop waiting for a browser sign-in.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for AccountsUi {
@@ -92,6 +101,8 @@ impl Default for AccountsUi {
             signing_in: false,
             confirm_remove: None,
             gh_available: false,
+            device: None,
+            cancel: None,
         }
     }
 }
@@ -161,9 +172,18 @@ impl AccountsUi {
                     row![
                         column![
                             text(format!("@{}", a.username)).size(15).font(bold()),
-                            text(format!("{}  ·  {}", a.kind, a.host))
-                                .size(12)
-                                .style(text::secondary),
+                            text(format!(
+                                "{}  ·  {}{}",
+                                a.kind,
+                                a.host,
+                                if a.method == accounts::SignInMethod::Browser {
+                                    "  ·  signed in with browser"
+                                } else {
+                                    "  ·  access token"
+                                }
+                            ))
+                            .size(12)
+                            .style(text::secondary),
                         ]
                         .spacing(2)
                         .width(Fill),
@@ -191,6 +211,50 @@ impl AccountsUi {
         let can_sign_in =
             !self.signing_in && !self.token.trim().is_empty() && !self.host().is_empty();
 
+        // Browser sign-in, where Mergewell has an app registered.
+        let browser: Option<Element<'a, Message>> =
+            oauth::app_for(self.provider.kind(), &self.host()).map(|_| {
+                let site = self.provider.to_string();
+                match &self.device {
+                    Some(code) => container(
+                        column![
+                            text(format!("Enter this code on {}:", code.app.host)).size(14),
+                            text(&code.user_code).size(28).font(bold()),
+                            row![
+                                button(
+                                    text(format!("Copy code and open {}", code.app.host)).size(13)
+                                )
+                                .padding([6, 12])
+                                .on_press(Message::OAuthOpen),
+                                button(text("Cancel").size(13))
+                                    .style(button::secondary)
+                                    .padding([6, 12])
+                                    .on_press(Message::OAuthCancel),
+                            ]
+                            .spacing(8),
+                            text("Waiting for you to approve Mergewell in the browser…")
+                                .size(12)
+                                .style(text::secondary),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(12)
+                    .style(container::bordered_box)
+                    .into(),
+                    None => row![
+                        button(text(format!("Sign in with {site}")))
+                            .padding([8, 16])
+                            .on_press_maybe((!self.signing_in).then_some(Message::OAuthStart)),
+                        text("Opens your browser to approve Mergewell. No token to create.")
+                            .size(12)
+                            .style(text::secondary),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Center)
+                    .into(),
+                }
+            });
+
         let mut form = column![
             text("Add account").size(18).font(bold()),
             row![
@@ -200,6 +264,16 @@ impl AccountsUi {
             ]
             .spacing(10)
             .align_y(iced::Center),
+        ]
+        .spacing(10);
+        if let Some(b) = browser {
+            form = form.push(b).push(
+                text("Or use a personal access token:")
+                    .size(12)
+                    .style(text::secondary),
+            );
+        }
+        for row_el in [
             row![
                 button(text("Create a token").size(13))
                     .style(button::secondary)
@@ -228,8 +302,9 @@ impl AccountsUi {
             ]
             .spacing(10)
             .align_y(iced::Center),
-        ]
-        .spacing(10);
+        ] {
+            form = form.push(row_el);
+        }
         if let Some(e) = &self.error {
             form = form.push(text(e).size(13).style(text::danger));
         }

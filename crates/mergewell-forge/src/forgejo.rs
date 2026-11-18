@@ -3,11 +3,13 @@
 
 use serde::Deserialize;
 
-use crate::browse::{CommitSummary, EntryKind, FileContent, RepoInfo, Tree, TreeEntry};
+use crate::browse::{
+    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+};
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, diff};
+use mergewell_core::{CommitDetail, FileDiff, diff};
 
 const MAX_TREE_PAGES: u32 = 20; // 1,000 entries per page
 /// Diffs bigger than this are cut off.
@@ -212,6 +214,53 @@ impl ForgejoBrowser {
         })
     }
 
+    /// Open pull requests, most recently updated first.
+    pub fn pull_requests(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>, ForgeError> {
+        let prs: Vec<ApiPull> = self.http.get_json(&format!(
+            "{}/pulls?state=open&sort=recentupdate&limit=50",
+            self.repo_url(owner, name)
+        ))?;
+        Ok(prs.into_iter().map(|p| p.into_pull(owner, name)).collect())
+    }
+
+    /// The files a pull request changes, from its `.diff`.
+    pub fn pull_request_files(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Vec<FileDiff>, ForgeError> {
+        let text = self.http.get_text(
+            &format!("{}/pulls/{number}.diff", self.repo_url(owner, name)),
+            MAX_DIFF_BYTES,
+        )?;
+        Ok(diff::parse_git_diff(&text))
+    }
+
+    pub fn create_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        // Forgejo marks drafts with a title prefix.
+        let title = if new.draft && !new.title.starts_with("WIP:") {
+            format!("WIP: {}", new.title)
+        } else {
+            new.title.clone()
+        };
+        let body = serde_json::json!({
+            "title": title,
+            "body": new.body,
+            "head": new.source_branch,
+            "base": new.target_branch,
+        });
+        let p: ApiPull = self
+            .http
+            .post_json(&format!("{}/pulls", self.repo_url(owner, name)), &body)?;
+        Ok(p.into_pull(owner, name))
+    }
+
     pub fn file(
         &self,
         owner: &str,
@@ -230,6 +279,56 @@ impl ForgejoBrowser {
             encode_component(branch)
         );
         self.http.get_file(&url, MAX_FILE_BYTES)
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiPull {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: Option<ApiUser>,
+    #[serde(default)]
+    draft: bool,
+    head: ApiPullRef,
+    base: ApiPullRef,
+    updated_at: String,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiPullRef {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<ApiPullRepo>,
+}
+
+#[derive(Deserialize)]
+struct ApiPullRepo {
+    full_name: String,
+}
+
+impl ApiPull {
+    fn into_pull(self, owner: &str, name: &str) -> PullRequest {
+        let this_repo = format!("{owner}/{name}");
+        let draft = self.draft || self.title.starts_with("WIP:") || self.title.starts_with("[WIP]");
+        PullRequest {
+            number: self.number,
+            title: self.title,
+            author: self.user.map(|u| u.login).unwrap_or_default(),
+            from_fork: self
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(&this_repo)),
+            source_branch: self.head.branch,
+            target_branch: self.base.branch,
+            draft,
+            updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
+            web_url: self.html_url,
+            body: self.body.unwrap_or_default(),
+        }
     }
 }
 
@@ -285,6 +384,12 @@ mod tests {
         assert_eq!(detail.sha, commits[0].sha);
         assert_eq!(detail.summary(), commits[0].summary);
         assert!(!detail.files.is_empty());
+        let prs = fj.pull_requests(owner, name).unwrap();
+        if let Some(pr) = prs.first() {
+            assert!(!pr.title.is_empty() && !pr.target_branch.is_empty());
+            let files = fj.pull_request_files(owner, name, pr.number).unwrap();
+            assert!(!files.is_empty());
+        }
         assert!(matches!(
             fj.repo("Codeberg", "definitely-not-a-repo-xyz"),
             Err(ForgeError::NotFound { .. })

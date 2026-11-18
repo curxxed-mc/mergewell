@@ -17,6 +17,8 @@ pub enum Tab {
     Commits,
     /// Stashed changes from any branch (local repos only).
     Stashes,
+    /// Open pull/merge requests on the forge.
+    PullRequests,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,10 @@ impl Browser {
             self.languages = languages;
         }
         self
+    }
+
+    pub fn latest_commit_summary(&self) -> Option<String> {
+        self.commits.first().map(|c| c.summary.clone())
     }
 
     pub fn tree(&self) -> &Tree {

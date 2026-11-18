@@ -1,9 +1,9 @@
 //! One read-only browsing API over GitHub, GitLab and Forgejo/Gitea, so the
 //! app doesn't care which forge a repository lives on.
 
-use mergewell_core::CommitDetail;
+use mergewell_core::{CommitDetail, FileDiff};
 
-use crate::browse::{CommitSummary, FileContent, RepoInfo, Tree};
+use crate::browse::{CommitSummary, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree};
 use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
 use crate::gitlab::GitLabBrowser;
@@ -91,6 +91,54 @@ impl ForgeClient {
             Self::GitHub(c) => c.file(&r.owner, &r.name, branch, path, size),
             Self::GitLab(c) => c.file(&r.full_name(), branch, path),
             Self::Forgejo(c) => c.file(&r.owner, &r.name, branch, path, size),
+        }
+    }
+
+    pub fn pull_requests(&self, r: &RepoRef) -> Result<Vec<PullRequest>, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.pull_requests(&r.owner, &r.name),
+            Self::GitLab(c) => c.pull_requests(&r.full_name()),
+            Self::Forgejo(c) => c.pull_requests(&r.owner, &r.name),
+        }
+    }
+
+    pub fn pull_request_files(
+        &self,
+        r: &RepoRef,
+        number: u64,
+    ) -> Result<Vec<FileDiff>, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.pull_request_files(&r.owner, &r.name, number),
+            Self::GitLab(c) => c.pull_request_files(&r.full_name(), number),
+            Self::Forgejo(c) => c.pull_request_files(&r.owner, &r.name, number),
+        }
+    }
+
+    pub fn create_pull_request(
+        &self,
+        r: &RepoRef,
+        new: &NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.create_pull_request(&r.owner, &r.name, new),
+            Self::GitLab(c) => c.create_pull_request(&r.full_name(), new),
+            Self::Forgejo(c) => c.create_pull_request(&r.owner, &r.name, new),
+        }
+    }
+
+    /// The ref to fetch for a pull request's latest commit.
+    pub fn pull_request_ref(&self, number: u64) -> String {
+        match self {
+            Self::GitLab(_) => format!("refs/merge-requests/{number}/head"),
+            _ => format!("refs/pull/{number}/head"),
+        }
+    }
+
+    /// What this forge calls them.
+    pub fn pull_request_noun(&self) -> &'static str {
+        match self {
+            Self::GitLab(_) => "merge request",
+            _ => "pull request",
         }
     }
 

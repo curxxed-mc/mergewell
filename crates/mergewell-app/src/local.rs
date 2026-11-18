@@ -17,6 +17,7 @@ use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
 
 use crate::browser::{Browser, Tab, tab_button};
 use crate::commit::PreparedDiff;
+use crate::prs::{LocalContext, PrPanel};
 use crate::{Message, bold};
 
 const LOG_LIMIT: usize = 50;
@@ -49,6 +50,7 @@ pub struct CommitDraft<'a> {
     pub summary: &'a str,
     pub body: &'a text_editor::Content,
     pub branch_ui: &'a BranchUi,
+    pub prs: &'a PrPanel,
 }
 
 /// The branch bar's current step, if any.
@@ -217,6 +219,31 @@ impl LocalRepo {
         &self.changes
     }
 
+    pub fn remote_url(&self) -> Option<&str> {
+        self.remote_url.as_deref()
+    }
+
+    pub fn forge(&self) -> Option<&RepoRef> {
+        self.forge.as_ref()
+    }
+
+    /// Replaces the forge detected from the remote URL (the app also knows
+    /// self-hosted hosts you have accounts on).
+    pub fn set_forge(&mut self, forge: Option<RepoRef>) {
+        if forge.is_some() {
+            self.forge = forge;
+        }
+    }
+
+    pub fn has_upstream(&self) -> bool {
+        self.upstream.is_some()
+    }
+
+    /// The newest commit's summary on the current branch.
+    pub fn latest_commit_summary(&self) -> Option<String> {
+        self.browser.latest_commit_summary()
+    }
+
     pub fn branches(&self) -> &Branches {
         &self.branches
     }
@@ -326,6 +353,13 @@ impl LocalRepo {
         ]
         .spacing(8)
         .align_y(iced::Center);
+        if let Some(forge) = &self.forge {
+            tabs = tabs.push(tab_button(
+                crate::prs::Noun::from_kind(forge.kind).plural_title(),
+                Tab::PullRequests,
+                self.tab,
+            ));
+        }
         if !self.stashes.is_empty() || self.tab == Tab::Stashes {
             tabs = tabs.push(tab_button(
                 format!("Stashes ({})", self.stashes.len()),
@@ -348,6 +382,14 @@ impl LocalRepo {
             Tab::Commits => self.browser.commits_view(),
             Tab::Changes => self.changes_view(idle, draft),
             Tab::Stashes => self.stashes_view(idle, draft.branch_ui),
+            Tab::PullRequests => draft.prs.view(
+                idle,
+                Some(LocalContext {
+                    branch: self.branch.as_deref(),
+                    pushed: self.upstream.is_some(),
+                    default_branch: self.branches.default.as_deref(),
+                }),
+            ),
         };
 
         column![

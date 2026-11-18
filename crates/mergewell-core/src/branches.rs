@@ -188,6 +188,34 @@ impl Repository {
         Ok(())
     }
 
+    /// Fetches a pull request's ref (e.g. `refs/pull/12/head`) from the
+    /// primary remote into `local_branch` and switches to it. If you're
+    /// already on that branch it's fast-forwarded to the PR's latest commit.
+    pub fn checkout_pull_request(
+        &self,
+        pr_ref: &str,
+        local_branch: &str,
+        mode: SwitchMode,
+    ) -> Result<()> {
+        let remote = self.primary_remote().ok_or_else(|| Error::GitCommand {
+            command: "fetch".into(),
+            stderr: "this repository has no remote".into(),
+        })?;
+        if self.current_branch().as_deref() == Some(local_branch) {
+            self.git(&["fetch", "--quiet", &remote.name, pr_ref])?;
+            self.git(&["merge", "--ff-only", "--quiet", "FETCH_HEAD"])?;
+            return Ok(());
+        }
+        // `+` lets a re-fetch move the branch when the PR was force-pushed.
+        self.git(&[
+            "fetch",
+            "--quiet",
+            &remote.name,
+            &format!("+{pr_ref}:refs/heads/{local_branch}"),
+        ])?;
+        self.switch_branch(local_branch, mode)
+    }
+
     /// Creates `name` from the current commit and switches to it.
     /// Uncommitted changes come along.
     pub fn create_branch(&self, name: &str) -> Result<()> {

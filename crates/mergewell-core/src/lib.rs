@@ -5,6 +5,7 @@
 //! their config, credential helpers, SSH keys, hooks and signing all just work.
 
 pub mod branches;
+pub mod credentials;
 pub mod diff;
 mod status;
 
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
+pub use credentials::{HttpsCredential, set_https_credentials};
 pub use diff::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
@@ -578,6 +580,7 @@ pub fn repo_name_from_url(url: &str) -> Option<String> {
 /// instead of hanging on a terminal prompt nobody can see.
 fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
+    credentials::apply(&mut cmd);
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
