@@ -11,7 +11,8 @@ use ureq::Agent;
 
 use crate::ForgeError;
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    Tree, TreeEntry,
 };
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
@@ -80,6 +81,29 @@ impl GitHubBrowser {
         Ok((batch.into_iter().map(|b| b.name).collect(), more))
     }
 
+    /// Branches whose names start with `query` (up to 50).
+    pub fn search_branches(
+        &self,
+        owner: &str,
+        name: &str,
+        query: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Ref {
+            #[serde(rename = "ref")]
+            name: String,
+        }
+        let refs: Vec<Ref> = self.get_json(&format!(
+            "{API}/repos/{owner}/{name}/git/matching-refs/heads/{}",
+            encode_path(query)
+        ))?;
+        Ok(refs
+            .into_iter()
+            .filter_map(|r| r.name.strip_prefix("refs/heads/").map(str::to_string))
+            .take(50)
+            .collect())
+    }
+
     /// Open pull requests, most recently updated first.
     pub fn pull_requests(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>, ForgeError> {
         let prs: Vec<ApiPull> = self.get_json(&format!(
@@ -124,6 +148,95 @@ impl GitHubBrowser {
         });
         let p: ApiPull = self.post_json(&format!("{API}/repos/{owner}/{name}/pulls"), &body)?;
         Ok(p.into_pull(owner, name))
+    }
+
+    /// Marks a draft pull request ready for review (GraphQL-only on GitHub).
+    pub fn mark_ready(&self, pr: &PullRequest) -> Result<(), ForgeError> {
+        if pr.api_id.is_empty() {
+            return Err(request_error(
+                "missing pull request id; refresh and try again".into(),
+            ));
+        }
+        let reply = self.send_json(
+            "POST",
+            &format!("{API}/graphql"),
+            &serde_json::json!({
+                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
+                "variables": { "id": pr.api_id },
+            }),
+        )?;
+        // GraphQL reports failures with HTTP 200 and an `errors` list.
+        if let Some(errors) = reply["errors"].as_array().filter(|e| !e.is_empty()) {
+            let msg: Vec<_> = errors
+                .iter()
+                .filter_map(|e| e["message"].as_str())
+                .collect();
+            return Err(request_error(msg.join("; ")));
+        }
+        Ok(())
+    }
+
+    pub fn merge_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        pr: &PullRequest,
+        method: MergeMethod,
+        delete_branch: bool,
+    ) -> Result<(), ForgeError> {
+        let method = match method {
+            MergeMethod::Merge => "merge",
+            MergeMethod::Squash => "squash",
+            MergeMethod::Rebase => "rebase",
+        };
+        self.send_json(
+            "PUT",
+            &format!("{API}/repos/{owner}/{name}/pulls/{}/merge", pr.number),
+            &serde_json::json!({ "merge_method": method }),
+        )?;
+        if delete_branch && !pr.from_fork {
+            self.delete(&format!(
+                "{API}/repos/{owner}/{name}/git/refs/heads/{}",
+                encode_path(&pr.source_branch)
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn close_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<(), ForgeError> {
+        self.send_json(
+            "PATCH",
+            &format!("{API}/repos/{owner}/{name}/pulls/{number}"),
+            &serde_json::json!({ "state": "closed" }),
+        )?;
+        Ok(())
+    }
+
+    fn delete(&self, url: &str) -> Result<(), ForgeError> {
+        let mut req = self
+            .agent
+            .delete(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        let mut resp = req.call().map_err(|e| request_error(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) || status == 404 || status == 422 {
+            // 404/422: the branch is already gone.
+            return Ok(());
+        }
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        Err(request_error(format!(
+            "HTTP {status}: {}",
+            crate::http::api_message(&text)
+        )))
     }
 
     /// The latest commits on `branch`, newest first.
@@ -255,11 +368,25 @@ impl GitHubBrowser {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<T, ForgeError> {
-        let mut req = self
-            .agent
-            .post(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+        let value = self.send_json("POST", url, body)?;
+        serde_json::from_value(value)
+            .map_err(|e| request_error(format!("unexpected response: {e}")))
+    }
+
+    /// Sends a JSON body with POST, PUT or PATCH; `null` for an empty reply.
+    fn send_json(
+        &self,
+        method: &str,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ForgeError> {
+        let mut req = match method {
+            "PUT" => self.agent.put(url),
+            "PATCH" => self.agent.patch(url),
+            _ => self.agent.post(url),
+        }
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(token) = &self.token {
             req = req.header("Authorization", &format!("Bearer {token}"));
         }
@@ -267,16 +394,17 @@ impl GitHubBrowser {
             .send_json(body)
             .map_err(|e| request_error(e.to_string()))?;
         let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
-            let detail = resp.body_mut().read_to_string().unwrap_or_default();
             return Err(request_error(format!(
                 "HTTP {status}: {}",
-                crate::http::api_message(&detail)
+                crate::http::api_message(&text)
             )));
         }
-        resp.body_mut()
-            .read_json()
-            .map_err(|e| request_error(format!("unexpected response: {e}")))
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| request_error(format!("unexpected response: {e}")))
     }
 
     fn send(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, ForgeError> {
@@ -430,6 +558,8 @@ struct ApiParent {
 #[derive(Deserialize)]
 struct ApiPull {
     number: u64,
+    #[serde(default)]
+    node_id: String,
     title: String,
     #[serde(default)]
     body: Option<String>,
@@ -472,6 +602,7 @@ impl ApiPull {
             updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
             web_url: self.html_url,
             body: self.body.unwrap_or_default(),
+            api_id: self.node_id,
         }
     }
 }
@@ -535,6 +666,8 @@ mod tests {
         assert_eq!(detail.summary(), commits[0].summary);
         assert!(!detail.files.is_empty());
         assert!(detail.files.iter().any(|f| !f.lines().is_empty()));
+        let found = gh.search_branches("rust-lang", "rust", "beta").unwrap();
+        assert!(found.iter().any(|b| b == "beta"), "{found:?}");
         let prs = gh.pull_requests("rust-lang", "rust").unwrap();
         assert!(!prs.is_empty());
         let files = gh

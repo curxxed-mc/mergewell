@@ -4,7 +4,8 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    Tree, TreeEntry, strip_draft_prefix,
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
@@ -85,6 +86,39 @@ impl ForgejoBrowser {
             }
         }
         Ok((names, true))
+    }
+
+    /// Branches whose names contain `query`, case-insensitively (up to 50).
+    /// Forgejo has no branch search, so this pages through the branches.
+    pub fn search_branches(
+        &self,
+        owner: &str,
+        name: &str,
+        query: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        const LIMIT: usize = 50;
+        let needle = query.to_lowercase();
+        let base = format!("{}/branches?limit={LIMIT}", self.repo_url(owner, name));
+        let mut found = Vec::new();
+        for page in 1..=10 {
+            let batch: Vec<Branch> = self.http.get_json(&format!("{base}&page={page}"))?;
+            let full = batch.len() == LIMIT;
+            found.extend(
+                batch
+                    .into_iter()
+                    .map(|b| b.name)
+                    .filter(|b| b.to_lowercase().contains(&needle)),
+            );
+            if !full || found.len() >= LIMIT {
+                break;
+            }
+        }
+        found.truncate(LIMIT);
+        Ok(found)
     }
 
     pub fn tree(&self, owner: &str, name: &str, branch: &str) -> Result<Tree, ForgeError> {
@@ -237,6 +271,54 @@ impl ForgejoBrowser {
         Ok(diff::parse_git_diff(&text))
     }
 
+    /// Marks a draft ready by removing the "WIP:" marker from the title.
+    pub fn mark_ready(&self, owner: &str, name: &str, pr: &PullRequest) -> Result<(), ForgeError> {
+        self.http.send_json(
+            "PATCH",
+            &format!("{}/pulls/{}", self.repo_url(owner, name), pr.number),
+            &serde_json::json!({ "title": strip_draft_prefix(&pr.title) }),
+        )?;
+        Ok(())
+    }
+
+    pub fn merge_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        pr: &PullRequest,
+        method: MergeMethod,
+        delete_branch: bool,
+    ) -> Result<(), ForgeError> {
+        let how = match method {
+            MergeMethod::Merge => "merge",
+            MergeMethod::Squash => "squash",
+            MergeMethod::Rebase => "rebase",
+        };
+        self.http.send_json(
+            "POST",
+            &format!("{}/pulls/{}/merge", self.repo_url(owner, name), pr.number),
+            &serde_json::json!({
+                "Do": how,
+                "delete_branch_after_merge": delete_branch && !pr.from_fork,
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn close_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<(), ForgeError> {
+        self.http.send_json(
+            "PATCH",
+            &format!("{}/pulls/{number}", self.repo_url(owner, name)),
+            &serde_json::json!({ "state": "closed" }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         owner: &str,
@@ -328,6 +410,7 @@ impl ApiPull {
             updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
             web_url: self.html_url,
             body: self.body.unwrap_or_default(),
+            api_id: String::new(),
         }
     }
 }

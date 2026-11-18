@@ -7,6 +7,7 @@ mod highlight;
 mod local;
 mod prs;
 mod remote;
+mod state;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use mergewell_forge::{Account, AccountStore, FileContent, ForgeClient, GitHubBro
 use browser::{Browser, Tab};
 use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
 use mergewell_core::SwitchMode;
-use prs::{NewPrForm, Noun, PrPanel};
+use prs::{NewPrForm, Noun, PrAction, PrPanel};
 use remote::{BranchContent, RemoteRepo};
 
 fn main() -> iced::Result {
@@ -59,6 +60,8 @@ struct App {
     branch_ui: BranchUi,
     /// Pull requests of the open repository.
     prs: PrPanel,
+    /// Recently opened repos, kept between runs.
+    state: state::AppState,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
     notice: Option<String>,
@@ -82,6 +85,8 @@ enum Message {
     Browse,
     Browsed(Result<Box<RemoteRepo>, String>),
     BranchSelected(String),
+    BranchSearch(String),
+    BranchSearchResults(String, Result<Vec<String>, String>),
     BranchLoaded(Result<Box<BranchContent>, String>),
     TabSelected(Tab),
     OpenDir(String),
@@ -142,6 +147,12 @@ enum Message {
     NewPrSubmit,
     NewPrCancel,
     PrCreated(Result<mergewell_forge::PullRequest, String>),
+    PrConfirm(PrAction),
+    PrCancelConfirm,
+    PrRun(PrAction),
+    PrActionDone(u64, PrAction, Result<(), String>),
+    PrMergeMethod(mergewell_forge::MergeMethod),
+    PrDeleteBranch(bool),
     ShowAccounts,
     HideAccounts,
     ProviderPicked(Provider),
@@ -154,6 +165,8 @@ enum Message {
     RemoveAccountStart(usize),
     RemoveAccountConfirm(usize),
     RemoveAccountCancel,
+    OpenRecent(PathBuf),
+    ClearRecent,
     OAuthStart,
     OAuthCode(Result<mergewell_forge::oauth::DeviceCode, String>),
     OAuthOpen,
@@ -181,6 +194,7 @@ impl App {
             commit_body: text_editor::Content::new(),
             branch_ui: BranchUi::Idle,
             prs: PrPanel::default(),
+            state: state::AppState::load(state::AppState::default_path()),
             busy: None,
             notice: None,
             error: None,
@@ -196,7 +210,14 @@ impl App {
                 app.open(PathBuf::from(arg), true);
                 Task::none()
             }
-            None => Task::none(),
+            // No argument (e.g. launched from the menu): reopen the last repo.
+            None => {
+                let last = app.state.existing_recent().next().cloned();
+                if let Some(last) = last {
+                    app.open(last, false);
+                }
+                Task::none()
+            }
         };
         (app, task)
     }
@@ -229,6 +250,30 @@ impl App {
                         }),
                         Message::BranchLoaded,
                     );
+                }
+            }
+            Message::BranchSearch(query) => {
+                if let View::Remote(repo) = &mut self.view
+                    && repo.set_branch_query(query.clone())
+                    && let Some((client, forge)) = repo.loader()
+                {
+                    let q = query.trim().to_string();
+                    return Task::perform(
+                        in_background(move || {
+                            let found = client
+                                .search_branches(&forge, &q)
+                                .map_err(|e| e.to_string());
+                            (query, found)
+                        }),
+                        |(query, found)| Message::BranchSearchResults(query, found),
+                    );
+                }
+            }
+            Message::BranchSearchResults(query, found) => {
+                // Search failures aren't worth an error banner: the listed
+                // branches still work.
+                if let (View::Remote(repo), Ok(found)) = (&mut self.view, found) {
+                    repo.add_search_results(&query, found);
                 }
             }
             Message::BranchLoaded(result) => match result {
@@ -599,6 +644,8 @@ impl App {
                     );
                 }
             }
+            Message::OpenRecent(path) => self.open(path, true),
+            Message::ClearRecent => self.state.clear_recent(),
             Message::OAuthStart => {
                 if let Some(ui) = &mut self.accounts_ui
                     && let Some(app) =
@@ -895,6 +942,68 @@ impl App {
                     }
                 }
             },
+            Message::PrConfirm(action) => self.prs.confirm = Some(action),
+            Message::PrCancelConfirm => self.prs.confirm = None,
+            Message::PrMergeMethod(m) => self.prs.merge_method = Some(m),
+            Message::PrDeleteBranch(on) => self.prs.delete_branch = on,
+            Message::PrRun(action) => {
+                let (Some(open), Some((client, forge))) = (
+                    self.prs.open.as_ref().map(|o| o.pr.clone()),
+                    self.pr_context(),
+                ) else {
+                    return Task::none();
+                };
+                let method = self
+                    .prs
+                    .merge_method
+                    .unwrap_or(mergewell_forge::MergeMethod::Merge);
+                let delete = self.prs.delete_branch;
+                self.prs.acting = true;
+                self.clear_messages();
+                let number = open.number;
+                return Task::perform(
+                    in_background(move || {
+                        let result = match action {
+                            PrAction::MarkReady => client.mark_ready(&forge, &open),
+                            PrAction::Merge => {
+                                client.merge_pull_request(&forge, &open, method, delete)
+                            }
+                            PrAction::Close => client.close_pull_request(&forge, open.number),
+                        };
+                        (number, action, result.map_err(|e| e.to_string()))
+                    }),
+                    |(n, a, r)| Message::PrActionDone(n, a, r),
+                );
+            }
+            Message::PrActionDone(number, action, result) => {
+                self.prs.acting = false;
+                self.prs.confirm = None;
+                let label = self.prs.noun.number(number);
+                match result {
+                    Ok(()) => match action {
+                        PrAction::MarkReady => {
+                            self.prs.update_pr(number, |p| {
+                                p.draft = false;
+                                p.title = mergewell_forge::strip_draft_prefix(&p.title);
+                            });
+                            self.notice = Some(format!("Marked {label} as ready."));
+                        }
+                        PrAction::Merge => {
+                            self.prs.remove_pr(number);
+                            self.notice = Some(format!("Merged {label}."));
+                            // Pull the merge into a local copy, if one is open.
+                            if matches!(self.view, View::Local(_)) {
+                                return self.update(Message::Fetch);
+                            }
+                        }
+                        PrAction::Close => {
+                            self.prs.remove_pr(number);
+                            self.notice = Some(format!("Closed {label}."));
+                        }
+                    },
+                    Err(e) => self.error = Some(format!("Couldn't update {label}: {e}")),
+                }
+            }
             Message::FilesChanged => {
                 // A background operation reloads when it finishes; don't
                 // refresh underneath it.
@@ -968,6 +1077,63 @@ impl App {
         ForgeClient::new(r.kind, &r.host, token)
     }
 
+    /// Hints plus recently opened repos.
+    fn empty_view(&self) -> Element<'_, Message> {
+        let mut col = column![
+            text("Paste a repository URL and press Browse to look around without downloading it.")
+                .size(16),
+            text("Clone puts a copy on your drive so you can pull, edit and commit.").size(14),
+        ]
+        .spacing(6)
+        .align_x(iced::Center)
+        .max_width(640);
+
+        let recent: Vec<&PathBuf> = self.state.existing_recent().collect();
+        if !recent.is_empty() {
+            let list = column(recent.into_iter().map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                button(
+                    column![
+                        text(name).size(14).font(bold()),
+                        text(path.display().to_string())
+                            .size(12)
+                            .style(text::secondary),
+                    ]
+                    .spacing(2),
+                )
+                .style(button::text)
+                .width(Fill)
+                .padding([6, 10])
+                .on_press(Message::OpenRecent(path.clone()))
+                .into()
+            }))
+            .spacing(2);
+            col = col.push(iced::widget::Space::new().height(20)).push(
+                container(
+                    column![
+                        row![
+                            text("Recent").size(15).font(bold()).width(Fill),
+                            button(text("Clear").size(12))
+                                .style(button::secondary)
+                                .padding([3, 8])
+                                .on_press(Message::ClearRecent),
+                        ]
+                        .align_y(iced::Center),
+                        list,
+                    ]
+                    .spacing(8),
+                )
+                .padding(12)
+                .width(Fill)
+                .style(container::rounded_box),
+            );
+        }
+        container(col).center(Fill).into()
+    }
+
     /// The forge client and repo behind the open repository's PRs.
     fn pr_context(&self) -> Option<(ForgeClient, RepoRef)> {
         match &self.view {
@@ -985,6 +1151,14 @@ impl App {
             return Task::none();
         };
         self.prs.noun = Noun::from_client(&client);
+        self.prs.merge_methods = client.merge_methods().to_vec();
+        if self
+            .prs
+            .merge_method
+            .is_none_or(|m| !self.prs.merge_methods.contains(&m))
+        {
+            self.prs.merge_method = self.prs.merge_methods.first().copied();
+        }
         self.prs.loading = true;
         Task::perform(
             in_background(move || client.pull_requests(&forge).map_err(|e| e.to_string())),
@@ -1268,6 +1442,7 @@ impl App {
                     self.commit_body = text_editor::Content::new();
                 }
                 self.path_input = repo.workdir.display().to_string();
+                self.state.remember(&repo.workdir);
                 self.view = View::Local(repo);
                 self.clear_messages();
             }
@@ -1382,17 +1557,7 @@ impl App {
                 },
             ),
             View::Remote(repo) => repo.view(idle, &self.prs),
-            View::Empty => container(
-                column![
-                    text("Paste a repository URL and press Browse to look around without downloading it.")
-                        .size(16),
-                    text("Clone puts a copy on your drive so you can pull, edit and commit.").size(14),
-                ]
-                .spacing(6)
-                .align_x(iced::Center),
-            )
-            .center(Fill)
-            .into(),
+            View::Empty => self.empty_view(),
         });
 
         content.into()

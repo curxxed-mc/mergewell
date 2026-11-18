@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::FileDiff;
-use mergewell_forge::PullRequest;
+use mergewell_forge::{MergeMethod, PullRequest};
 
 use crate::commit::PreparedDiff;
 use crate::{Message, bold};
@@ -93,6 +93,22 @@ pub struct PrPanel {
     pub loading: bool,
     pub open: Option<OpenPr>,
     pub new: Option<NewPrForm>,
+    /// Merge methods the forge lets us pick.
+    pub merge_methods: Vec<MergeMethod>,
+    pub merge_method: Option<MergeMethod>,
+    pub delete_branch: bool,
+    /// An action on the open PR waiting for confirmation.
+    pub confirm: Option<PrAction>,
+    /// An action on the open PR is running.
+    pub acting: bool,
+}
+
+/// Actions on an open pull request that change it on the forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrAction {
+    MarkReady,
+    Merge,
+    Close,
 }
 
 /// What the repo on disk adds: checkout and creating PRs from its branch.
@@ -104,7 +120,32 @@ pub struct LocalContext<'a> {
 }
 
 impl PrPanel {
+    /// Updates the open PR (and the list entry) after it changed on the forge.
+    pub fn update_pr(&mut self, number: u64, f: impl Fn(&mut PullRequest)) {
+        if let Some(open) = &mut self.open
+            && open.pr.number == number
+        {
+            f(&mut open.pr);
+        }
+        if let Some(Ok(list)) = &mut self.list
+            && let Some(p) = list.iter_mut().find(|p| p.number == number)
+        {
+            f(p);
+        }
+    }
+
+    /// Drops a merged or closed PR from the list and closes its view.
+    pub fn remove_pr(&mut self, number: u64) {
+        if self.open.as_ref().is_some_and(|o| o.pr.number == number) {
+            self.open = None;
+        }
+        if let Some(Ok(list)) = &mut self.list {
+            list.retain(|p| p.number != number);
+        }
+    }
+
     pub fn open_pr(&mut self, pr: PullRequest) {
+        self.confirm = None;
         self.open = Some(OpenPr {
             pr,
             files: None,
@@ -328,7 +369,12 @@ impl PrPanel {
             meta.push_str("  ·  from a fork");
         }
 
-        let mut head = column![actions, text(meta).size(12).style(text::secondary)].spacing(6);
+        let mut head = column![
+            actions,
+            text(meta).size(12).style(text::secondary),
+            self.merge_bar(p, idle)
+        ]
+        .spacing(6);
         if !p.body.trim().is_empty() {
             head = head.push(
                 container(scrollable(text(p.body.trim()).size(13)).height(Length::Shrink))
@@ -396,6 +442,109 @@ impl PrPanel {
         };
 
         column![head, files].spacing(12).height(Fill).into()
+    }
+
+    /// Mark ready, merge (method + delete branch) and close, with a
+    /// confirmation step for merge and close.
+    fn merge_bar<'a>(&'a self, p: &'a PullRequest, idle: bool) -> Element<'a, Message> {
+        let noun = self.noun;
+        let free = idle && !self.acting;
+        if let Some(action) = self.confirm {
+            let (question, label, danger) = match action {
+                PrAction::Merge => (
+                    format!(
+                        "Merge {} into {}{}?",
+                        noun.number(p.number),
+                        p.target_branch,
+                        if self.delete_branch && !p.from_fork {
+                            format!(" and delete {}", p.source_branch)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    "Confirm merge",
+                    false,
+                ),
+                PrAction::Close => (
+                    format!("Close {} without merging?", noun.number(p.number)),
+                    "Close",
+                    true,
+                ),
+                PrAction::MarkReady => (String::new(), "", false),
+            };
+            return container(
+                row![
+                    text(question).size(13).width(Fill),
+                    button(text(label).size(13))
+                        .style(if danger {
+                            button::danger
+                        } else {
+                            button::primary
+                        })
+                        .padding([5, 12])
+                        .on_press_maybe(free.then_some(Message::PrRun(action))),
+                    button(text("Cancel").size(13))
+                        .style(button::secondary)
+                        .padding([5, 12])
+                        .on_press(Message::PrCancelConfirm),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .padding(8)
+            .style(container::rounded_box)
+            .into();
+        }
+
+        let mut bar = row![].spacing(8).align_y(iced::Center);
+        if p.draft {
+            bar = bar
+                .push(
+                    button(text("Mark as ready").size(13))
+                        .padding([5, 12])
+                        .on_press_maybe(free.then_some(Message::PrRun(PrAction::MarkReady))),
+                )
+                .push(
+                    text("Drafts can't be merged until they're marked ready.")
+                        .size(12)
+                        .style(text::secondary),
+                );
+        } else {
+            bar = bar
+                .push(
+                    pick_list(
+                        self.merge_methods.as_slice(),
+                        self.merge_method,
+                        Message::PrMergeMethod,
+                    )
+                    .text_size(13)
+                    .padding([5, 10]),
+                )
+                .push(
+                    checkbox(self.delete_branch && !p.from_fork)
+                        .label(format!("Delete {} after merge", p.source_branch))
+                        .text_size(13)
+                        .on_toggle_maybe((!p.from_fork).then_some(Message::PrDeleteBranch)),
+                )
+                .push(
+                    button(text("Merge…").size(13))
+                        .padding([5, 12])
+                        .on_press_maybe(
+                            (free && self.merge_method.is_some())
+                                .then_some(Message::PrConfirm(PrAction::Merge)),
+                        ),
+                );
+        }
+        bar = bar.push(iced::widget::Space::new().width(Fill)).push(
+            button(text("Close…").size(13))
+                .style(button::secondary)
+                .padding([5, 12])
+                .on_press_maybe(free.then_some(Message::PrConfirm(PrAction::Close))),
+        );
+        if self.acting {
+            bar = bar.push(text("Working…").size(12).style(text::secondary));
+        }
+        bar.into()
     }
 
     fn new_view<'a>(&'a self, form: &'a NewPrForm, idle: bool) -> Element<'a, Message> {

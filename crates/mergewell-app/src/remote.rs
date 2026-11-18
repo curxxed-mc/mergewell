@@ -1,6 +1,6 @@
 //! Browsing a repository on its forge without cloning it.
 
-use iced::widget::{Space, button, column, pick_list, row, text};
+use iced::widget::{Space, button, column, combo_box, row, text};
 use iced::{Element, Fill};
 use mergewell_core::{list_remote_branches, normalize_clone_url};
 use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
@@ -25,6 +25,10 @@ pub struct RemoteRepo {
     branches: Vec<String>,
     /// The forge has more branches than were listed.
     more_branches: bool,
+    /// Searchable branch picker (options grow with search results).
+    branch_combo: combo_box::State<String>,
+    /// What's typed in the picker, to ignore stale search results.
+    branch_query: String,
     branch: Option<String>,
     /// `None` while the selected branch is loading.
     content: Option<BranchContent>,
@@ -51,6 +55,8 @@ impl RemoteRepo {
             info: None,
             branches: Vec::new(),
             more_branches: false,
+            branch_combo: combo_box::State::default(),
+            branch_query: String::new(),
             branch: None,
             content: None,
             note: None,
@@ -91,7 +97,28 @@ impl RemoteRepo {
                 );
             }
         }
+        repo.branch_combo =
+            combo_box::State::with_selection(repo.branches.clone(), repo.branch.as_ref());
         Ok(repo)
+    }
+
+    /// Records what's typed in the branch picker. Returns `true` when the
+    /// caller should search the forge (it listed only some branches).
+    pub fn set_branch_query(&mut self, query: String) -> bool {
+        let search = self.more_branches && query.trim().chars().count() >= 2;
+        self.branch_query = query;
+        search
+    }
+
+    /// Adds search results to the picker, unless the query has moved on.
+    pub fn add_search_results(&mut self, query: &str, found: Vec<String>) {
+        if query != self.branch_query {
+            return;
+        }
+        for name in merge_new(&self.branches, found) {
+            self.branches.push(name.clone());
+            self.branch_combo.push(name);
+        }
     }
 
     /// The forge to load files and history from, with its client.
@@ -178,12 +205,19 @@ impl RemoteRepo {
 
         let mut controls = row![
             text("Branch").size(14),
-            pick_list(
-                self.branches.as_slice(),
-                self.branch.clone(),
+            combo_box(
+                &self.branch_combo,
+                if self.more_branches {
+                    "Search all branches…"
+                } else {
+                    "Search branches…"
+                },
+                self.branch.as_ref(),
                 Message::BranchSelected
             )
-            .padding([6, 10]),
+            .on_input(Message::BranchSearch)
+            .padding([6, 10])
+            .width(iced::Length::Fixed(280.0)),
         ]
         .spacing(8)
         .align_y(iced::Center);
@@ -224,6 +258,17 @@ impl RemoteRepo {
             .spacing(14)
             .into()
     }
+}
+
+/// Names in `found` not already in `existing`, without duplicates, in order.
+fn merge_new(existing: &[String], found: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in found {
+        if !existing.contains(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Loads tree, commits, README and languages for one branch, running the
@@ -270,6 +315,18 @@ pub fn load_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_search_results_without_duplicates() {
+        let existing = vec!["main".to_string(), "dev".to_string()];
+        let found = vec![
+            "dev".into(),
+            "feat/a".into(),
+            "feat/a".into(),
+            "feat/b".into(),
+        ];
+        assert_eq!(merge_new(&existing, found), ["feat/a", "feat/b"]);
+    }
 
     /// Opens a large public GitLab project the way the app does.
     /// `cargo test -p mergewell-app opens_large -- --ignored --nocapture`

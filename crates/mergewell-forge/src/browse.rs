@@ -40,6 +40,44 @@ pub struct PullRequest {
     pub web_url: String,
     /// Description, as written (Markdown).
     pub body: String,
+    /// GitHub's GraphQL node id (needed to mark a draft ready); empty elsewhere.
+    pub api_id: String,
+}
+
+/// How a pull request's commits land on the target branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MergeMethod {
+    /// A merge commit.
+    Merge,
+    /// One commit with all the changes.
+    Squash,
+    /// The commits replayed on top, no merge commit.
+    Rebase,
+}
+
+impl std::fmt::Display for MergeMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MergeMethod::Merge => "Merge commit",
+            MergeMethod::Squash => "Squash and merge",
+            MergeMethod::Rebase => "Rebase and merge",
+        })
+    }
+}
+
+/// The title without a draft marker ("Draft:", "WIP:", "[WIP]", ...).
+pub fn strip_draft_prefix(title: &str) -> String {
+    let mut t = title.trim();
+    loop {
+        let lower = t.to_ascii_lowercase();
+        let Some(prefix) = ["draft:", "[draft]", "(draft)", "wip:", "[wip]"]
+            .into_iter()
+            .find(|p| lower.starts_with(p))
+        else {
+            return t.to_string();
+        };
+        t = t[prefix.len()..].trim_start();
+    }
 }
 
 /// What's needed to open a pull request from a branch in the same repo.
@@ -211,6 +249,15 @@ mod tests {
             ],
             false,
         )
+    }
+
+    #[test]
+    fn strips_draft_prefixes() {
+        assert_eq!(strip_draft_prefix("Draft: Add notes"), "Add notes");
+        assert_eq!(strip_draft_prefix("WIP: [Draft] fix"), "fix");
+        assert_eq!(strip_draft_prefix("[WIP]  tidy"), "tidy");
+        assert_eq!(strip_draft_prefix("Drafting tools"), "Drafting tools");
+        assert_eq!(strip_draft_prefix("  plain  "), "plain");
     }
 
     #[test]

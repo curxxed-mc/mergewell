@@ -4,7 +4,8 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree, TreeEntry,
+    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    Tree, TreeEntry, strip_draft_prefix,
 };
 use crate::github::MAX_FILE_BYTES;
 use crate::http::{Http, encode_component};
@@ -75,6 +76,21 @@ impl GitLabBrowser {
             batch.into_iter().map(|b| b.name).collect(),
             has_next_page(&headers),
         ))
+    }
+
+    /// Branches whose names contain `query` (up to 50).
+    pub fn search_branches(&self, full_name: &str, query: &str) -> Result<Vec<String>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        let url = format!(
+            "{}/repository/branches?search={}&per_page=50",
+            self.project(full_name),
+            encode_component(query)
+        );
+        let found: Vec<Branch> = self.http.get_json(&url)?;
+        Ok(found.into_iter().map(|b| b.name).collect())
     }
 
     /// The whole file tree. GitLab pages it 100 entries at a time; after the
@@ -245,6 +261,64 @@ impl GitLabBrowser {
         Ok(files)
     }
 
+    /// Marks a draft ready by removing the "Draft:" marker from the title.
+    pub fn mark_ready(&self, full_name: &str, pr: &PullRequest) -> Result<(), ForgeError> {
+        self.http.send_json(
+            "PUT",
+            &format!("{}/merge_requests/{}", self.project(full_name), pr.number),
+            &serde_json::json!({ "title": strip_draft_prefix(&pr.title) }),
+        )?;
+        Ok(())
+    }
+
+    /// Merges (a merge commit, or squashed). Rebase-only projects use their
+    /// own setting; GitLab picks the method configured for the project.
+    pub fn merge_pull_request(
+        &self,
+        full_name: &str,
+        pr: &PullRequest,
+        method: MergeMethod,
+        delete_branch: bool,
+    ) -> Result<(), ForgeError> {
+        let result = self.http.send_json(
+            "PUT",
+            &format!(
+                "{}/merge_requests/{}/merge",
+                self.project(full_name),
+                pr.number
+            ),
+            &serde_json::json!({
+                "squash": method == MergeMethod::Squash,
+                "should_remove_source_branch": delete_branch,
+            }),
+        );
+        match result {
+            Ok(_) => Ok(()),
+            // GitLab's codes for "can't merge right now" carry little detail.
+            Err(ForgeError::Request { message, .. }) if message.starts_with("HTTP 405") => {
+                Err(self.http.error(
+                    "GitLab won't merge this yet: it may be a draft, have conflicts, failing pipelines, unresolved threads or missing approvals",
+                ))
+            }
+            Err(ForgeError::Request { message, .. }) if message.starts_with("HTTP 406") => {
+                Err(self.http.error("this merge request has conflicts with the target branch"))
+            }
+            Err(ForgeError::Request { message, .. }) if message.starts_with("HTTP 409") => {
+                Err(self.http.error("the branch changed while merging; refresh and try again"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn close_pull_request(&self, full_name: &str, number: u64) -> Result<(), ForgeError> {
+        self.http.send_json(
+            "PUT",
+            &format!("{}/merge_requests/{number}", self.project(full_name)),
+            &serde_json::json!({ "state_event": "close" }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         full_name: &str,
@@ -383,6 +457,7 @@ impl ApiMergeRequest {
             updated: self.updated_at.get(..10).unwrap_or_default().to_string(),
             web_url: self.web_url,
             body: self.description.unwrap_or_default(),
+            api_id: String::new(),
         }
     }
 }
@@ -508,6 +583,8 @@ mod tests {
             let files = gl.pull_request_files(name, mr.number).unwrap();
             assert!(!files.is_empty());
         }
+        let found = gl.search_branches(name, "stable").unwrap();
+        assert!(!found.is_empty() && found.iter().all(|b| b.contains("stable")));
         let langs = gl.languages(name).unwrap();
         assert_eq!(langs[0].name, "Go");
         assert!(matches!(

@@ -3,7 +3,9 @@
 
 use mergewell_core::{CommitDetail, FileDiff};
 
-use crate::browse::{CommitSummary, FileContent, NewPullRequest, PullRequest, RepoInfo, Tree};
+use crate::browse::{
+    CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo, Tree,
+};
 use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
 use crate::gitlab::GitLabBrowser;
@@ -52,6 +54,16 @@ impl ForgeClient {
             Self::GitHub(c) => c.branches(&r.owner, &r.name),
             Self::GitLab(c) => c.branches(&r.full_name()),
             Self::Forgejo(c) => c.branches(&r.owner, &r.name),
+        }
+    }
+
+    /// Branches matching `query` beyond the listed ones (up to 50).
+    /// GitHub matches the start of the name; GitLab and Forgejo match anywhere.
+    pub fn search_branches(&self, r: &RepoRef, query: &str) -> Result<Vec<String>, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.search_branches(&r.owner, &r.name, query),
+            Self::GitLab(c) => c.search_branches(&r.full_name(), query),
+            Self::Forgejo(c) => c.search_branches(&r.owner, &r.name, query),
         }
     }
 
@@ -123,6 +135,45 @@ impl ForgeClient {
             Self::GitHub(c) => c.create_pull_request(&r.owner, &r.name, new),
             Self::GitLab(c) => c.create_pull_request(&r.full_name(), new),
             Self::Forgejo(c) => c.create_pull_request(&r.owner, &r.name, new),
+        }
+    }
+
+    pub fn mark_ready(&self, r: &RepoRef, pr: &PullRequest) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.mark_ready(pr),
+            Self::GitLab(c) => c.mark_ready(&r.full_name(), pr),
+            Self::Forgejo(c) => c.mark_ready(&r.owner, &r.name, pr),
+        }
+    }
+
+    pub fn merge_pull_request(
+        &self,
+        r: &RepoRef,
+        pr: &PullRequest,
+        method: MergeMethod,
+        delete_branch: bool,
+    ) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.merge_pull_request(&r.owner, &r.name, pr, method, delete_branch),
+            Self::GitLab(c) => c.merge_pull_request(&r.full_name(), pr, method, delete_branch),
+            Self::Forgejo(c) => c.merge_pull_request(&r.owner, &r.name, pr, method, delete_branch),
+        }
+    }
+
+    pub fn close_pull_request(&self, r: &RepoRef, number: u64) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.close_pull_request(&r.owner, &r.name, number),
+            Self::GitLab(c) => c.close_pull_request(&r.full_name(), number),
+            Self::Forgejo(c) => c.close_pull_request(&r.owner, &r.name, number),
+        }
+    }
+
+    /// Merge methods this forge lets Mergewell choose. GitLab applies the
+    /// project's own method (merge commit or fast-forward), optionally squashed.
+    pub fn merge_methods(&self) -> &'static [MergeMethod] {
+        match self {
+            Self::GitLab(_) => &[MergeMethod::Merge, MergeMethod::Squash],
+            _ => &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
         }
     }
 

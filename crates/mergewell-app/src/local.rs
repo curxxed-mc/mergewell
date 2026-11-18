@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_editor,
+    Space, button, checkbox, column, combo_box, container, row, scrollable, text, text_editor,
     text_input,
 };
 use iced::{Element, Fill, Length};
@@ -34,6 +34,8 @@ pub struct LocalRepo {
     has_commits: bool,
     branches: Branches,
     stashes: Vec<StashEntry>,
+    /// Searchable branch picker, rebuilt whenever the repo reloads.
+    branch_combo: combo_box::State<BranchOption>,
     /// The change selected in the Changes tab and its diff.
     selected: Option<String>,
     selected_diff: Option<PreparedDiff>,
@@ -143,6 +145,7 @@ impl LocalRepo {
             has_commits,
             branches: repo.branches()?,
             stashes: repo.stashes()?,
+            branch_combo: combo_box::State::default(),
             selected: None,
             selected_diff: None,
             stash_selected: None,
@@ -158,6 +161,9 @@ impl LocalRepo {
             tab,
             workdir,
         };
+        let options = this.branch_options();
+        let selected = this.selected_option(&options);
+        this.branch_combo = combo_box::State::with_selection(options, selected.as_ref());
         if let Some(first) = this.changes.first().map(|c| c.path.clone()) {
             this.select_change(first);
         }
@@ -403,11 +409,8 @@ impl LocalRepo {
         .into()
     }
 
-    /// Branch picker and actions, plus whatever step is in progress
-    /// (switch prompt, new/rename name box, delete confirmation) and a
-    /// banner for changes stashed on this branch.
-    fn branch_bar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
-        let current = self.branch.as_deref();
+    /// Local branches (with ahead/behind) and remote-only ones, for the picker.
+    fn branch_options(&self) -> Vec<BranchOption> {
         let mut options: Vec<BranchOption> = self
             .branches
             .local
@@ -433,10 +436,20 @@ impl LocalRepo {
             name: n.clone(),
             label: format!("{n}  (remote)"),
         }));
-        let selected = options
-            .iter()
-            .find(|o| Some(o.name.as_str()) == current)
-            .cloned();
+        options
+    }
+
+    fn selected_option(&self, options: &[BranchOption]) -> Option<BranchOption> {
+        let current = self.branch.as_deref()?;
+        options.iter().find(|o| o.name == current).cloned()
+    }
+
+    /// Branch picker and actions, plus whatever step is in progress
+    /// (switch prompt, new/rename name box, delete confirmation) and a
+    /// banner for changes stashed on this branch.
+    fn branch_bar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
+        let current = self.branch.as_deref();
+        let selected = self.selected_option(self.branch_combo.options());
 
         let small = |label: &'static str, msg: Option<Message>| {
             button(text(label).size(13))
@@ -447,9 +460,14 @@ impl LocalRepo {
         let free = idle && *ui == BranchUi::Idle;
         let bar = row![
             text("Branch").size(14),
-            pick_list(options, selected, Message::BranchPicked)
-                .placeholder("detached HEAD")
-                .padding([5, 10]),
+            combo_box(
+                &self.branch_combo,
+                "Search branches…",
+                selected.as_ref(),
+                Message::BranchPicked
+            )
+            .padding([5, 10])
+            .width(Length::Fixed(260.0)),
             small(
                 "New branch",
                 (free && self.has_commits).then_some(Message::NewBranchStart)

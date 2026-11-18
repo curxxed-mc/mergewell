@@ -80,22 +80,37 @@ impl Http {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<T, ForgeError> {
-        let mut req = self.agent.post(url).header("Accept", "application/json");
+        let value = self.send_json("POST", url, body)?;
+        serde_json::from_value(value).map_err(|e| self.error(format!("unexpected response: {e}")))
+    }
+
+    /// Sends a JSON body with POST, PUT or PATCH. Returns the reply as JSON
+    /// (`null` for an empty reply); refusals carry the forge's explanation.
+    pub fn send_json(
+        &self,
+        method: &str,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ForgeError> {
+        let mut req = match method {
+            "PUT" => self.agent.put(url),
+            "PATCH" => self.agent.patch(url),
+            _ => self.agent.post(url),
+        }
+        .header("Accept", "application/json");
         if let Some((name, value)) = &self.auth {
             req = req.header(*name, value);
         }
         let mut resp = req.send_json(body).map_err(|e| self.error(e.to_string()))?;
         let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
-            // Forges explain refusals (e.g. "a pull request already exists").
-            let detail = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(self.error(format!("HTTP {status}: {}", api_message(&detail))));
+            return Err(self.error(format!("HTTP {status}: {}", api_message(&text))));
         }
-        resp.body_mut()
-            .with_config()
-            .limit(16 * 1024 * 1024)
-            .read_json()
-            .map_err(|e| self.error(format!("unexpected response: {e}")))
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| self.error(format!("unexpected response: {e}")))
     }
 
     pub fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ForgeError> {
