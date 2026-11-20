@@ -1,4 +1,5 @@
-//! Small bits of app state kept between runs: recently opened repositories.
+//! Small bits of app state kept between runs: recently opened repositories
+//! and the chosen theme.
 //! Stored in `~/.config/mergewell/state.json`; a missing or broken file
 //! just means no history.
 
@@ -13,6 +14,9 @@ pub struct AppState {
     /// Working directories of repos opened on disk, most recent first.
     #[serde(default)]
     pub recent_repos: Vec<PathBuf>,
+    /// The chosen theme's name; `None` follows the system's light/dark mode.
+    #[serde(default)]
+    pub theme: Option<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -43,6 +47,11 @@ impl AppState {
         self.recent_repos.retain(|p| p != repo);
         self.recent_repos.insert(0, repo.to_path_buf());
         self.recent_repos.truncate(MAX_RECENT);
+        self.save();
+    }
+
+    pub fn set_theme(&mut self, theme: Option<String>) {
+        self.theme = theme;
         self.save();
     }
 
@@ -106,6 +115,22 @@ mod tests {
         assert_eq!(s.recent_repos[0], dir.join("r19"));
         s.clear_recent();
         assert!(AppState::load(path).recent_repos.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembers_theme() {
+        let dir = temp_dir("theme");
+        let path = dir.join("state.json");
+        let mut s = AppState::load(path.clone());
+        assert_eq!(s.theme, None);
+        s.remember(&dir.join("repo"));
+        s.set_theme(Some("Nord".into()));
+        let loaded = AppState::load(path.clone());
+        assert_eq!(loaded.theme.as_deref(), Some("Nord"));
+        assert_eq!(loaded.recent_repos, [dir.join("repo")]);
+        s.set_theme(None);
+        assert_eq!(AppState::load(path).theme, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

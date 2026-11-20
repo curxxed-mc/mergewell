@@ -336,13 +336,21 @@ impl Browser {
     }
 }
 
-/// A flat tab: plain text, with the active one coloured and underlined.
+/// A repo view tab.
 pub fn tab_button<'a>(
     label: impl text::IntoFragment<'a>,
     tab: Tab,
     active: Tab,
 ) -> Element<'a, Message> {
-    let is_active = tab == active;
+    flat_tab(label, tab == active, Message::TabSelected(tab))
+}
+
+/// A flat tab: plain text, with the active one coloured and underlined.
+pub fn flat_tab<'a>(
+    label: impl text::IntoFragment<'a>,
+    is_active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
     let label = button(text(label).size(14))
         .style(move |theme: &iced::Theme, status| {
             let mut style = button::text(theme, status);
@@ -351,7 +359,7 @@ pub fn tab_button<'a>(
             }
             style
         })
-        .on_press(Message::TabSelected(tab))
+        .on_press(on_press)
         .padding([4, 10]);
     let underline = container(column![])
         .height(2)

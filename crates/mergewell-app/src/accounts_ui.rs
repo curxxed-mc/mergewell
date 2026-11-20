@@ -125,18 +125,7 @@ impl AccountsUi {
             ),
         };
 
-        let header = row![
-            column![
-                text("Accounts").size(24).font(bold()),
-                text(storage).size(12).style(text::secondary),
-            ]
-            .spacing(4)
-            .width(Fill),
-            button("Done")
-                .on_press(Message::HideAccounts)
-                .padding([8, 16]),
-        ]
-        .align_y(iced::Center);
+        let header = text(storage).size(12).style(text::secondary);
 
         let list: Element<'a, Message> = if accounts.is_empty() {
             text("No accounts yet. Add one below to browse private repos and raise rate limits.")

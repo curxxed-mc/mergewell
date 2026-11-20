@@ -5,11 +5,12 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::Color;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::easy::ScopeRangeIterator;
+use syntect::highlighting::{Highlighter as StyleLookup, Theme, ThemeSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 /// Bigger inputs are shown uncoloured so the UI stays responsive.
@@ -17,18 +18,45 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINES: usize = 8_000;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-static THEME: LazyLock<Theme> = LazyLock::new(|| {
+static THEMES: LazyLock<(Theme, Theme)> = LazyLock::new(|| {
     let mut themes = ThemeSet::load_defaults().themes;
-    themes
+    let dark = themes
         .remove("base16-ocean.dark")
-        .expect("syntect ships base16-ocean.dark")
+        .expect("syntect ships base16-ocean.dark");
+    let light = themes
+        .remove("InspiredGitHub")
+        .expect("syntect ships InspiredGitHub");
+    (dark, light)
 });
+static DARK: LazyLock<StyleLookup<'static>> = LazyLock::new(|| StyleLookup::new(&THEMES.0));
+static LIGHT: LazyLock<StyleLookup<'static>> = LazyLock::new(|| StyleLookup::new(&THEMES.1));
 
-/// A run of text in one colour.
+/// Whether the app theme is light, so code uses the light palette.
+static USE_LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Switches code colours to match a light or dark app theme. Already
+/// highlighted text follows too, since every piece knows both colours.
+pub fn set_light(light: bool) {
+    USE_LIGHT.store(light, Ordering::Relaxed);
+}
+
+fn use_light() -> bool {
+    USE_LIGHT.load(Ordering::Relaxed)
+}
+
+/// A run of text in one colour, with its colour in both palettes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
-    pub color: Color,
+    pub dark: Color,
+    pub light: Color,
     pub text: String,
+}
+
+impl Piece {
+    /// The colour for the current app theme.
+    pub fn color(&self) -> Color {
+        if use_light() { self.light } else { self.dark }
+    }
 }
 
 /// One line as coloured pieces, without the trailing newline.
@@ -45,16 +73,19 @@ pub fn file(path: &str, source: &str) -> Option<Vec<Line>> {
 }
 
 /// Stateful line-by-line highlighter, so multi-line strings and comments
-/// carry over between lines.
+/// carry over between lines. Parses once and looks up each piece's colour
+/// in both palettes, so they split the line identically.
 pub struct Highlighter {
-    inner: HighlightLines<'static>,
+    parse: ParseState,
+    scopes: ScopeStack,
 }
 
 impl Highlighter {
     pub fn for_path(path: &str, first_line: Option<&str>) -> Option<Self> {
         let syntax = syntax_for(path, first_line)?;
         Some(Self {
-            inner: HighlightLines::new(syntax, &THEME),
+            parse: ParseState::new(syntax),
+            scopes: ScopeStack::new(),
         })
     }
 
@@ -67,23 +98,31 @@ impl Highlighter {
             with_newline = format!("{line}\n");
             &with_newline
         };
-        match self.inner.highlight_line(input, &SYNTAXES) {
-            Ok(ranges) => ranges
-                .into_iter()
-                .filter_map(|(style, text)| {
-                    let text = text.trim_end_matches(['\n', '\r']).replace('\t', "    ");
-                    (!text.is_empty()).then(|| Piece {
-                        color: Color::from_rgb8(
-                            style.foreground.r,
-                            style.foreground.g,
-                            style.foreground.b,
-                        ),
-                        text,
-                    })
-                })
-                .collect(),
-            Err(_) => plain(line),
+        let Ok(ops) = self.parse.parse_line(input, &SYNTAXES) else {
+            return plain(line);
+        };
+        let rgb = |c: syntect::highlighting::Color| Color::from_rgb8(c.r, c.g, c.b);
+        let mut pieces: Line = Vec::new();
+        for (range, op) in ScopeRangeIterator::new(&ops, input) {
+            if self.scopes.apply(op).is_err() {
+                return plain(line);
+            }
+            let text = input[range]
+                .trim_end_matches(['\n', '\r'])
+                .replace('\t', "    ");
+            if text.is_empty() {
+                continue;
+            }
+            let stack = self.scopes.as_slice();
+            let dark = rgb(DARK.style_for_stack(stack).foreground);
+            let light = rgb(LIGHT.style_for_stack(stack).foreground);
+            match pieces.last_mut() {
+                // Neighbours in the same colours become one piece.
+                Some(last) if last.dark == dark && last.light == light => last.text.push_str(&text),
+                _ => pieces.push(Piece { dark, light, text }),
+            }
         }
+        pieces
     }
 }
 
@@ -91,17 +130,27 @@ impl Highlighter {
 pub fn plain(line: &str) -> Line {
     let text = line.trim_end_matches(['\n', '\r']).replace('\t', "    ");
     vec![Piece {
-        color: default_color(),
+        dark: foreground(&THEMES.0, Color::from_rgb8(0xc0, 0xc5, 0xce)),
+        light: foreground(&THEMES.1, Color::from_rgb8(0x32, 0x32, 0x32)),
         text,
     }]
 }
 
+/// Plain code text colour for the current app theme.
 pub fn default_color() -> Color {
-    THEME
+    if use_light() {
+        foreground(&THEMES.1, Color::from_rgb8(0x32, 0x32, 0x32))
+    } else {
+        foreground(&THEMES.0, Color::from_rgb8(0xc0, 0xc5, 0xce))
+    }
+}
+
+fn foreground(theme: &Theme, fallback: Color) -> Color {
+    theme
         .settings
         .foreground
         .map(|c| Color::from_rgb8(c.r, c.g, c.b))
-        .unwrap_or(Color::from_rgb8(0xc0, 0xc5, 0xce))
+        .unwrap_or(fallback)
 }
 
 fn syntax_for(path: &str, first_line: Option<&str>) -> Option<&'static SyntaxReference> {
@@ -147,7 +196,7 @@ pub fn diff(path: &str, lines: &[mergewell_core::DiffLine]) -> Option<Vec<Line>>
 /// Coloured spans for one line, ready for `rich_text`.
 pub fn spans(line: &Line) -> Vec<iced::widget::text::Span<'_, (), iced::Font>> {
     line.iter()
-        .map(|p| iced::widget::span(p.text.as_str()).color(p.color))
+        .map(|p| iced::widget::span(p.text.as_str()).color(p.color()))
         .collect()
 }
 
@@ -184,12 +233,22 @@ mod tests {
             let colours: std::collections::HashSet<_> = lines
                 .iter()
                 .flatten()
-                .map(|p| format!("{:?}", p.color))
+                .map(|p| format!("{:?}", p.dark))
                 .collect();
             assert!(colours.len() > 1, "{path} came out in one colour");
             let rebuilt: String = lines[0].iter().map(|p| p.text.as_str()).collect();
             assert_eq!(rebuilt, src.lines().next().unwrap().replace('\t', "    "));
         }
+    }
+
+    #[test]
+    fn light_palette_differs_and_splits_the_same() {
+        let lines = file("src/main.rs", "fn main() { let x = \"hi\"; }\n").unwrap();
+        assert!(lines[0].iter().any(|p| p.dark != p.light));
+        set_light(true);
+        assert_eq!(lines[0][0].color(), lines[0][0].light);
+        set_light(false);
+        assert_eq!(lines[0][0].color(), lines[0][0].dark);
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod local;
 mod my_repos;
 mod prs;
 mod remote;
+mod settings;
 mod state;
 mod watch;
 
@@ -28,6 +29,7 @@ use remote::{BranchContent, RemoteRepo};
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .subscription(App::subscription)
+        .theme(App::theme)
         .title("Mergewell")
         .window(iced::window::Settings {
             size: iced::Size::new(1000.0, 720.0),
@@ -53,6 +55,10 @@ struct App {
     launcher_open: bool,
     /// The top bar's ⋯ menu is open.
     menu_open: bool,
+    /// The Settings section shown when Settings is open.
+    settings_tab: settings::SettingsTab,
+    /// The desktop's light/dark preference, for "Follow system".
+    system_mode: iced::theme::Mode,
     view: View,
     github: GitHubBrowser,
     accounts: AccountStore,
@@ -160,8 +166,16 @@ enum Message {
     PrActionDone(u64, PrAction, Result<(), String>),
     PrMergeMethod(mergewell_forge::MergeMethod),
     PrDeleteBranch(bool),
+    /// Opens Settings at Accounts.
     ShowAccounts,
+    /// Opens Settings at the last section shown.
+    ShowSettings,
+    /// Closes Settings.
     HideAccounts,
+    SettingsTabPicked(settings::SettingsTab),
+    /// A theme name, or `None` to follow the system.
+    ThemePicked(Option<String>),
+    SystemTheme(iced::theme::Mode),
     ProviderPicked(Provider),
     AccountHostChanged(String),
     AccountTokenChanged(String),
@@ -209,6 +223,8 @@ impl App {
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             launcher_open: false,
             menu_open: false,
+            settings_tab: settings::SettingsTab::default(),
+            system_mode: iced::theme::Mode::Dark,
             view: View::Empty,
             github: github_client(&accounts),
             accounts,
@@ -244,7 +260,9 @@ impl App {
                 Task::none()
             }
         };
-        (app, task)
+        app.apply_theme();
+        let system_theme = iced::system::theme().map(Message::SystemTheme);
+        (app, Task::batch([task, system_theme]))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -644,13 +662,26 @@ impl App {
                     *also_remote = on;
                 }
             }
-            Message::ShowAccounts => {
+            Message::ShowAccounts | Message::ShowSettings => {
+                if matches!(message, Message::ShowAccounts) {
+                    self.settings_tab = settings::SettingsTab::Accounts;
+                }
                 self.my_repos.visible = false;
                 self.launcher_open = false;
+                self.menu_open = false;
                 self.accounts_ui = Some(AccountsUi {
                     gh_available: mergewell_forge::github::gh_cli_token().is_some(),
                     ..AccountsUi::default()
                 });
+            }
+            Message::SettingsTabPicked(tab) => self.settings_tab = tab,
+            Message::ThemePicked(theme) => {
+                self.state.set_theme(theme);
+                self.apply_theme();
+            }
+            Message::SystemTheme(mode) => {
+                self.system_mode = mode;
+                self.apply_theme();
             }
             Message::HideAccounts => self.accounts_ui = None,
             Message::ProviderPicked(p) => {
@@ -1642,6 +1673,23 @@ impl App {
         }
     }
 
+    /// The saved theme, or light/dark following the desktop.
+    fn theme(&self) -> iced::Theme {
+        self.state
+            .theme
+            .as_deref()
+            .and_then(settings::theme_named)
+            .unwrap_or(match self.system_mode {
+                iced::theme::Mode::Light => iced::Theme::Light,
+                _ => iced::Theme::Dark,
+            })
+    }
+
+    /// Makes code colours match the theme's lightness.
+    fn apply_theme(&self) {
+        highlight::set_light(!self.theme().extended_palette().is_dark);
+    }
+
     /// Watch the repository on disk, if one is open.
     fn subscription(&self) -> iced::Subscription<Message> {
         let watcher = match &self.view {
@@ -1665,22 +1713,23 @@ impl App {
             } => Some(Message::Escape),
             _ => None,
         });
-        iced::Subscription::batch([watcher, renewal, keys])
+        let system_theme = iced::system::theme_changes().map(Message::SystemTheme);
+        iced::Subscription::batch([watcher, renewal, keys, system_theme])
     }
 
     fn view(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
 
-        let accounts = button(
-            text(match self.accounts.accounts().len() {
-                0 => "Sign in".to_string(),
-                n => format!("Accounts ({n})"),
+        // Settings, or a nudge to sign in when there are no accounts yet.
+        let signed_out = self.accounts.accounts().is_empty();
+        let accounts = button(text(if signed_out { "Sign in" } else { "Settings" }).size(14))
+            .style(button::text)
+            .on_press(if signed_out {
+                Message::ShowAccounts
+            } else {
+                Message::ShowSettings
             })
-            .size(14),
-        )
-        .style(button::text)
-        .on_press(Message::ShowAccounts)
-        .padding([6, 10]);
+            .padding([6, 10]);
 
         let top: Element<'_, Message> = match &self.view {
             View::Local(repo) => row![
@@ -1719,7 +1768,11 @@ impl App {
                     .center(Fill)
                     .into()
             } else if let Some(ui) = &self.accounts_ui {
-                ui.view(self.accounts.accounts())
+                settings::view(
+                    self.settings_tab,
+                    ui.view(self.accounts.accounts()),
+                    self.state.theme.as_deref(),
+                )
             } else if self.my_repos.visible {
                 let clone_dir = PathBuf::from(expand_home(&self.clone_dir));
                 self.my_repos.view(idle, &clone_dir)
