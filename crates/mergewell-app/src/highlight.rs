@@ -3,59 +3,160 @@
 //! Uses syntect with bat's syntax set (via two-face), which covers far more
 //! languages than syntect's defaults (Kotlin, TOML, Dockerfile, ...).
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use iced::Color;
 use syntect::easy::ScopeRangeIterator;
-use syntect::highlighting::{Highlighter as StyleLookup, Theme, ThemeSet};
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::highlighting::{Highlighter as StyleLookup, Theme};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
+use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
 /// Bigger inputs are shown uncoloured so the UI stays responsive.
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINES: usize = 8_000;
 
+/// Code text must stand out from the background at least this much
+/// (WCAG's contrast ratio; 4.5 is the bar for normal-size text).
+pub const MIN_CONTRAST: f32 = 4.5;
+
+/// Used when the code colours follow the app theme.
+pub const DEFAULT_DARK_SCHEME: &str = "base16-ocean.dark";
+pub const DEFAULT_LIGHT_SCHEME: &str = "InspiredGitHub";
+
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-static THEMES: LazyLock<(Theme, Theme)> = LazyLock::new(|| {
-    let mut themes = ThemeSet::load_defaults().themes;
-    let dark = themes
-        .remove("base16-ocean.dark")
-        .expect("syntect ships base16-ocean.dark");
-    let light = themes
-        .remove("InspiredGitHub")
-        .expect("syntect ships InspiredGitHub");
-    (dark, light)
+static SCHEMES: LazyLock<EmbeddedLazyThemeSet> = LazyLock::new(two_face::theme::extra);
+
+/// The code colour schemes offered in Settings. The ANSI/base16 ones are
+/// left out: they encode terminal palette slots, not real colours.
+pub fn schemes() -> impl Iterator<Item = &'static str> {
+    EmbeddedLazyThemeSet::theme_names()
+        .iter()
+        .filter(|n| {
+            !matches!(
+                n,
+                EmbeddedThemeName::Ansi | EmbeddedThemeName::Base16 | EmbeddedThemeName::Base16_256
+            )
+        })
+        .map(|n| n.as_name())
+}
+
+fn scheme(name: &str) -> &'static Theme {
+    let name = schemes()
+        .find(|n| *n == name)
+        .unwrap_or(DEFAULT_DARK_SCHEME);
+    let id = EmbeddedLazyThemeSet::theme_names()
+        .iter()
+        .find(|n| n.as_name() == name)
+        .copied()
+        .unwrap_or(EmbeddedThemeName::Base16OceanDark);
+    SCHEMES.get(id)
+}
+
+/// Every distinct scope stack seen while highlighting, numbered. Pieces of
+/// text keep the number, so their colour can be looked up again for any
+/// scheme and background without re-highlighting.
+#[derive(Default)]
+struct Interner {
+    stacks: Vec<Vec<Scope>>,
+    ids: HashMap<Vec<Scope>, u32>,
+}
+
+static STACKS: LazyLock<Mutex<Interner>> = LazyLock::new(Mutex::default);
+
+fn intern(stack: &[Scope]) -> u32 {
+    let mut interner = STACKS.lock().expect("highlight interner");
+    if let Some(&id) = interner.ids.get(stack) {
+        return id;
+    }
+    let id = interner.stacks.len() as u32;
+    interner.stacks.push(stack.to_vec());
+    interner.ids.insert(stack.to_vec(), id);
+    id
+}
+
+/// Plain text: the scheme's default foreground.
+const PLAIN: u32 = u32::MAX;
+
+/// The scheme and background colours are resolved for, and the colours
+/// resolved so far (indexed by scope stack id).
+struct Palette {
+    scheme: &'static Theme,
+    lookup: StyleLookup<'static>,
+    background: Color,
+    plain: Color,
+    resolved: Vec<Option<Color>>,
+}
+
+impl Palette {
+    fn new(scheme: &'static Theme, background: Color) -> Self {
+        Self {
+            scheme,
+            lookup: StyleLookup::new(scheme),
+            background,
+            plain: readable(foreground(scheme), background),
+            resolved: Vec::new(),
+        }
+    }
+
+    fn color(&mut self, id: u32) -> Color {
+        if id == PLAIN {
+            return self.plain;
+        }
+        let i = id as usize;
+        if let Some(Some(c)) = self.resolved.get(i) {
+            return *c;
+        }
+        let color = {
+            let interner = STACKS.lock().expect("highlight interner");
+            match interner.stacks.get(i) {
+                Some(stack) => readable(
+                    rgb(self.lookup.style_for_stack(stack).foreground),
+                    self.background,
+                ),
+                None => self.plain,
+            }
+        };
+        if self.resolved.len() <= i {
+            self.resolved.resize(i + 1, None);
+        }
+        self.resolved[i] = Some(color);
+        color
+    }
+}
+
+static CURRENT: LazyLock<Mutex<Palette>> = LazyLock::new(|| {
+    Mutex::new(Palette::new(
+        scheme(DEFAULT_DARK_SCHEME),
+        Color::from_rgb8(0x20, 0x22, 0x25),
+    ))
 });
-static DARK: LazyLock<StyleLookup<'static>> = LazyLock::new(|| StyleLookup::new(&THEMES.0));
-static LIGHT: LazyLock<StyleLookup<'static>> = LazyLock::new(|| StyleLookup::new(&THEMES.1));
 
-/// Whether the app theme is light, so code uses the light palette.
-static USE_LIGHT: AtomicBool = AtomicBool::new(false);
-
-/// Switches code colours to match a light or dark app theme. Already
-/// highlighted text follows too, since every piece knows both colours.
-pub fn set_light(light: bool) {
-    USE_LIGHT.store(light, Ordering::Relaxed);
+/// Colours code with `scheme_name` over `background`, fixing any colour
+/// that would be hard to read on it. Already highlighted text follows.
+pub fn configure(scheme_name: &str, background: Color) {
+    let scheme = scheme(scheme_name);
+    let mut current = CURRENT.lock().expect("highlight palette");
+    if std::ptr::eq(current.scheme, scheme) && current.background == background {
+        return;
+    }
+    *current = Palette::new(scheme, background);
 }
 
-fn use_light() -> bool {
-    USE_LIGHT.load(Ordering::Relaxed)
-}
-
-/// A run of text in one colour, with its colour in both palettes.
+/// A run of text in one colour.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
-    pub dark: Color,
-    pub light: Color,
+    /// Which kind of code this is (an interned scope stack).
+    style: u32,
     pub text: String,
 }
 
 impl Piece {
-    /// The colour for the current app theme.
+    /// The colour for the current scheme and background.
     pub fn color(&self) -> Color {
-        if use_light() { self.light } else { self.dark }
+        CURRENT.lock().expect("highlight palette").color(self.style)
     }
 }
 
@@ -73,8 +174,7 @@ pub fn file(path: &str, source: &str) -> Option<Vec<Line>> {
 }
 
 /// Stateful line-by-line highlighter, so multi-line strings and comments
-/// carry over between lines. Parses once and looks up each piece's colour
-/// in both palettes, so they split the line identically.
+/// carry over between lines.
 pub struct Highlighter {
     parse: ParseState,
     scopes: ScopeStack,
@@ -101,7 +201,6 @@ impl Highlighter {
         let Ok(ops) = self.parse.parse_line(input, &SYNTAXES) else {
             return plain(line);
         };
-        let rgb = |c: syntect::highlighting::Color| Color::from_rgb8(c.r, c.g, c.b);
         let mut pieces: Line = Vec::new();
         for (range, op) in ScopeRangeIterator::new(&ops, input) {
             if self.scopes.apply(op).is_err() {
@@ -113,13 +212,10 @@ impl Highlighter {
             if text.is_empty() {
                 continue;
             }
-            let stack = self.scopes.as_slice();
-            let dark = rgb(DARK.style_for_stack(stack).foreground);
-            let light = rgb(LIGHT.style_for_stack(stack).foreground);
+            let style = intern(self.scopes.as_slice());
             match pieces.last_mut() {
-                // Neighbours in the same colours become one piece.
-                Some(last) if last.dark == dark && last.light == light => last.text.push_str(&text),
-                _ => pieces.push(Piece { dark, light, text }),
+                Some(last) if last.style == style => last.text.push_str(&text),
+                _ => pieces.push(Piece { style, text }),
             }
         }
         pieces
@@ -129,28 +225,103 @@ impl Highlighter {
 /// An uncoloured line, for when highlighting isn't possible.
 pub fn plain(line: &str) -> Line {
     let text = line.trim_end_matches(['\n', '\r']).replace('\t', "    ");
-    vec![Piece {
-        dark: foreground(&THEMES.0, Color::from_rgb8(0xc0, 0xc5, 0xce)),
-        light: foreground(&THEMES.1, Color::from_rgb8(0x32, 0x32, 0x32)),
-        text,
-    }]
+    vec![Piece { style: PLAIN, text }]
 }
 
-/// Plain code text colour for the current app theme.
+/// Plain code text colour for the current scheme and background.
 pub fn default_color() -> Color {
-    if use_light() {
-        foreground(&THEMES.1, Color::from_rgb8(0x32, 0x32, 0x32))
-    } else {
-        foreground(&THEMES.0, Color::from_rgb8(0xc0, 0xc5, 0xce))
-    }
+    CURRENT.lock().expect("highlight palette").plain
 }
 
-fn foreground(theme: &Theme, fallback: Color) -> Color {
+const PREVIEW_SOURCE: &str =
+    "// greet everyone\nfn main() {\n    let n = 42;\n    println!(\"hi {n}\");\n}\n";
+
+/// Sample code as lines of (text, colour).
+pub type PreviewLines = Vec<Vec<(String, Color)>>;
+
+/// Previews by scheme name and background colour.
+type PreviewCache = HashMap<(String, [u8; 4]), PreviewLines>;
+
+static PREVIEWS: LazyLock<Mutex<PreviewCache>> = LazyLock::new(Mutex::default);
+
+/// A few lines of sample code in `scheme_name` over `background`, with the
+/// same contrast fixing as real code. Cached.
+pub fn preview(scheme_name: &str, background: Color) -> PreviewLines {
+    let key = (scheme_name.to_string(), background.into_rgba8());
+    if let Some(lines) = PREVIEWS.lock().expect("previews").get(&key) {
+        return lines.clone();
+    }
+    let lines = file("preview.rs", PREVIEW_SOURCE).unwrap_or_default();
+    let mut palette = Palette::new(scheme(scheme_name), background);
+    let colored: PreviewLines = lines
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|p| (p.text.clone(), palette.color(p.style)))
+                .collect()
+        })
+        .collect();
+    PREVIEWS
+        .lock()
+        .expect("previews")
+        .insert(key, colored.clone());
+    colored
+}
+
+fn rgb(c: syntect::highlighting::Color) -> Color {
+    Color::from_rgb8(c.r, c.g, c.b)
+}
+
+fn foreground(theme: &Theme) -> Color {
     theme
         .settings
         .foreground
-        .map(|c| Color::from_rgb8(c.r, c.g, c.b))
-        .unwrap_or(fallback)
+        .map(rgb)
+        .unwrap_or(Color::from_rgb8(0xc0, 0xc5, 0xce))
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color) -> f32 {
+    let channel = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+/// WCAG contrast ratio, from 1 (identical) to 21 (black on white).
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `fg`, or the closest colour to it that's readable on `bg`: mixed towards
+/// white on dark backgrounds and black on light ones, keeping its hue.
+pub fn readable(fg: Color, bg: Color) -> Color {
+    let fg = Color { a: 1.0, ..fg };
+    if contrast(fg, bg) >= MIN_CONTRAST {
+        return fg;
+    }
+    let target = if contrast(Color::WHITE, bg) >= contrast(Color::BLACK, bg) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    for step in 1..=20 {
+        let t = step as f32 / 20.0;
+        let mixed = Color::from_rgb(
+            fg.r + (target.r - fg.r) * t,
+            fg.g + (target.g - fg.g) * t,
+            fg.b + (target.b - fg.b) * t,
+        );
+        if contrast(mixed, bg) >= MIN_CONTRAST {
+            return mixed;
+        }
+    }
+    target
 }
 
 fn syntax_for(path: &str, first_line: Option<&str>) -> Option<&'static SyntaxReference> {
@@ -230,11 +401,8 @@ mod tests {
             ("run", "#!/bin/sh\necho hi\n"),
         ] {
             let lines = file(path, src).unwrap_or_else(|| panic!("no syntax for {path}"));
-            let colours: std::collections::HashSet<_> = lines
-                .iter()
-                .flatten()
-                .map(|p| format!("{:?}", p.dark))
-                .collect();
+            let colours: std::collections::HashSet<_> =
+                lines.iter().flatten().map(|p| p.style).collect();
             assert!(colours.len() > 1, "{path} came out in one colour");
             let rebuilt: String = lines[0].iter().map(|p| p.text.as_str()).collect();
             assert_eq!(rebuilt, src.lines().next().unwrap().replace('\t', "    "));
@@ -242,13 +410,35 @@ mod tests {
     }
 
     #[test]
-    fn light_palette_differs_and_splits_the_same() {
-        let lines = file("src/main.rs", "fn main() { let x = \"hi\"; }\n").unwrap();
-        assert!(lines[0].iter().any(|p| p.dark != p.light));
-        set_light(true);
-        assert_eq!(lines[0][0].color(), lines[0][0].light);
-        set_light(false);
-        assert_eq!(lines[0][0].color(), lines[0][0].dark);
+    fn fixes_unreadable_colours_and_keeps_good_ones() {
+        let white = Color::WHITE;
+        let black = Color::BLACK;
+        let navy = Color::from_rgb8(0x1a, 0x1b, 0x26);
+        assert!(contrast(readable(white, white), white) >= MIN_CONTRAST);
+        assert!(contrast(readable(black, black), black) >= MIN_CONTRAST);
+        let purple = Color::from_rgb8(0x40, 0x20, 0x60);
+        let fixed = readable(purple, navy);
+        assert!(contrast(fixed, navy) >= MIN_CONTRAST);
+        // Still purple-ish: blue stays above green.
+        assert!(fixed.b > fixed.g);
+        let fine = Color::from_rgb8(0xc0, 0xca, 0xf5);
+        assert_eq!(readable(fine, navy), fine);
+    }
+
+    #[test]
+    fn every_scheme_is_readable_on_dark_and_light() {
+        for bg in [Color::from_rgb8(0x1a, 0x1b, 0x26), Color::WHITE] {
+            for name in schemes() {
+                for line in preview(name, bg) {
+                    for (text, color) in line {
+                        assert!(
+                            contrast(color, bg) >= MIN_CONTRAST - 0.01,
+                            "{name}: {text:?} unreadable on {bg:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

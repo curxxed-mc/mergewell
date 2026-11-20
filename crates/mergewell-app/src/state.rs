@@ -17,6 +17,9 @@ pub struct AppState {
     /// The chosen theme's name; `None` follows the system's light/dark mode.
     #[serde(default)]
     pub theme: Option<String>,
+    /// The code colour scheme; `None` matches the app theme.
+    #[serde(default)]
+    pub code_theme: Option<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -52,6 +55,11 @@ impl AppState {
 
     pub fn set_theme(&mut self, theme: Option<String>) {
         self.theme = theme;
+        self.save();
+    }
+
+    pub fn set_code_theme(&mut self, scheme: Option<String>) {
+        self.code_theme = scheme;
         self.save();
     }
 
@@ -129,6 +137,11 @@ mod tests {
         let loaded = AppState::load(path.clone());
         assert_eq!(loaded.theme.as_deref(), Some("Nord"));
         assert_eq!(loaded.recent_repos, [dir.join("repo")]);
+        s.set_code_theme(Some("InspiredGitHub".into()));
+        assert_eq!(
+            AppState::load(path.clone()).code_theme.as_deref(),
+            Some("InspiredGitHub")
+        );
         s.set_theme(None);
         assert_eq!(AppState::load(path).theme, None);
         let _ = std::fs::remove_dir_all(&dir);

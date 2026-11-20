@@ -175,6 +175,8 @@ enum Message {
     SettingsTabPicked(settings::SettingsTab),
     /// A theme name, or `None` to follow the system.
     ThemePicked(Option<String>),
+    /// A code colour scheme, or `None` to match the theme.
+    CodeThemePicked(Option<String>),
     SystemTheme(iced::theme::Mode),
     ProviderPicked(Provider),
     AccountHostChanged(String),
@@ -677,6 +679,10 @@ impl App {
             Message::SettingsTabPicked(tab) => self.settings_tab = tab,
             Message::ThemePicked(theme) => {
                 self.state.set_theme(theme);
+                self.apply_theme();
+            }
+            Message::CodeThemePicked(scheme) => {
+                self.state.set_code_theme(scheme);
                 self.apply_theme();
             }
             Message::SystemTheme(mode) => {
@@ -1685,9 +1691,20 @@ impl App {
             })
     }
 
-    /// Makes code colours match the theme's lightness.
+    /// Points code colouring at the chosen scheme (or the theme's default)
+    /// and the theme's background, so colours are checked against it.
     fn apply_theme(&self) {
-        highlight::set_light(!self.theme().extended_palette().is_dark);
+        let theme = self.theme();
+        let scheme =
+            self.state
+                .code_theme
+                .as_deref()
+                .unwrap_or(if theme.extended_palette().is_dark {
+                    highlight::DEFAULT_DARK_SCHEME
+                } else {
+                    highlight::DEFAULT_LIGHT_SCHEME
+                });
+        highlight::configure(scheme, theme.palette().background);
     }
 
     /// Watch the repository on disk, if one is open.
@@ -1772,6 +1789,8 @@ impl App {
                     self.settings_tab,
                     ui.view(self.accounts.accounts()),
                     self.state.theme.as_deref(),
+                    self.state.code_theme.as_deref(),
+                    &self.theme(),
                 )
             } else if self.my_repos.visible {
                 let clone_dir = PathBuf::from(expand_home(&self.clone_dir));

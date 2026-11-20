@@ -24,6 +24,8 @@ pub fn view<'a>(
     tab: SettingsTab,
     accounts: Element<'a, Message>,
     chosen: Option<&'a str>,
+    code_scheme: Option<&'a str>,
+    current: &Theme,
 ) -> Element<'a, Message> {
     let header = row![
         text("Settings").size(24).font(bold()).width(Fill),
@@ -51,7 +53,7 @@ pub fn view<'a>(
     ];
 
     let body = match tab {
-        SettingsTab::Appearance => appearance(chosen),
+        SettingsTab::Appearance => appearance(chosen, code_scheme, current),
         SettingsTab::Accounts => accounts,
     };
     column![header, tabs, body].spacing(14).into()
@@ -59,7 +61,11 @@ pub fn view<'a>(
 
 /// "Follow system" plus a card for every built-in theme, each drawn in its
 /// own colours. Picking one applies it straight away.
-fn appearance(chosen: Option<&str>) -> Element<'_, Message> {
+fn appearance<'a>(
+    chosen: Option<&'a str>,
+    code_scheme: Option<&'a str>,
+    current: &Theme,
+) -> Element<'a, Message> {
     let system = theme_card(
         "Follow system",
         "Light or dark, like your desktop",
@@ -90,6 +96,16 @@ fn appearance(chosen: Option<&str>) -> Element<'_, Message> {
                 .spacing(10)
                 .wrap()
                 .vertical_spacing(10),
+            Space::new().height(8),
+            text("Code colours").size(16).font(bold()),
+            text(format!(
+                "Any scheme works on any theme: colours too close to the background are \
+                 lightened or darkened until they're readable (contrast at least {}:1).",
+                crate::highlight::MIN_CONTRAST
+            ))
+            .size(12)
+            .style(text::secondary),
+            code_schemes(code_scheme, current),
         ]
         .spacing(10)
         .padding(iced::Padding::ZERO.right(12)),
@@ -158,6 +174,90 @@ fn theme_card<'a>(
             };
             button::Style {
                 background: Some(background.into()),
+                border: Border {
+                    color: ring,
+                    width: if selected { 2.5 } else { 1.0 },
+                    radius: 10.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+/// "Match theme" plus a card per code colour scheme, each showing sample
+/// code on the current background, contrast-fixed like real code.
+fn code_schemes<'a>(chosen: Option<&'a str>, current: &Theme) -> Element<'a, Message> {
+    let background = current.palette().background;
+    let default = if current.extended_palette().is_dark {
+        crate::highlight::DEFAULT_DARK_SCHEME
+    } else {
+        crate::highlight::DEFAULT_LIGHT_SCHEME
+    };
+    let matching = code_card(
+        format!("Match theme ({default})"),
+        default,
+        background,
+        chosen.is_none(),
+        Message::CodeThemePicked(None),
+    );
+    let cards = crate::highlight::schemes().map(|name| {
+        code_card(
+            name.to_string(),
+            name,
+            background,
+            chosen == Some(name),
+            Message::CodeThemePicked(Some(name.to_string())),
+        )
+    });
+    row(std::iter::once(matching).chain(cards))
+        .spacing(10)
+        .wrap()
+        .vertical_spacing(10)
+        .into()
+}
+
+fn code_card<'a>(
+    label: String,
+    scheme: &str,
+    background: Color,
+    selected: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let lines = crate::highlight::preview(scheme, background);
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(iced::widget::span("\n"));
+        }
+        spans.extend(
+            line.into_iter()
+                .map(|(t, color)| iced::widget::span(t).color(color)),
+        );
+    }
+    let content = column![
+        text(label).size(12).font(bold()),
+        iced::widget::rich_text(spans)
+            .font(iced::Font::MONOSPACE)
+            .size(11),
+    ]
+    .spacing(6);
+    button(content)
+        .width(Length::Fixed(236.0))
+        .padding(10)
+        .on_press(on_press)
+        .style(move |current: &Theme, status| {
+            let palette = current.extended_palette();
+            let ring = if selected {
+                palette.primary.base.color
+            } else if matches!(status, button::Status::Hovered) {
+                palette.background.strong.color
+            } else {
+                palette.background.weak.color
+            };
+            button::Style {
+                background: Some(background.into()),
+                text_color: palette.background.base.text,
                 border: Border {
                     color: ring,
                     width: if selected { 2.5 } else { 1.0 },
