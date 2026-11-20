@@ -373,6 +373,71 @@ impl Repository {
         self.head_id()
     }
 
+    /// Replaces the last commit with one that has this message and also
+    /// includes whatever is staged now. Only for commits not pushed yet
+    /// (see [`Repository::head_is_pushed`]).
+    pub fn amend(&self, summary: &str, description: &str) -> Result<String> {
+        let summary = summary.trim();
+        let description = description.trim();
+        let mut args = vec!["commit", "--quiet", "--amend", "-m", summary];
+        if !description.is_empty() {
+            args.extend(["-m", description]);
+        }
+        self.git(&args)?;
+        self.head_id()
+    }
+
+    /// The last commit's summary and description.
+    pub fn last_commit_message(&self) -> Result<(String, String)> {
+        let out = self.git(&["log", "-1", "--format=%s%x00%b"])?;
+        let (summary, body) = out.split_once('\0').unwrap_or((out.as_str(), ""));
+        Ok((summary.trim().to_string(), body.trim().to_string()))
+    }
+
+    /// Takes back the last commit: its changes return to being staged, and
+    /// its message is returned to edit and commit again. Only for commits
+    /// not pushed yet, and not the very first commit.
+    pub fn undo_last_commit(&self) -> Result<(String, String)> {
+        if self
+            .git(&["rev-parse", "--verify", "--quiet", "HEAD~1"])
+            .is_err()
+        {
+            return Err(Error::GitCommand {
+                command: "undo commit".into(),
+                stderr: "the first commit of a repository can't be undone".into(),
+            });
+        }
+        if self.head_is_pushed() {
+            return Err(Error::GitCommand {
+                command: "undo commit".into(),
+                stderr: "the last commit is already pushed".into(),
+            });
+        }
+        let message = self.last_commit_message()?;
+        self.git(&["reset", "--soft", "--quiet", "HEAD~1"])?;
+        Ok(message)
+    }
+
+    /// Whether the last commit has a parent (it isn't the first commit).
+    pub fn head_has_parent(&self) -> bool {
+        self.git(&["rev-parse", "--verify", "--quiet", "HEAD~1"])
+            .is_ok()
+    }
+
+    /// Whether the last commit is on any remote branch we know of, i.e.
+    /// someone else may have it, so it shouldn't be rewritten.
+    pub fn head_is_pushed(&self) -> bool {
+        self.git(&[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            "HEAD",
+            "--format=%(refname)",
+            "refs/remotes",
+        ])
+        .is_ok_and(|out| !out.trim().is_empty())
+    }
+
     /// Pushes the current branch. A branch with no upstream yet is pushed
     /// to the primary remote and set to track it.
     pub fn push(&self) -> Result<()> {
@@ -456,6 +521,20 @@ impl Repository {
 
     fn head_id(&self) -> Result<String> {
         Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
+    }
+
+    /// Runs `git` in the working tree with a different index file, so
+    /// staging there doesn't touch the real index.
+    pub(crate) fn git_with_index(&self, index: &Path, args: &[&str]) -> Result<String> {
+        run_git_env(
+            Some(&self.workdir),
+            args,
+            &[("GIT_INDEX_FILE", index.as_os_str())],
+        )
+    }
+
+    pub(crate) fn git_dir(&self) -> PathBuf {
+        self.inner.git_dir().to_path_buf()
     }
 
     /// Runs `git` in the working tree and returns stdout.
@@ -579,7 +658,16 @@ pub fn repo_name_from_url(url: &str) -> Option<String> {
 /// Prompts are disabled so a missing credential fails fast with an error
 /// instead of hanging on a terminal prompt nobody can see.
 fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    run_git_env(dir, args, &[])
+}
+
+fn run_git_env(
+    dir: Option<&Path>,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<String> {
     let mut cmd = Command::new("git");
+    cmd.envs(env.iter().copied());
     credentials::apply(&mut cmd);
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);

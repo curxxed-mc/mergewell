@@ -28,7 +28,10 @@ pub enum RepoAction {
     NewBranch,
     RenameBranch,
     DeleteBranch,
+    UndoCommit,
     Refresh,
+    OpenFolder,
+    OpenTerminal,
     OpenOnWeb(String),
 }
 
@@ -38,7 +41,10 @@ impl std::fmt::Display for RepoAction {
             Self::NewBranch => "New branch…",
             Self::RenameBranch => "Rename branch…",
             Self::DeleteBranch => "Delete branch…",
+            Self::UndoCommit => "Undo last commit",
             Self::Refresh => "Refresh",
+            Self::OpenFolder => "Open folder",
+            Self::OpenTerminal => "Open in terminal",
             Self::OpenOnWeb(_) => "Open on web",
         })
     }
@@ -54,6 +60,10 @@ pub struct LocalRepo {
     browser: Browser,
     tab: Tab,
     has_commits: bool,
+    /// The last commit is on a remote branch: don't amend or undo it.
+    head_pushed: bool,
+    /// The last commit isn't the first one.
+    head_has_parent: bool,
     branches: Branches,
     stashes: Vec<StashEntry>,
     /// Searchable branch picker, rebuilt whenever the repo reloads.
@@ -75,6 +85,8 @@ pub struct CommitDraft<'a> {
     pub body: &'a text_editor::Content,
     pub branch_ui: &'a BranchUi,
     pub prs: &'a PrPanel,
+    /// "Amend last commit" is ticked.
+    pub amend: bool,
 }
 
 /// The branch bar's current step, if any.
@@ -109,6 +121,8 @@ pub enum BranchUi {
     ConfirmDropStash {
         index: usize,
     },
+    /// "Discard all": throw away every uncommitted change?
+    ConfirmDiscardAll,
 }
 
 /// An entry in the branch picker.
@@ -165,6 +179,8 @@ impl LocalRepo {
         let has_commits = repo.has_commits();
         let mut this = Self {
             has_commits,
+            head_pushed: has_commits && repo.head_is_pushed(),
+            head_has_parent: has_commits && repo.head_has_parent(),
             branches: repo.branches()?,
             stashes: repo.stashes()?,
             branch_combo: combo_box::State::default(),
@@ -285,7 +301,17 @@ impl LocalRepo {
         let here = self.branch.as_deref().unwrap_or("HEAD");
         self.stashes
             .iter()
-            .filter(move |s| s.branch.as_deref() == Some(here))
+            .filter(move |s| !s.discarded && s.branch.as_deref() == Some(here))
+    }
+
+    /// The last commit can be amended: it exists and isn't pushed.
+    pub fn can_amend(&self) -> bool {
+        self.has_commits && !self.head_pushed
+    }
+
+    /// The last commit can be taken back: not pushed, not the first.
+    pub fn can_undo_commit(&self) -> bool {
+        self.can_amend() && self.head_has_parent
     }
 
     pub fn staged_count(&self) -> usize {
@@ -378,7 +404,10 @@ impl LocalRepo {
             (RepoAction::NewBranch, free && self.has_commits),
             (RepoAction::RenameBranch, free && self.branch.is_some()),
             (RepoAction::DeleteBranch, free && self.branch.is_some()),
+            (RepoAction::UndoCommit, free && self.can_undo_commit()),
             (RepoAction::Refresh, idle),
+            (RepoAction::OpenFolder, true),
+            (RepoAction::OpenTerminal, true),
         ];
         if let Some(f) = &self.forge {
             actions.push((RepoAction::OpenOnWeb(f.web_url()), true));
@@ -633,6 +662,29 @@ impl LocalRepo {
                 Some(c.into())
             }
             BranchUi::ConfirmDropStash { .. } => None,
+            BranchUi::ConfirmDiscardAll => {
+                let n = self.changes.len();
+                Some(
+                    row![
+                        text(format!(
+                            "Discard all {n} change{}? A backup is kept: Undo, or restore it from Stashes.",
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .size(13)
+                        .width(Fill),
+                        button(text("Discard all").size(13))
+                            .style(button::danger)
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| Message::Discard(
+                                self.changes.iter().map(|c| c.path.clone()).collect()
+                            ))),
+                        small("Cancel", Some(Message::BranchUiCancel)),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                )
+            }
         };
         if let Some(step) = step {
             any = true;
@@ -874,17 +926,40 @@ impl LocalRepo {
                 .style(button::secondary)
                 .padding([3, 8])
                 .on_press_maybe((idle && total > 0).then_some(Message::StashChanges)),
+            button(text("Discard all…").size(12))
+                .style(button::secondary)
+                .padding([3, 8])
+                .on_press_maybe(
+                    (idle && total > 0 && self.has_commits && *draft.branch_ui == BranchUi::Idle)
+                        .then_some(Message::DiscardAllStart)
+                ),
         ]
         .spacing(6)
         .align_y(iced::Center);
 
         let branch = self.branch.as_deref().unwrap_or("HEAD");
-        let can_commit = idle && staged > 0 && !draft.summary.trim().is_empty();
-        let commit_label = match staged {
-            0 => "Stage files to commit".to_string(),
-            1 => format!("Commit 1 file to {branch}"),
-            n => format!("Commit {n} files to {branch}"),
+        let amend = draft.amend && self.can_amend();
+        let has_summary = !draft.summary.trim().is_empty();
+        // Amending can change just the message, so needs nothing staged.
+        let can_commit = idle && has_summary && (amend || staged > 0);
+        let commit_label = match (amend, staged) {
+            (true, 0) => "Amend last commit".to_string(),
+            (true, n) => format!(
+                "Amend last commit (+{n} file{})",
+                if n == 1 { "" } else { "s" }
+            ),
+            (false, 0) => "Stage files to commit".to_string(),
+            (false, 1) => format!("Commit 1 file to {branch}"),
+            (false, n) => format!("Commit {n} files to {branch}"),
         };
+        let amend_box = checkbox(amend)
+            .label(if self.has_commits && self.head_pushed {
+                "Amend last commit (already pushed)"
+            } else {
+                "Amend last commit"
+            })
+            .text_size(12)
+            .on_toggle_maybe((idle && self.can_amend()).then_some(Message::AmendToggled));
         let commit_box = column![
             text_input("Summary (required)", draft.summary)
                 .on_input(Message::CommitSummaryChanged)
@@ -895,6 +970,7 @@ impl LocalRepo {
                 .on_action(Message::CommitBodyAction)
                 .height(Length::Fixed(80.0))
                 .padding(8),
+            amend_box,
             button(text(commit_label).width(Fill).align_x(iced::Center))
                 .width(Fill)
                 .padding([8, 12])
@@ -907,12 +983,36 @@ impl LocalRepo {
             .width(Length::Fixed(340.0))
             .height(Fill);
 
-        let right: Element<'a, Message> = match (&self.selected_diff, &self.selected) {
+        let diff: Element<'a, Message> = match (&self.selected_diff, &self.selected) {
             (Some(diff), _) => diff.view(),
             (None, Some(_)) => text("No text changes to show.").into(),
             (None, None) => container(text("Select a file to see its changes.").size(14))
                 .center(Fill)
                 .into(),
+        };
+        let right: Element<'a, Message> = match &self.selected {
+            Some(path) => column![
+                row![
+                    text(path.as_str())
+                        .size(13)
+                        .style(text::secondary)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::None),
+                    button(text("Discard changes").size(12))
+                        .style(button::secondary)
+                        .padding([3, 8])
+                        .on_press_maybe(
+                            (idle && self.has_commits)
+                                .then(|| Message::Discard(vec![path.clone()]))
+                        ),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+                diff,
+            ]
+            .spacing(8)
+            .into(),
+            None => diff,
         };
 
         row![left, right].spacing(14).height(Fill).into()

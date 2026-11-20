@@ -1,10 +1,12 @@
 //! Branches and stashes: list, switch, create, rename, delete; stash
 //! uncommitted work per branch and bring it back later.
 
-use crate::{Error, FileDiff, Repository, Result, diff};
+use crate::{Error, FileChange, FileDiff, Repository, Result, change_paths, diff};
 
 /// Prefix of stash messages Mergewell creates, followed by the branch name.
 const STASH_PREFIX: &str = "mergewell: ";
+/// Marks the stash a discard saved as its backup.
+pub const DISCARD_PREFIX: &str = "mergewell discarded: ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchInfo {
@@ -56,6 +58,9 @@ pub struct StashEntry {
     pub message: String,
     /// `YYYY-MM-DD`.
     pub date: String,
+    /// A backup of changes thrown away with [`Repository::discard`], not
+    /// changes put aside to come back to.
+    pub discarded: bool,
 }
 
 impl Repository {
@@ -358,6 +363,104 @@ impl Repository {
         Ok(diff::parse_git_diff(&out))
     }
 
+    /// Throws away changes to these files (edits, staged changes, new
+    /// files). First saves them as a stash marked as a discard backup, so
+    /// [`Repository::undo_discard`] or the stash list can bring them back.
+    ///
+    /// The backup holds only these files: `git stash push -- <paths>` would
+    /// also record everything else that's staged, and restoring it would
+    /// then clash with those unrelated files.
+    pub fn discard(&self, changes: &[&FileChange]) -> Result<()> {
+        let paths = change_paths(changes);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        let label = match names.len() {
+            1..=3 => names.join(", "),
+            n => format!("{} and {} more", names[..2].join(", "), n - 2),
+        };
+        let message = format!("{DISCARD_PREFIX}{label}");
+
+        // 1. The backup: HEAD plus these files as they are on disk, in a
+        //    throwaway index, committed in the shape `git stash` uses
+        //    (working tree commit with HEAD and an index commit as parents).
+        let index = self.git_dir().join("mergewell-discard-index");
+        let tree = (|| {
+            self.git_with_index(&index, &["read-tree", "HEAD"])?;
+            let mut add = vec!["add", "-A", "--"];
+            add.extend(paths.iter().map(String::as_str));
+            self.git_with_index(&index, &add)?;
+            self.git_with_index(&index, &["write-tree"])
+        })();
+        let _ = std::fs::remove_file(&index);
+        let tree = tree?;
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        let head = head.trim();
+        let index_commit = self.git(&[
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            head,
+            "-m",
+            "index",
+        ])?;
+        let backup = self.git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            head,
+            "-p",
+            index_commit.trim(),
+            "-m",
+            &message,
+        ])?;
+        self.git(&["stash", "store", "-m", &message, backup.trim()])?;
+
+        // 2. Only now throw the changes away: files HEAD has go back to it,
+        //    the rest (new files) leave the index and the disk.
+        let mut ls = vec!["ls-tree", "-r", "-z", "--name-only", "HEAD", "--"];
+        ls.extend(paths.iter().map(String::as_str));
+        let in_head: Vec<String> = self
+            .git(&ls)?
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !in_head.is_empty() {
+            let mut restore = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+            restore.extend(in_head.iter().map(String::as_str));
+            self.git(&restore)?;
+        }
+        let new: Vec<&String> = paths.iter().filter(|p| !in_head.contains(p)).collect();
+        if !new.is_empty() {
+            let mut rm = vec!["rm", "--cached", "-q", "-f", "--ignore-unmatch", "--"];
+            rm.extend(new.iter().map(|p| p.as_str()));
+            self.git(&rm)?;
+            for path in new {
+                let file = self.workdir().join(path);
+                if file.is_file() || file.is_symlink() {
+                    std::fs::remove_file(&file)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings back the most recently discarded changes. Fails if there are
+    /// none, or if they'd clash with edits made since (the backup is kept).
+    pub fn undo_discard(&self) -> Result<()> {
+        let latest = self
+            .stashes()?
+            .into_iter()
+            .find(|s| s.discarded)
+            .ok_or_else(|| Error::GitCommand {
+                command: "undo discard".into(),
+                stderr: "there are no discarded changes to bring back".into(),
+            })?;
+        self.restore_stash(latest.index)
+    }
+
     pub fn drop_stash(&self, index: usize) -> Result<()> {
         self.git(&["stash", "drop", "--quiet", &format!("stash@{{{index}}}")])?;
         Ok(())
@@ -390,6 +493,16 @@ fn parse_stash_list(out: &str) -> Vec<StashEntry> {
                 .ok()?;
             let subject = f.next().unwrap_or_default();
             let date = f.next().unwrap_or_default().to_string();
+            // A discard backup: "mergewell discarded: a.rs, b.rs".
+            if let Some(files) = subject.split_once(DISCARD_PREFIX).map(|(_, f)| f) {
+                return Some(StashEntry {
+                    index,
+                    branch: None,
+                    message: format!("Discarded: {files}"),
+                    date,
+                    discarded: true,
+                });
+            }
             // "On main: mergewell: main" or "WIP on main: abc123 msg".
             let (branch, message) = match subject.split_once(": ") {
                 Some((head, rest)) => {
@@ -407,6 +520,7 @@ fn parse_stash_list(out: &str) -> Vec<StashEntry> {
                 .or(branch);
             Some(StashEntry {
                 index,
+                discarded: false,
                 branch,
                 message,
                 date,

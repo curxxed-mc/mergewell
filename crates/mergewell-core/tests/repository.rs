@@ -619,3 +619,133 @@ fn checks_out_pull_request_refs() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn discards_with_a_backup_and_brings_it_back() {
+    let t = TempRepo::new("discard");
+    t.write("keep.txt", "keep\n");
+    t.write("edit.txt", "v1\n");
+    t.git(&["add", "."]);
+    t.git(&["commit", "-q", "-m", "base"]);
+    let repo = Repository::discover(t.path()).unwrap();
+
+    // An edit, a staged edit, a new file, and one change to keep.
+    t.write("edit.txt", "v2\n");
+    t.write("keep.txt", "keep 2\n");
+    t.write("new.txt", "new\n");
+    t.git(&["add", "keep.txt"]);
+    let changes = repo.status().unwrap();
+    let edit = changes.iter().find(|c| c.path == "edit.txt").unwrap();
+    let new = changes.iter().find(|c| c.path == "new.txt").unwrap();
+    repo.discard(&[edit, new]).unwrap();
+
+    let left: Vec<_> = repo.status().unwrap().into_iter().map(|c| c.path).collect();
+    assert_eq!(left, ["keep.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("edit.txt")).unwrap(),
+        "v1\n"
+    );
+    assert!(!t.path().join("new.txt").exists());
+
+    // The backup is a stash marked as discarded, not an ordinary one.
+    let stashes = repo.stashes().unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert!(stashes[0].discarded);
+    assert_eq!(stashes[0].message, "Discarded: edit.txt, new.txt");
+    repo.stash_changes().unwrap();
+    assert!(!repo.stashes().unwrap()[0].discarded);
+    repo.restore_stash(0).unwrap();
+
+    // Undo finds the discard backup even with another stash on top.
+    repo.undo_discard().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("edit.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("new.txt")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(t.path().join("keep.txt")).unwrap(),
+        "keep 2\n"
+    );
+    assert!(repo.stashes().unwrap().is_empty());
+    assert!(repo.undo_discard().is_err());
+}
+
+#[test]
+fn amends_and_undoes_unpushed_commits_only() {
+    use mergewell_core::clone_repository;
+
+    let seed = TempRepo::new("amend-seed");
+    seed.write("a.txt", "a\n");
+    seed.git(&["add", "."]);
+    seed.git(&["commit", "-q", "-m", "first"]);
+    let base = std::env::temp_dir().join(format!("mergewell-test-amend-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    git_in(
+        &base,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &seed.path().to_string_lossy(),
+            "remote.git",
+        ],
+    );
+    let dest = base.join("work");
+    let repo = clone_repository(&base.join("remote.git").to_string_lossy(), &dest).unwrap();
+    for (k, v) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_in(&dest, &["config", k, v]);
+    }
+
+    // The cloned commit is on the remote: hands off. It's also the first.
+    assert!(repo.head_is_pushed());
+    assert!(repo.undo_last_commit().is_err());
+
+    // A local commit can be amended (message and contents) and undone.
+    std::fs::write(dest.join("b.txt"), "b\n").unwrap();
+    repo.stage_all().unwrap();
+    repo.commit("Add b", "").unwrap();
+    assert!(!repo.head_is_pushed());
+    std::fs::write(dest.join("c.txt"), "c\n").unwrap();
+    repo.stage_all().unwrap();
+    let sha = repo.amend("Add b and c", "Both files").unwrap();
+    assert_eq!(
+        repo.last_commit_message().unwrap(),
+        ("Add b and c".to_string(), "Both files".to_string())
+    );
+    let detail = repo.commit_detail(&sha).unwrap();
+    assert_eq!(detail.files.len(), 2);
+    assert_eq!(repo.upstream_status().unwrap().ahead, 1);
+
+    let (summary, body) = repo.undo_last_commit().unwrap();
+    assert_eq!(
+        (summary.as_str(), body.as_str()),
+        ("Add b and c", "Both files")
+    );
+    assert_eq!(repo.upstream_status().unwrap().ahead, 0);
+    // Its changes are back, staged.
+    let staged: Vec<_> = repo
+        .status()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.staged.is_some())
+        .map(|c| c.path)
+        .collect();
+    assert_eq!(staged, ["b.txt", "c.txt"]);
+
+    // Once pushed, a commit can't be undone.
+    repo.commit("Add b and c", "").unwrap();
+    repo.push().unwrap();
+    assert!(repo.head_is_pushed());
+    assert!(repo.undo_last_commit().is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -69,6 +69,10 @@ struct App {
     commit_body: text_editor::Content,
     /// The step in progress in the branch bar.
     branch_ui: BranchUi,
+    /// The next commit replaces the last one.
+    amend: bool,
+    /// What the status bar's Undo button takes back, if anything.
+    undo: Option<Undo>,
     /// Pull requests of the open repository.
     prs: PrPanel,
     /// Recently opened repos, kept between runs.
@@ -82,6 +86,13 @@ struct App {
     switching_repo: bool,
     notice: Option<String>,
     error: Option<String>,
+}
+
+/// The last action the status bar offers to take back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Undo {
+    Discard,
+    Commit,
 }
 
 // One instance for the whole app, so variant size differences don't matter.
@@ -199,6 +210,13 @@ enum Message {
     RepoMenu(RepoAction),
     ToggleMenu,
     CloseMenu,
+    /// Throws away changes to these files, keeping a backup.
+    Discard(Vec<String>),
+    DiscardAllStart,
+    AmendToggled(bool),
+    UndoCommit,
+    /// The status bar's Undo button.
+    Undo,
     ShowMyRepos,
     HideMyRepos,
     ReloadMyRepos,
@@ -234,6 +252,8 @@ impl App {
             commit_summary: String::new(),
             commit_body: text_editor::Content::new(),
             branch_ui: BranchUi::Idle,
+            amend: false,
+            undo: None,
             prs: PrPanel::default(),
             state: state::AppState::load(state::AppState::default_path()),
             my_repos: my_repos::MyRepos::default(),
@@ -497,6 +517,60 @@ impl App {
                 }
             }
             Message::ClearMessages => self.clear_messages(),
+            Message::Discard(paths) => {
+                self.branch_ui = BranchUi::Idle;
+                let n = paths.len();
+                let ok = self.with_local_repo(|repo, changes| {
+                    let picked: Vec<&mergewell_core::FileChange> =
+                        changes.iter().filter(|c| paths.contains(&c.path)).collect();
+                    repo.discard(&picked)
+                });
+                if ok {
+                    self.notice = Some(match paths.as_slice() {
+                        [one] => format!("Discarded changes to {one}."),
+                        _ => format!("Discarded {n} changes."),
+                    });
+                    self.undo = Some(Undo::Discard);
+                }
+            }
+            Message::DiscardAllStart => self.branch_ui = BranchUi::ConfirmDiscardAll,
+            Message::AmendToggled(on) => {
+                self.amend = on;
+                // Start from the last commit's message, unless one's typed.
+                if on
+                    && self.commit_summary.trim().is_empty()
+                    && let View::Local(local) = &self.view
+                    && let Ok((summary, body)) = Repository::discover(&local.workdir)
+                        .and_then(|repo| repo.last_commit_message())
+                {
+                    self.commit_summary = summary;
+                    self.commit_body = text_editor::Content::with_text(&body);
+                }
+            }
+            Message::UndoCommit => {
+                let mut message = None;
+                let ok = self.with_local_repo(|repo, _| {
+                    message = Some(repo.undo_last_commit()?);
+                    Ok(())
+                });
+                if ok && let Some((summary, body)) = message {
+                    self.notice = Some(format!(
+                        "Undid \"{summary}\". Its changes are staged and its message is back in the box."
+                    ));
+                    self.commit_summary = summary;
+                    self.commit_body = text_editor::Content::with_text(&body);
+                    self.amend = false;
+                }
+            }
+            Message::Undo => match self.undo.take() {
+                Some(Undo::Discard) => {
+                    if self.with_local_repo(|repo, _| repo.undo_discard()) {
+                        self.notice = Some("Brought the discarded changes back.".into());
+                    }
+                }
+                Some(Undo::Commit) => return self.update(Message::UndoCommit),
+                None => {}
+            },
             Message::ToggleMenu => self.menu_open = !self.menu_open,
             Message::CloseMenu => self.menu_open = false,
             Message::RepoMenu(action) => {
@@ -505,8 +579,27 @@ impl App {
                     RepoAction::NewBranch => Message::NewBranchStart,
                     RepoAction::RenameBranch => Message::RenameBranchStart,
                     RepoAction::DeleteBranch => Message::DeleteBranchStart,
+                    RepoAction::UndoCommit => Message::UndoCommit,
                     RepoAction::Refresh => Message::Refresh,
                     RepoAction::OpenOnWeb(url) => Message::OpenWeb(url),
+                    RepoAction::OpenFolder | RepoAction::OpenTerminal => {
+                        let View::Local(local) = &self.view else {
+                            return Task::none();
+                        };
+                        let result = if action == RepoAction::OpenFolder {
+                            std::process::Command::new("xdg-open")
+                                .arg(&local.workdir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(|e| format!("Couldn't open the folder: {e}"))
+                        } else {
+                            open_terminal(&local.workdir)
+                        };
+                        if let Err(e) = result {
+                            self.error = Some(e);
+                        }
+                        return Task::none();
+                    }
                 });
             }
             Message::Refresh => self.reload(),
@@ -563,17 +656,27 @@ impl App {
                     return Task::none();
                 };
                 let summary = self.commit_summary.trim().to_string();
-                if summary.is_empty() || local.staged_count() == 0 {
+                let amend = self.amend && local.can_amend();
+                if summary.is_empty() || (!amend && local.staged_count() == 0) {
                     return Task::none();
                 }
                 let body = self.commit_body.text();
                 let workdir = local.workdir.clone();
-                self.busy = Some("Committing…");
+                self.busy = Some(if amend {
+                    "Amending…"
+                } else {
+                    "Committing…"
+                });
                 self.clear_messages();
                 return Task::perform(
                     in_background(move || {
                         let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
-                        repo.commit(&summary, &body).map_err(|e| e.to_string())
+                        if amend {
+                            repo.amend(&summary, &body)
+                        } else {
+                            repo.commit(&summary, &body)
+                        }
+                        .map_err(|e| e.to_string())
                     }),
                     Message::Committed,
                 );
@@ -583,12 +686,15 @@ impl App {
                 match result {
                     Ok(sha) => {
                         self.notice = Some(format!(
-                            "Committed {}: {}",
+                            "{} {}: {}",
+                            if self.amend { "Amended" } else { "Committed" },
                             sha.get(..7).unwrap_or(&sha),
                             self.commit_summary.trim()
                         ));
                         self.commit_summary.clear();
                         self.commit_body = text_editor::Content::new();
+                        self.amend = false;
+                        self.undo = Some(Undo::Commit);
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -1186,6 +1292,7 @@ impl App {
     fn clear_messages(&mut self) {
         self.notice = None;
         self.error = None;
+        self.undo = None;
     }
 
     /// Which forge and repo a URL points at: well-known hosts, plus hosts
@@ -1332,6 +1439,14 @@ impl App {
             } else if let Some(notice) = &self.notice {
                 bar = bar.push(text(notice).size(13).style(text::success));
             }
+        }
+        if let (None, Some(_)) = (self.busy, self.undo) {
+            bar = bar.push(
+                button(text("Undo").size(12))
+                    .style(button::secondary)
+                    .padding([2, 10])
+                    .on_press(Message::Undo),
+            );
         }
         let dismiss = (self.busy.is_none() && (self.error.is_some() || self.notice.is_some()))
             .then(|| {
@@ -1804,6 +1919,7 @@ impl App {
                             body: &self.commit_body,
                             branch_ui: &self.branch_ui,
                             prs: &self.prs,
+                            amend: self.amend,
                         },
                     ),
                     View::Remote(repo) => repo.view(idle, &self.prs),
@@ -1922,6 +2038,35 @@ fn modal<'a>(base: Element<'a, Message>, card: Element<'a, Message>) -> Element<
         )
     ]
     .into()
+}
+
+/// Opens a terminal in `dir`: `$TERMINAL` if set, else the first common
+/// one installed. Terminals start in their working directory.
+fn open_terminal(dir: &Path) -> Result<(), String> {
+    let mut candidates: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
+    candidates.extend(
+        [
+            "konsole",
+            "gnome-terminal",
+            "kgx",
+            "xfce4-terminal",
+            "ptyxis",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "foot",
+            "xterm",
+        ]
+        .map(String::from),
+    );
+    for term in candidates {
+        match std::process::Command::new(&term).current_dir(dir).spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Couldn't open {term}: {e}")),
+        }
+    }
+    Err("No terminal found. Set $TERMINAL to the one you use.".into())
 }
 
 /// Whether launcher input is a repository URL rather than a folder.
