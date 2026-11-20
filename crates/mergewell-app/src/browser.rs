@@ -1,7 +1,7 @@
 //! The Files and Commits views, shared by repos on disk and repos browsed
 //! on a forge. Where the data comes from is up to the caller.
 
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{Space, button, column, container, row, rule, scrollable, text};
 use iced::{Element, Fill, Font, Length};
 use mergewell_forge::{CommitSummary, EntryKind, FileContent, LanguageShare, Tree};
 
@@ -96,10 +96,6 @@ impl Browser {
         self.commits.first().map(|c| c.summary.clone())
     }
 
-    pub fn tree(&self) -> &Tree {
-        &self.tree
-    }
-
     pub fn open_dir(&mut self, dir: String) {
         self.dir = dir;
         self.file = None;
@@ -173,12 +169,14 @@ impl Browser {
             .align_y(iced::Center)
             .into()
         }))
-        .spacing(16)
+        .spacing(12)
         .wrap();
-        column![bar, legend].spacing(6).into()
+        column![bar, legend].spacing(8).into()
     }
 
-    pub fn files_view(&self) -> Element<'_, Message> {
+    /// The file list (or an open file). At the top level, an About column
+    /// on the right shows `description` and the language breakdown.
+    pub fn files_view<'a>(&'a self, description: Option<&'a str>) -> Element<'a, Message> {
         let crumbs = breadcrumbs(&self.dir, self.file.as_ref().map(|(p, _)| p.as_str()));
 
         if let Some((_, file)) = &self.file {
@@ -271,7 +269,34 @@ impl Browser {
                     .width(Fill),
             );
         }
-        scrollable(col).height(Fill).into()
+        let list: Element<'a, Message> = scrollable(col).height(Fill).width(Fill).into();
+        match self.about_view(description) {
+            Some(about) if self.dir.is_empty() => row![list, about].spacing(20).into(),
+            _ => list,
+        }
+    }
+
+    /// Description, languages and size, beside the top-level file list.
+    fn about_view<'a>(&'a self, description: Option<&'a str>) -> Option<Element<'a, Message>> {
+        if description.is_none() && self.languages.is_empty() {
+            return None;
+        }
+        let mut col = column![text("About").size(15).font(bold())].spacing(10);
+        if let Some(desc) = description {
+            col = col.push(text(desc).size(13));
+        }
+        col = col.push(self.languages_view());
+        col = col.push(
+            text(format!("{} files", self.tree.len()))
+                .size(12)
+                .style(text::secondary),
+        );
+        Some(
+            scrollable(col)
+                .width(Length::Fixed(240.0))
+                .height(Fill)
+                .into(),
+        )
     }
 
     pub fn commits_view(&self) -> Element<'_, Message> {
@@ -311,21 +336,50 @@ impl Browser {
     }
 }
 
-/// A Files / Commits (/ Changes) tab button.
+/// A flat tab: plain text, with the active one coloured and underlined.
 pub fn tab_button<'a>(
     label: impl text::IntoFragment<'a>,
     tab: Tab,
     active: Tab,
 ) -> Element<'a, Message> {
-    button(text(label))
-        .style(if tab == active {
-            button::primary
-        } else {
-            button::secondary
+    let is_active = tab == active;
+    let label = button(text(label).size(14))
+        .style(move |theme: &iced::Theme, status| {
+            let mut style = button::text(theme, status);
+            if is_active {
+                style.text_color = theme.palette().primary;
+            }
+            style
         })
         .on_press(Message::TabSelected(tab))
-        .padding([6, 14])
-        .into()
+        .padding([4, 10]);
+    let underline = container(column![])
+        .height(2)
+        .width(Fill)
+        .style(move |theme: &iced::Theme| container::Style {
+            background: is_active.then(|| theme.palette().primary.into()),
+            ..container::Style::default()
+        });
+    column![label, underline].width(Length::Shrink).into()
+}
+
+/// The tabs on the left and a short muted summary on the right, over a
+/// thin line.
+pub fn tab_strip<'a>(tabs: Vec<Element<'a, Message>>, meta: String) -> Element<'a, Message> {
+    column![
+        row![
+            row(tabs).spacing(2),
+            Space::new().width(Fill),
+            text(meta)
+                .size(12)
+                .style(text::secondary)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(12)
+        .align_y(iced::Center),
+        rule::horizontal(1),
+    ]
+    .into()
 }
 
 fn entry_button<'a>(

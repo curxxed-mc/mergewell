@@ -4,8 +4,8 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
-    Tree, TreeEntry, strip_draft_prefix,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
+    RepoInfo, Tree, TreeEntry, strip_draft_prefix,
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};

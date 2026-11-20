@@ -34,14 +34,11 @@ pub fn load(accounts: Vec<Account>) -> Vec<RepoGroup> {
         .into_iter()
         .map(|a| {
             let label = format!("@{} on {}", a.username, a.host);
-            let repos = a
-                .token()
-                .map_err(|e| e.to_string())
-                .and_then(|token| {
-                    ForgeClient::new(a.kind, &a.host, Some(token))
-                        .my_repositories()
-                        .map_err(|e| e.to_string())
-                });
+            let repos = a.token().map_err(|e| e.to_string()).and_then(|token| {
+                ForgeClient::new(a.kind, &a.host, Some(token))
+                    .my_repositories()
+                    .map_err(|e| e.to_string())
+            });
             RepoGroup { label, repos }
         })
         .collect()
@@ -88,13 +85,9 @@ impl MyRepos {
                     .into()
             }
             Some(groups) => scrollable(
-                column(
-                    groups
-                        .iter()
-                        .map(|g| self.group_view(g, idle, clone_dir)),
-                )
-                .spacing(18)
-                .padding([0, 12]),
+                column(groups.iter().map(|g| self.group_view(g, idle, clone_dir)))
+                    .spacing(18)
+                    .padding([0, 12]),
             )
             .height(Fill)
             .into(),
@@ -122,10 +115,7 @@ impl MyRepos {
             }
             Ok(repos) => repos,
         };
-        let shown: Vec<&AccountRepo> = repos
-            .iter()
-            .filter(|r| matches(r, &self.filter))
-            .collect();
+        let shown: Vec<&AccountRepo> = repos.iter().filter(|r| matches(r, &self.filter)).collect();
         let count = if shown.len() == repos.len() {
             format!("{}", repos.len())
         } else {

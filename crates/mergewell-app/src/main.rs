@@ -20,7 +20,7 @@ use mergewell_core::{PullOutcome, Repository};
 use mergewell_forge::{Account, AccountStore, FileContent, ForgeClient, GitHubBrowser, RepoRef};
 
 use browser::{Browser, Tab};
-use local::{BranchOption, BranchUi, CommitDraft, LocalRepo};
+use local::{BranchOption, BranchUi, CommitDraft, LocalRepo, RepoAction};
 use mergewell_core::SwitchMode;
 use prs::{NewPrForm, Noun, PrAction, PrPanel};
 use remote::{BranchContent, RemoteRepo};
@@ -46,9 +46,11 @@ fn main() -> iced::Result {
 const DEFAULT_CLONE_DIR: &str = "~/Mergewell";
 
 struct App {
+    /// The launcher's input: a repository URL or a folder on disk.
     url_input: String,
     clone_dir: String,
-    path_input: String,
+    /// The launcher is open over the current repo.
+    launcher_open: bool,
     view: View,
     github: GitHubBrowser,
     accounts: AccountStore,
@@ -86,9 +88,7 @@ enum View {
 enum Message {
     UrlChanged(String),
     CloneDirChanged(String),
-    PathChanged(String),
 
-    Browse,
     Browsed(Result<Box<RemoteRepo>, String>),
     BranchSelected(String),
     BranchSearch(String),
@@ -109,7 +109,6 @@ enum Message {
     CloneUrl(String),
     Cloned(Result<PathBuf, String>),
 
-    Open,
     Refresh,
     Fetch,
     Pull,
@@ -173,6 +172,13 @@ enum Message {
     RemoveAccountCancel,
     OpenRecent(PathBuf),
     ClearRecent,
+    ShowLauncher,
+    HideLauncher,
+    /// Enter or the launcher's main button: browse a URL, open a folder.
+    Go,
+    Escape,
+    ClearMessages,
+    RepoMenu(RepoAction),
     ShowMyRepos,
     HideMyRepos,
     ReloadMyRepos,
@@ -197,7 +203,7 @@ impl App {
         let mut app = Self {
             url_input: String::new(),
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
-            path_input: String::new(),
+            launcher_open: false,
             view: View::Empty,
             github: github_client(&accounts),
             accounts,
@@ -240,9 +246,7 @@ impl App {
         match message {
             Message::UrlChanged(v) => self.url_input = v,
             Message::CloneDirChanged(v) => self.clone_dir = v,
-            Message::PathChanged(v) => self.path_input = v,
 
-            Message::Browse => return self.start_browse(),
             Message::Browsed(result) => {
                 self.busy = None;
                 self.switching_repo = false;
@@ -250,6 +254,8 @@ impl App {
                     Ok(repo) => {
                         self.prs = PrPanel::default();
                         self.view = View::Remote(repo);
+                        self.launcher_open = false;
+                        self.url_input.clear();
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -438,7 +444,41 @@ impl App {
                 }
             }
 
-            Message::Open => self.open(PathBuf::from(expand_home(&self.path_input)), true),
+            Message::Go => {
+                let input = self.url_input.trim().to_string();
+                if input.is_empty() {
+                    return Task::none();
+                }
+                if is_url(&input) {
+                    return self.start_browse();
+                }
+                self.clear_messages();
+                self.open(PathBuf::from(expand_home(&input)), true);
+            }
+            Message::ShowLauncher => {
+                self.launcher_open = true;
+                return iced::widget::operation::focus(LAUNCHER_INPUT);
+            }
+            Message::HideLauncher => self.launcher_open = false,
+            Message::Escape => {
+                if self.launcher_open {
+                    self.launcher_open = false;
+                } else if self.my_repos.visible {
+                    self.my_repos.visible = false;
+                } else if self.accounts_ui.is_some() {
+                    self.accounts_ui = None;
+                }
+            }
+            Message::ClearMessages => self.clear_messages(),
+            Message::RepoMenu(action) => {
+                return self.update(match action {
+                    RepoAction::NewBranch => Message::NewBranchStart,
+                    RepoAction::RenameBranch => Message::RenameBranchStart,
+                    RepoAction::DeleteBranch => Message::DeleteBranchStart,
+                    RepoAction::Refresh => Message::Refresh,
+                    RepoAction::OpenOnWeb(url) => Message::OpenWeb(url),
+                });
+            }
             Message::Refresh => self.reload(),
             Message::Fetch => {
                 return self.run_local("Fetching…", |repo| {
@@ -596,6 +636,7 @@ impl App {
             }
             Message::ShowAccounts => {
                 self.my_repos.visible = false;
+                self.launcher_open = false;
                 self.accounts_ui = Some(AccountsUi {
                     gh_available: mergewell_forge::github::gh_cli_token().is_some(),
                     ..AccountsUi::default()
@@ -666,6 +707,7 @@ impl App {
             Message::ClearRecent => self.state.clear_recent(),
             Message::ShowMyRepos => {
                 self.accounts_ui = None;
+                self.launcher_open = false;
                 self.my_repos.visible = true;
                 if self.my_repos.groups.is_none() {
                     return self.load_my_repos();
@@ -1129,22 +1171,47 @@ impl App {
         )
     }
 
-    /// Hints plus recently opened repos.
-    fn empty_view(&self) -> Element<'_, Message> {
+    /// Open a repository: one box for a URL or a folder, where clones go,
+    /// recently opened repos and your accounts' repos. Shown on the start
+    /// screen, and over an open repo from the repo name in the top bar.
+    fn launcher_view(&self, idle: bool) -> Element<'_, Message> {
+        let input = self.url_input.trim();
+        let url = !input.is_empty() && is_url(input);
+        let go_label = if url { "Browse" } else { "Open" };
+
         let mut col = column![
-            text("Paste a repository URL and press Browse to look around without downloading it.")
-                .size(16),
-            text("Clone puts a copy on your drive so you can pull, edit and commit.").size(14),
-        ]
-        .spacing(6)
-        .align_x(iced::Center)
-        .max_width(640);
-        if !self.accounts.accounts().is_empty() {
-            col = col.push(iced::widget::Space::new().height(8)).push(
-                button("Show your repositories")
-                    .on_press(Message::ShowMyRepos)
+            text("Open a repository").size(20).font(bold()),
+            row![
+                text_input("Repository URL or folder on disk", &self.url_input)
+                    .id(LAUNCHER_INPUT)
+                    .on_input(Message::UrlChanged)
+                    .on_submit_maybe((idle && !input.is_empty()).then_some(Message::Go))
+                    .padding(8),
+                button(go_label)
+                    .on_press_maybe((idle && !input.is_empty()).then_some(Message::Go))
                     .padding([8, 16]),
-            );
+                button("Clone")
+                    .style(button::secondary)
+                    .on_press_maybe((idle && url).then_some(Message::Clone))
+                    .padding([8, 16]),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            row![
+                text("Clones go into").size(13).style(text::secondary),
+                text_input(DEFAULT_CLONE_DIR, &self.clone_dir)
+                    .on_input(Message::CloneDirChanged)
+                    .size(13)
+                    .padding([4, 8])
+                    .width(Length::Fixed(220.0)),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+        ]
+        .spacing(12);
+
+        if let Some(error) = &self.error {
+            col = col.push(text(error).size(13).style(text::danger));
         }
 
         let recent: Vec<&PathBuf> = self.state.existing_recent().collect();
@@ -1170,27 +1237,70 @@ impl App {
                 .into()
             }))
             .spacing(2);
-            col = col.push(iced::widget::Space::new().height(20)).push(
-                container(
-                    column![
-                        row![
-                            text("Recent").size(15).font(bold()).width(Fill),
-                            button(text("Clear").size(12))
-                                .style(button::secondary)
-                                .padding([3, 8])
-                                .on_press(Message::ClearRecent),
-                        ]
-                        .align_y(iced::Center),
-                        list,
+            col = col.push(
+                column![
+                    row![
+                        text("Recent").size(15).font(bold()).width(Fill),
+                        button(text("Clear").size(12))
+                            .style(button::text)
+                            .padding([3, 8])
+                            .on_press(Message::ClearRecent),
                     ]
-                    .spacing(8),
-                )
-                .padding(12)
-                .width(Fill)
-                .style(container::rounded_box),
+                    .align_y(iced::Center),
+                    list,
+                ]
+                .spacing(6),
             );
         }
-        container(col).center(Fill).into()
+
+        if !self.accounts.accounts().is_empty() {
+            col = col.push(
+                button("Your repositories…")
+                    .style(button::secondary)
+                    .on_press(Message::ShowMyRepos)
+                    .padding([8, 16]),
+            );
+        }
+
+        container(col)
+            .padding(20)
+            .max_width(680)
+            .style(container::rounded_box)
+            .into()
+    }
+
+    /// The bar at the bottom: what's running, the last result or error.
+    fn status_bar(&self) -> Element<'_, Message> {
+        let mut bar = row![].spacing(12).align_y(iced::Center);
+        match (self.busy, &self.error, &self.notice) {
+            (Some(label), _, _) => bar = bar.push(text(label).size(13).style(text::primary)),
+            (None, None, None) => {
+                bar = bar.push(text("Ready").size(13).style(text::secondary));
+            }
+            _ => {}
+        }
+        if self.busy.is_none() {
+            if let Some(error) = &self.error {
+                bar = bar.push(text(error).size(13).style(text::danger));
+            } else if let Some(notice) = &self.notice {
+                bar = bar.push(text(notice).size(13).style(text::success));
+            }
+        }
+        let dismiss = (self.busy.is_none() && (self.error.is_some() || self.notice.is_some()))
+            .then(|| {
+                button(text("✕").size(12))
+                    .style(button::text)
+                    .padding([2, 8])
+                    .on_press(Message::ClearMessages)
+            });
+        container(row![bar.width(Fill)].push(dismiss).align_y(iced::Center))
+            .padding([4, 16])
+            .width(Fill)
+            .style(|theme: &iced::Theme| container::Style {
+                background: Some(theme.extended_palette().background.weak.color.into()),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     /// The forge client and repo behind the open repository's PRs.
@@ -1502,8 +1612,9 @@ impl App {
                     self.commit_summary.clear();
                     self.commit_body = text_editor::Content::new();
                 }
-                self.path_input = repo.workdir.display().to_string();
                 self.state.remember(&repo.workdir);
+                self.launcher_open = false;
+                self.url_input.clear();
                 self.view = View::Local(repo);
                 self.clear_messages();
             }
@@ -1537,111 +1648,160 @@ impl App {
         } else {
             iced::Subscription::none()
         };
-        iced::Subscription::batch([watcher, renewal])
+        let keys = iced::keyboard::listen().filter_map(|event| match event {
+            iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            } => Some(Message::Escape),
+            _ => None,
+        });
+        iced::Subscription::batch([watcher, renewal, keys])
     }
 
     fn view(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
-        let has_url = !self.url_input.trim().is_empty();
 
-        let url_bar = row![
-            text_input(
-                "Repository URL, e.g. github.com/owner/repo",
-                &self.url_input
-            )
-            .on_input(Message::UrlChanged)
-            .on_submit_maybe((idle && has_url).then_some(Message::Browse))
-            .padding(8),
-            button("Browse")
-                .on_press_maybe((idle && has_url).then_some(Message::Browse))
-                .padding([8, 16]),
-            button("Clone")
-                .style(button::secondary)
-                .on_press_maybe((idle && has_url).then_some(Message::Clone))
-                .padding([8, 16]),
-            text("into").size(14),
-            text_input("Folder", &self.clone_dir)
-                .on_input(Message::CloneDirChanged)
-                .padding(8)
-                .width(Length::Fixed(160.0)),
-            button("Your repos")
-                .style(button::secondary)
-                .on_press_maybe(
-                    (!self.accounts.accounts().is_empty()).then_some(Message::ShowMyRepos)
-                )
-                .padding([8, 16]),
-            button(text(match self.accounts.accounts().len() {
+        let accounts = button(
+            text(match self.accounts.accounts().len() {
                 0 => "Sign in".to_string(),
                 n => format!("Accounts ({n})"),
-            }))
-            .style(button::secondary)
-            .on_press(Message::ShowAccounts)
-            .padding([8, 16]),
+            })
+            .size(14),
+        )
+        .style(button::text)
+        .on_press(Message::ShowAccounts)
+        .padding([6, 10]);
+
+        let top: Element<'_, Message> = match &self.view {
+            View::Local(repo) => row![
+                repo_switcher(repo.name()),
+                repo.toolbar(idle, &self.branch_ui),
+                accounts
+            ]
+            .spacing(8)
+            .align_y(iced::Center)
+            .into(),
+            View::Remote(repo) => row![repo_switcher(repo.title()), repo.toolbar(idle), accounts]
+                .spacing(8)
+                .align_y(iced::Center)
+                .into(),
+            View::Empty => row![
+                text("Mergewell").size(18).font(bold()).width(Fill),
+                accounts
+            ]
+            .align_y(iced::Center)
+            .into(),
+        };
+        let top = container(top).padding([8, 16]).width(Fill);
+
+        let body: Element<'_, Message> =
+            if let (Some(label), true) = (self.busy, self.switching_repo) {
+                // While another repo loads, its label replaces the old repo.
+                container(text(label).size(18).style(text::primary))
+                    .center(Fill)
+                    .into()
+            } else if let Some(ui) = &self.accounts_ui {
+                ui.view(self.accounts.accounts())
+            } else if self.my_repos.visible {
+                let clone_dir = PathBuf::from(expand_home(&self.clone_dir));
+                self.my_repos.view(idle, &clone_dir)
+            } else {
+                match &self.view {
+                    View::Local(repo) => repo.view(
+                        idle,
+                        CommitDraft {
+                            summary: &self.commit_summary,
+                            body: &self.commit_body,
+                            branch_ui: &self.branch_ui,
+                            prs: &self.prs,
+                        },
+                    ),
+                    View::Remote(repo) => repo.view(idle, &self.prs),
+                    View::Empty => container(self.launcher_view(idle)).center(Fill).into(),
+                }
+            };
+
+        let page: Element<'_, Message> = column![
+            top,
+            iced::widget::rule::horizontal(1),
+            container(body).padding([12, 16]).height(Fill),
+            self.status_bar(),
         ]
-        .spacing(8)
-        .align_y(iced::Center);
+        .into();
 
-        let open_bar = row![
-            text_input("…or open a repository already on disk", &self.path_input)
-                .on_input(Message::PathChanged)
-                .on_submit(Message::Open)
-                .padding(8),
-            button("Open")
-                .style(button::secondary)
-                .on_press(Message::Open)
-                .padding([8, 16]),
-            button("Refresh")
-                .style(button::secondary)
-                .on_press_maybe(matches!(self.view, View::Local(_)).then_some(Message::Refresh))
-                .padding([8, 16]),
-        ]
-        .spacing(8);
-
-        let mut content = column![url_bar, open_bar].spacing(10).padding(16);
-
-        // While another repo loads, its label replaces the old repo below.
-        if let Some(label) = self.busy
-            && !self.switching_repo
-        {
-            content = content.push(text(label).style(text::primary));
+        if self.launcher_open && !matches!(self.view, View::Empty) {
+            modal(page, self.launcher_view(idle))
+        } else {
+            page
         }
-        if let Some(notice) = &self.notice {
-            content = content.push(text(notice).style(text::success));
-        }
-        if let Some(error) = &self.error {
-            content = content.push(text(error).style(text::danger));
-        }
-
-        if let Some(ui) = &self.accounts_ui {
-            return content.push(ui.view(self.accounts.accounts())).into();
-        }
-        if self.my_repos.visible {
-            let clone_dir = PathBuf::from(expand_home(&self.clone_dir));
-            return content.push(self.my_repos.view(idle, &clone_dir)).into();
-        }
-
-        if let (Some(label), true) = (self.busy, self.switching_repo) {
-            return content
-                .push(container(text(label).size(18).style(text::primary)).center(Fill))
-                .into();
-        }
-
-        content = content.push(match &self.view {
-            View::Local(repo) => repo.view(
-                idle,
-                CommitDraft {
-                    summary: &self.commit_summary,
-                    body: &self.commit_body,
-                    branch_ui: &self.branch_ui,
-                    prs: &self.prs,
-                },
-            ),
-            View::Remote(repo) => repo.view(idle, &self.prs),
-            View::Empty => self.empty_view(),
-        });
-
-        content.into()
     }
+}
+
+/// The id of the launcher's input, to focus it when the launcher opens.
+const LAUNCHER_INPUT: &str = "launcher-input";
+
+/// The open repo's name at the top left; opens the launcher.
+fn repo_switcher<'a>(name: String) -> Element<'a, Message> {
+    button(
+        row![
+            text(name)
+                .size(16)
+                .font(bold())
+                .wrapping(text::Wrapping::None),
+            text("▾").size(12).style(text::secondary),
+        ]
+        .spacing(6)
+        .align_y(iced::Center),
+    )
+    .style(button::text)
+    .padding([6, 8])
+    .on_press(Message::ShowLauncher)
+    .into()
+}
+
+/// A "⋯" menu of actions; empty means nothing to offer, so it's disabled.
+pub(crate) fn more_menu<'a, T>(
+    actions: Vec<T>,
+    on_select: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+{
+    iced::widget::pick_list(actions, None::<T>, on_select)
+        .placeholder("⋯")
+        .text_size(14)
+        .padding([6, 10])
+        .width(Length::Fixed(56.0))
+        .into()
+}
+
+/// `card` centred over `base`, which is dimmed; clicking outside closes it.
+fn modal<'a>(base: Element<'a, Message>, card: Element<'a, Message>) -> Element<'a, Message> {
+    use iced::widget::{center, mouse_area, opaque, stack};
+    stack![
+        base,
+        opaque(
+            mouse_area(center(opaque(card)).style(|_| {
+                container::Style {
+                    background: Some(
+                        iced::Color {
+                            a: 0.6,
+                            ..iced::Color::BLACK
+                        }
+                        .into(),
+                    ),
+                    ..container::Style::default()
+                }
+            }))
+            .on_press(Message::HideLauncher)
+        )
+    ]
+    .into()
+}
+
+/// Whether launcher input is a repository URL rather than a folder.
+fn is_url(input: &str) -> bool {
+    looks_like_url(&expand_home(input))
 }
 
 pub(crate) fn bold() -> Font {

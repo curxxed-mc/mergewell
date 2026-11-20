@@ -15,12 +15,34 @@ use mergewell_core::{
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
 
-use crate::browser::{Browser, Tab, tab_button};
+use crate::Message;
+use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
 use crate::prs::{LocalContext, PrPanel};
-use crate::{Message, bold};
 
 const LOG_LIMIT: usize = 50;
+
+/// Less common actions on a repo on disk, in the top bar's ⋯ menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoAction {
+    NewBranch,
+    RenameBranch,
+    DeleteBranch,
+    Refresh,
+    OpenOnWeb(String),
+}
+
+impl std::fmt::Display for RepoAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NewBranch => "New branch…",
+            Self::RenameBranch => "Rename branch…",
+            Self::DeleteBranch => "Delete branch…",
+            Self::Refresh => "Refresh",
+            Self::OpenOnWeb(_) => "Open on web",
+        })
+    }
+}
 
 pub struct LocalRepo {
     pub workdir: PathBuf,
@@ -286,32 +308,17 @@ impl LocalRepo {
         }
     }
 
-    pub fn view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
-        let name = self
-            .workdir
+    /// The folder name, shown in the top bar.
+    pub fn name(&self) -> String {
+        self.workdir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.workdir.display().to_string());
+            .unwrap_or_else(|| self.workdir.display().to_string())
+    }
 
-        let mut meta = Vec::new();
-        if let Some(f) = &self.forge {
-            meta.push(format!("{} · {}", f.kind, f.full_name()));
-        } else if let Some(url) = &self.remote_url {
-            meta.push(format!("Remote: {url}"));
-        } else {
-            meta.push("No remote".into());
-        }
-        meta.push(format!("on disk at {}", self.workdir.display()));
-
-        let branch = self.branch.as_deref().unwrap_or("detached HEAD");
-        let branch_line = match &self.upstream {
-            Some(up) => format!(
-                "Branch: {branch}  ·  ↑{} ahead  ↓{} behind {}",
-                up.ahead, up.behind, up.upstream
-            ),
-            None => format!("Branch: {branch}  ·  no upstream"),
-        };
-
+    /// Top-bar controls: branch picker, Fetch / Pull / Push, and a menu of
+    /// less common actions.
+    pub fn toolbar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
         let pull_label = match &self.upstream {
             Some(up) if up.behind > 0 => format!("Pull ↓{}", up.behind),
             _ => "Pull".to_string(),
@@ -325,66 +332,102 @@ impl LocalRepo {
                 self.has_commits && self.branch.is_some() && self.remote_url.is_some(),
             ),
         };
+        let behind = self.upstream.as_ref().is_some_and(|u| u.behind > 0);
+        let selected = self.selected_option(self.branch_combo.options());
 
-        let header = row![
-            column![
-                text(name).size(24).font(bold()),
-                text(meta.join("  ·  ")).size(13),
-                text(branch_line).size(14),
-            ]
-            .spacing(4)
-            .width(Fill),
-            button("Open on web")
+        let free = idle && *ui == BranchUi::Idle;
+        let mut actions = Vec::new();
+        if free && self.has_commits {
+            actions.push(RepoAction::NewBranch);
+        }
+        if free && self.branch.is_some() {
+            actions.push(RepoAction::RenameBranch);
+            actions.push(RepoAction::DeleteBranch);
+        }
+        if idle {
+            actions.push(RepoAction::Refresh);
+        }
+        if let Some(f) = &self.forge {
+            actions.push(RepoAction::OpenOnWeb(f.web_url()));
+        }
+
+        row![
+            combo_box(
+                &self.branch_combo,
+                "Search branches…",
+                selected.as_ref(),
+                Message::BranchPicked
+            )
+            .padding([5, 10])
+            .width(Length::Fixed(240.0)),
+            Space::new().width(Fill),
+            button(text("Fetch").size(14))
                 .style(button::secondary)
-                .on_press_maybe(self.forge.as_ref().map(|f| Message::OpenWeb(f.web_url())))
-                .padding([8, 16]),
-            button("Fetch")
                 .on_press_maybe((idle && self.remote_url.is_some()).then_some(Message::Fetch))
-                .padding([8, 16]),
-            button(text(pull_label))
+                .padding([6, 12]),
+            button(text(pull_label).size(14))
+                .style(if behind {
+                    button::primary
+                } else {
+                    button::secondary
+                })
                 .on_press_maybe((idle && self.upstream.is_some()).then_some(Message::Pull))
-                .padding([8, 16]),
-            button(text(push_label))
+                .padding([6, 12]),
+            button(text(push_label).size(14))
+                .style(if can_push {
+                    button::primary
+                } else {
+                    button::secondary
+                })
                 .on_press_maybe((idle && can_push).then_some(Message::Push))
-                .padding([8, 16]),
+                .padding([6, 12]),
+            crate::more_menu(actions, Message::RepoMenu),
         ]
         .spacing(8)
-        .align_y(iced::Center);
+        .align_y(iced::Center)
+        .into()
+    }
 
+    pub fn view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
         let changes_label = format!("Changes ({})", self.changes.len());
-        let mut tabs = row![
+        let mut tabs = vec![
+            tab_button(changes_label, Tab::Changes, self.tab),
             tab_button("Files", Tab::Files, self.tab),
             tab_button("Commits", Tab::Commits, self.tab),
-            tab_button(changes_label, Tab::Changes, self.tab),
-        ]
-        .spacing(8)
-        .align_y(iced::Center);
+        ];
         if let Some(forge) = &self.forge {
-            tabs = tabs.push(tab_button(
+            tabs.push(tab_button(
                 crate::prs::Noun::from_kind(forge.kind).plural_title(),
                 Tab::PullRequests,
                 self.tab,
             ));
         }
         if !self.stashes.is_empty() || self.tab == Tab::Stashes {
-            tabs = tabs.push(tab_button(
+            tabs.push(tab_button(
                 format!("Stashes ({})", self.stashes.len()),
                 Tab::Stashes,
                 self.tab,
             ));
         }
-        let tabs = row![
-            tabs,
-            Space::new().width(Fill),
-            text(format!("{} files", self.browser.tree().len()))
-                .size(12)
-                .style(text::secondary),
-        ]
-        .spacing(8)
-        .align_y(iced::Center);
+        let place = match (&self.forge, &self.remote_url) {
+            (Some(f), _) => format!("{} · {}", f.kind, f.full_name()),
+            (None, Some(url)) => url.clone(),
+            (None, None) => "no remote".into(),
+        };
+        let meta = match &self.upstream {
+            Some(up) if up.ahead > 0 || up.behind > 0 => {
+                format!(
+                    "{place}  ·  ↑{} ↓{} vs {}",
+                    up.ahead, up.behind, up.upstream
+                )
+            }
+            Some(up) => format!("{place}  ·  up to date with {}", up.upstream),
+            None => format!("{place}  ·  not published"),
+        };
+        let tabs = tab_strip(tabs, meta);
 
         let body = match self.tab {
-            Tab::Files => self.browser.files_view(),
+            Tab::Files => self.browser.files_view(None),
             Tab::Commits => self.browser.commits_view(),
             Tab::Changes => self.changes_view(idle, draft),
             Tab::Stashes => self.stashes_view(idle, draft.branch_ui),
@@ -398,15 +441,11 @@ impl LocalRepo {
             ),
         };
 
-        column![
-            header,
-            self.branch_bar(idle, draft.branch_ui),
-            self.browser.languages_view(),
-            tabs,
-            body
-        ]
-        .spacing(14)
-        .into()
+        let mut col = column![tabs].spacing(12);
+        if let Some(notices) = self.branch_notices(idle, draft.branch_ui) {
+            col = col.push(notices);
+        }
+        col.push(body).into()
     }
 
     /// Local branches (with ahead/behind) and remote-only ones, for the picker.
@@ -444,12 +483,11 @@ impl LocalRepo {
         options.iter().find(|o| o.name == current).cloned()
     }
 
-    /// Branch picker and actions, plus whatever step is in progress
-    /// (switch prompt, new/rename name box, delete confirmation) and a
-    /// banner for changes stashed on this branch.
-    fn branch_bar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
+    /// The branch step in progress (switch prompt, new/rename name box,
+    /// delete confirmation) and banners for changes stashed on this branch;
+    /// `None` when there's nothing to show.
+    fn branch_notices<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Option<Element<'a, Message>> {
         let current = self.branch.as_deref();
-        let selected = self.selected_option(self.branch_combo.options());
 
         let small = |label: &'static str, msg: Option<Message>| {
             button(text(label).size(13))
@@ -458,33 +496,8 @@ impl LocalRepo {
                 .on_press_maybe(msg)
         };
         let free = idle && *ui == BranchUi::Idle;
-        let bar = row![
-            text("Branch").size(14),
-            combo_box(
-                &self.branch_combo,
-                "Search branches…",
-                selected.as_ref(),
-                Message::BranchPicked
-            )
-            .padding([5, 10])
-            .width(Length::Fixed(260.0)),
-            small(
-                "New branch",
-                (free && self.has_commits).then_some(Message::NewBranchStart)
-            ),
-            small(
-                "Rename",
-                (free && current.is_some()).then_some(Message::RenameBranchStart)
-            ),
-            small(
-                "Delete",
-                (free && current.is_some()).then_some(Message::DeleteBranchStart)
-            ),
-        ]
-        .spacing(8)
-        .align_y(iced::Center);
-
-        let mut col = column![bar].spacing(8);
+        let mut col = column![].spacing(8);
+        let mut any = false;
 
         let step: Option<Element<'a, Message>> = match ui {
             BranchUi::Idle => None,
@@ -624,6 +637,7 @@ impl LocalRepo {
             BranchUi::ConfirmDropStash { .. } => None,
         };
         if let Some(step) = step {
+            any = true;
             col = col.push(container(step).padding(8).style(container::rounded_box));
         }
 
@@ -664,10 +678,11 @@ impl LocalRepo {
                 .align_y(iced::Center)
                 .into()
             };
+            any = true;
             col = col.push(container(banner).padding(8).style(container::rounded_box));
         }
 
-        col.into()
+        any.then(|| col.into())
     }
 
     /// Every stash, from any branch: pick one to see its files and diff,

@@ -4,7 +4,8 @@
 use mergewell_core::{CommitDetail, FileDiff};
 
 use crate::browse::{
-    AccountRepo, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo, Tree,
+    AccountRepo, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    Tree,
 };
 use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;

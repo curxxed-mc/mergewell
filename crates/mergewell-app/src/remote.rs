@@ -5,9 +5,9 @@ use iced::{Element, Fill};
 use mergewell_core::{list_remote_branches, normalize_clone_url};
 use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
 
-use crate::browser::{Browser, Tab, tab_button};
+use crate::Message;
+use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::prs::PrPanel;
-use crate::{Message, bold};
 
 /// Everything shown for one branch.
 #[derive(Debug, Clone)]
@@ -156,55 +156,24 @@ impl RemoteRepo {
         self.tab = tab;
     }
 
-    pub fn view<'a>(&'a self, idle: bool, prs: &'a PrPanel) -> Element<'a, Message> {
-        let title = self
-            .info
+    /// `owner/name`, shown in the top bar.
+    pub fn title(&self) -> String {
+        self.info
             .as_ref()
             .map(|i| i.full_name.clone())
             .or_else(|| self.forge.as_ref().map(RepoRef::full_name))
-            .unwrap_or_else(|| self.url.clone());
+            .unwrap_or_else(|| self.url.clone())
+    }
 
-        let mut meta = Vec::new();
-        if let Some(f) = &self.forge {
-            meta.push(f.kind.to_string());
-        }
-        if let Some(info) = &self.info {
-            meta.push(if info.private { "private" } else { "public" }.into());
-            meta.push(format!("★ {}", info.stars));
-        }
-        meta.push(if self.more_branches {
-            format!("{}+ branches (most recent shown)", self.branches.len())
-        } else {
-            format!("{} branch(es)", self.branches.len())
-        });
-        meta.push("not on disk".into());
-
-        let mut info_col = column![text(title).size(24).font(bold())].spacing(4);
-        if let Some(desc) = self.info.as_ref().and_then(|i| i.description.as_ref()) {
-            info_col = info_col.push(text(desc).size(14));
-        }
-        info_col = info_col.push(text(meta.join("  ·  ")).size(13));
-
+    /// Top-bar controls: branch search, Open on web, and Clone to disk
+    /// (the one primary action).
+    pub fn toolbar(&self, idle: bool) -> Element<'_, Message> {
         let web_url = self
             .info
             .as_ref()
             .map(|i| i.web_url.clone())
             .or_else(|| self.forge.as_ref().map(RepoRef::web_url));
-
-        let header = row![
-            info_col.width(Fill),
-            button("Open on web")
-                .on_press_maybe(web_url.map(Message::OpenWeb))
-                .padding([8, 16]),
-            button("Clone to disk")
-                .on_press_maybe(idle.then(|| Message::CloneUrl(self.url.clone())))
-                .padding([8, 16]),
-        ]
-        .spacing(8)
-        .align_y(iced::Center);
-
-        let mut controls = row![
-            text("Branch").size(14),
+        row![
             combo_box(
                 &self.branch_combo,
                 if self.more_branches {
@@ -216,28 +185,58 @@ impl RemoteRepo {
                 Message::BranchSelected
             )
             .on_input(Message::BranchSearch)
-            .padding([6, 10])
-            .width(iced::Length::Fixed(280.0)),
+            .padding([5, 10])
+            .width(iced::Length::Fixed(240.0)),
+            Space::new().width(Fill),
+            button(text("Open on web").size(14))
+                .style(button::secondary)
+                .on_press_maybe(web_url.map(Message::OpenWeb))
+                .padding([6, 12]),
+            button(text("Clone to disk").size(14))
+                .on_press_maybe(idle.then(|| Message::CloneUrl(self.url.clone())))
+                .padding([6, 12]),
         ]
         .spacing(8)
-        .align_y(iced::Center);
+        .align_y(iced::Center)
+        .into()
+    }
+
+    pub fn view<'a>(&'a self, idle: bool, prs: &'a PrPanel) -> Element<'a, Message> {
+        let mut meta = Vec::new();
+        if let Some(f) = &self.forge {
+            meta.push(f.kind.to_string());
+        }
+        if let Some(info) = &self.info {
+            meta.push(if info.private { "private" } else { "public" }.into());
+            meta.push(format!("★ {}", info.stars));
+        }
+        meta.push(if self.more_branches {
+            format!("{}+ branches", self.branches.len())
+        } else if self.branches.len() == 1 {
+            "1 branch".into()
+        } else {
+            format!("{} branches", self.branches.len())
+        });
+        meta.push("not on disk".into());
+
+        let mut col = column![].spacing(12);
         if self.loader().is_some() {
-            controls = controls
-                .push(Space::new().width(16))
-                .push(tab_button("Files", Tab::Files, self.tab))
-                .push(tab_button("Commits", Tab::Commits, self.tab))
-                .push(tab_button(
-                    crate::prs::Noun::from_kind(
-                        self.forge
-                            .as_ref()
-                            .map_or(mergewell_forge::ForgeKind::GitHub, |f| f.kind),
-                    )
-                    .plural_title(),
-                    Tab::PullRequests,
-                    self.tab,
-                ));
+            let noun = crate::prs::Noun::from_kind(
+                self.forge
+                    .as_ref()
+                    .map_or(mergewell_forge::ForgeKind::GitHub, |f| f.kind),
+            );
+            col = col.push(tab_strip(
+                vec![
+                    tab_button("Files", Tab::Files, self.tab),
+                    tab_button("Commits", Tab::Commits, self.tab),
+                    tab_button(noun.plural_title(), Tab::PullRequests, self.tab),
+                ],
+                meta.join("  ·  "),
+            ));
         }
 
+        let description = self.info.as_ref().and_then(|i| i.description.as_deref());
         let body: Element<'_, Message> = if let Some(note) = &self.note {
             text(note).size(14).into()
         } else if self.tab == Tab::PullRequests {
@@ -246,17 +245,10 @@ impl RemoteRepo {
             match &self.content {
                 None => text("Loading branch…").into(),
                 Some(c) if self.tab == Tab::Commits => c.browser.commits_view(),
-                Some(c) => c.browser.files_view(),
+                Some(c) => c.browser.files_view(description),
             }
         };
-
-        let languages: Element<'_, Message> = match &self.content {
-            Some(c) => c.browser.languages_view(),
-            None => column![].into(),
-        };
-        column![header, languages, controls, body]
-            .spacing(14)
-            .into()
+        col.push(body).into()
     }
 }
 

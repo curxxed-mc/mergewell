@@ -11,8 +11,8 @@ use ureq::Agent;
 
 use crate::ForgeError;
 use crate::browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
-    Tree, TreeEntry,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
+    RepoInfo, Tree, TreeEntry,
 };
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 

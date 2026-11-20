@@ -16,8 +16,8 @@ mod remote;
 
 pub use accounts::{Account, AccountStore};
 pub use browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
-    Tree, TreeEntry, strip_draft_prefix,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
+    RepoInfo, Tree, TreeEntry, strip_draft_prefix,
 };
 pub use client::ForgeClient;
 pub use github::GitHubBrowser;
