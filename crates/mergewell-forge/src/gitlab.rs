@@ -4,7 +4,7 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
     Tree, TreeEntry, strip_draft_prefix,
 };
 use crate::github::MAX_FILE_BYTES;
@@ -58,6 +58,45 @@ impl GitLabBrowser {
             private: p.visibility.as_deref() != Some("public"),
             web_url: p.web_url,
         })
+    }
+
+    /// Projects you're a member of (directly or through a group), most
+    /// recently active first (up to 1,000).
+    pub fn my_repositories(&self) -> Result<Vec<AccountRepo>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Project {
+            path_with_namespace: String,
+            description: Option<String>,
+            visibility: Option<String>,
+            http_url_to_repo: String,
+            web_url: String,
+            #[serde(default)]
+            last_activity_at: String,
+        }
+        if !self.http.signed_in() {
+            return Err(ForgeError::NotSignedIn(self.http.host().to_string()));
+        }
+        let mut out = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let url = format!(
+                "{}/projects?membership=true&archived=false&order_by=last_activity_at\
+                 &sort=desc&per_page=100&page={page}",
+                self.api
+            );
+            let (batch, headers): (Vec<Project>, _) = self.http.get_json_with_headers(&url)?;
+            out.extend(batch.into_iter().map(|p| AccountRepo {
+                full_name: p.path_with_namespace,
+                description: p.description.filter(|d| !d.trim().is_empty()),
+                private: p.visibility.as_deref() != Some("public"),
+                clone_url: p.http_url_to_repo,
+                web_url: p.web_url,
+                updated_at: p.last_activity_at,
+            }));
+            if !has_next_page(&headers) {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// The 100 most recently updated branches, and whether there are more.

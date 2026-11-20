@@ -5,6 +5,7 @@ mod browser;
 mod commit;
 mod highlight;
 mod local;
+mod my_repos;
 mod prs;
 mod remote;
 mod state;
@@ -62,6 +63,8 @@ struct App {
     prs: PrPanel,
     /// Recently opened repos, kept between runs.
     state: state::AppState,
+    /// The "Your repositories" screen and its cached list.
+    my_repos: my_repos::MyRepos,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
     notice: Option<String>,
@@ -167,6 +170,12 @@ enum Message {
     RemoveAccountCancel,
     OpenRecent(PathBuf),
     ClearRecent,
+    ShowMyRepos,
+    HideMyRepos,
+    ReloadMyRepos,
+    MyReposLoaded(Vec<my_repos::RepoGroup>),
+    MyReposFilter(String),
+    BrowseUrl(String),
     OAuthStart,
     OAuthCode(Result<mergewell_forge::oauth::DeviceCode, String>),
     OAuthOpen,
@@ -195,6 +204,7 @@ impl App {
             branch_ui: BranchUi::Idle,
             prs: PrPanel::default(),
             state: state::AppState::load(state::AppState::default_path()),
+            my_repos: my_repos::MyRepos::default(),
             busy: None,
             notice: None,
             error: None,
@@ -407,6 +417,7 @@ impl App {
 
             Message::Clone => return self.start_clone(),
             Message::CloneUrl(url) => {
+                self.my_repos.visible = false;
                 self.url_input = url;
                 return self.start_clone();
             }
@@ -578,6 +589,7 @@ impl App {
                 }
             }
             Message::ShowAccounts => {
+                self.my_repos.visible = false;
                 self.accounts_ui = Some(AccountsUi {
                     gh_available: mergewell_forge::github::gh_cli_token().is_some(),
                     ..AccountsUi::default()
@@ -646,6 +658,25 @@ impl App {
             }
             Message::OpenRecent(path) => self.open(path, true),
             Message::ClearRecent => self.state.clear_recent(),
+            Message::ShowMyRepos => {
+                self.accounts_ui = None;
+                self.my_repos.visible = true;
+                if self.my_repos.groups.is_none() {
+                    return self.load_my_repos();
+                }
+            }
+            Message::HideMyRepos => self.my_repos.visible = false,
+            Message::ReloadMyRepos => return self.load_my_repos(),
+            Message::MyReposLoaded(groups) => {
+                self.my_repos.loading = false;
+                self.my_repos.groups = Some(groups);
+            }
+            Message::MyReposFilter(filter) => self.my_repos.filter = filter,
+            Message::BrowseUrl(url) => {
+                self.my_repos.visible = false;
+                self.url_input = url;
+                return self.start_browse();
+            }
             Message::OAuthStart => {
                 if let Some(ui) = &mut self.accounts_ui
                     && let Some(app) =
@@ -745,6 +776,7 @@ impl App {
                             ));
                             self.github = github_client(&self.accounts);
                             sync_git_credentials(&self.accounts);
+                            self.my_repos.groups = None;
                         }
                         Err(e) => ui.error = Some(format!("Couldn't sign in: {e}")),
                     }
@@ -770,6 +802,7 @@ impl App {
                             ));
                             self.github = github_client(&self.accounts);
                             sync_git_credentials(&self.accounts);
+                            self.my_repos.groups = None;
                         }
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -1077,6 +1110,19 @@ impl App {
         ForgeClient::new(r.kind, &r.host, token)
     }
 
+    /// Lists every signed-in account's repositories in the background.
+    fn load_my_repos(&mut self) -> Task<Message> {
+        if self.my_repos.loading {
+            return Task::none();
+        }
+        self.my_repos.loading = true;
+        let accounts = self.accounts.accounts().to_vec();
+        Task::perform(
+            in_background(move || my_repos::load(accounts)),
+            Message::MyReposLoaded,
+        )
+    }
+
     /// Hints plus recently opened repos.
     fn empty_view(&self) -> Element<'_, Message> {
         let mut col = column![
@@ -1087,6 +1133,13 @@ impl App {
         .spacing(6)
         .align_x(iced::Center)
         .max_width(640);
+        if !self.accounts.accounts().is_empty() {
+            col = col.push(iced::widget::Space::new().height(8)).push(
+                button("Show your repositories")
+                    .on_press(Message::ShowMyRepos)
+                    .padding([8, 16]),
+            );
+        }
 
         let recent: Vec<&PathBuf> = self.state.existing_recent().collect();
         if !recent.is_empty() {
@@ -1503,6 +1556,12 @@ impl App {
                 .on_input(Message::CloneDirChanged)
                 .padding(8)
                 .width(Length::Fixed(160.0)),
+            button("Your repos")
+                .style(button::secondary)
+                .on_press_maybe(
+                    (!self.accounts.accounts().is_empty()).then_some(Message::ShowMyRepos)
+                )
+                .padding([8, 16]),
             button(text(match self.accounts.accounts().len() {
                 0 => "Sign in".to_string(),
                 n => format!("Accounts ({n})"),
@@ -1544,6 +1603,10 @@ impl App {
 
         if let Some(ui) = &self.accounts_ui {
             return content.push(ui.view(self.accounts.accounts())).into();
+        }
+        if self.my_repos.visible {
+            let clone_dir = PathBuf::from(expand_home(&self.clone_dir));
+            return content.push(self.my_repos.view(idle, &clone_dir)).into();
         }
 
         content = content.push(match &self.view {

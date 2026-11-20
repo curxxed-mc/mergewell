@@ -4,7 +4,7 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
     Tree, TreeEntry, strip_draft_prefix,
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
@@ -66,6 +66,45 @@ impl ForgejoBrowser {
             private: r.private,
             web_url: r.html_url,
         })
+    }
+
+    /// Repositories you own or can reach through an organization or as a
+    /// collaborator (up to 1,000).
+    pub fn my_repositories(&self) -> Result<Vec<AccountRepo>, ForgeError> {
+        #[derive(Deserialize)]
+        struct Repo {
+            full_name: String,
+            description: Option<String>,
+            #[serde(default)]
+            private: bool,
+            clone_url: String,
+            html_url: String,
+            #[serde(default)]
+            updated_at: String,
+        }
+        if !self.http.signed_in() {
+            return Err(ForgeError::NotSignedIn(self.http.host().to_string()));
+        }
+        // Servers cap page sizes (Codeberg at 50), so a short page isn't
+        // the end; an empty one is.
+        let mut out: Vec<AccountRepo> = Vec::new();
+        for page in 1..=20 {
+            let batch: Vec<Repo> = self
+                .http
+                .get_json(&format!("{}/user/repos?limit=50&page={page}", self.api))?;
+            if batch.is_empty() {
+                break;
+            }
+            out.extend(batch.into_iter().map(|r| AccountRepo {
+                full_name: r.full_name,
+                description: r.description.filter(|d| !d.trim().is_empty()),
+                private: r.private,
+                clone_url: r.clone_url,
+                web_url: r.html_url,
+                updated_at: r.updated_at,
+            }));
+        }
+        Ok(out)
     }
 
     /// Up to 100 branches (two pages of 50), and whether there are more.

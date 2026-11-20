@@ -4,7 +4,7 @@
 use mergewell_core::{CommitDetail, FileDiff};
 
 use crate::browse::{
-    CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo, Tree,
+    AccountRepo, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo, Tree,
 };
 use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
@@ -38,6 +38,20 @@ impl ForgeClient {
             ForgeKind::GitLab => Self::GitLab(GitLabBrowser::new(host, token)),
             ForgeKind::Forgejo => Self::Forgejo(ForgejoBrowser::new(host, token)),
         }
+    }
+
+    /// Repositories the signed-in account can access, most recently
+    /// changed first. Fails with [`ForgeError::NotSignedIn`] without a token.
+    pub fn my_repositories(&self) -> Result<Vec<AccountRepo>, ForgeError> {
+        let mut repos = match self {
+            Self::GitHub(c) => c.my_repositories(),
+            Self::GitLab(c) => c.my_repositories(),
+            Self::Forgejo(c) => c.my_repositories(),
+        }?;
+        // Forges sort by slightly different things; RFC 3339 UTC strings
+        // compare correctly as text.
+        repos.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(repos)
     }
 
     pub fn repo(&self, r: &RepoRef) -> Result<RepoInfo, ForgeError> {
@@ -199,6 +213,39 @@ impl ForgeClient {
         match self {
             Self::GitLab(c) => c.languages(&r.full_name()).unwrap_or_default(),
             _ => languages::breakdown(tree),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ForgeClient;
+    use crate::AccountStore;
+
+    /// Lists repos for each account you're signed in to in Mergewell.
+    /// `cargo test -p mergewell-forge lists_my_repositories -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lists_my_repositories() {
+        let store = AccountStore::load(AccountStore::default_path());
+        assert!(!store.accounts().is_empty(), "sign in to an account first");
+        for account in store.accounts() {
+            let client = ForgeClient::new(account.kind, &account.host, account.token().ok());
+            match client.my_repositories() {
+                Ok(repos) => {
+                    println!("{}: {} repos", account.host, repos.len());
+                    for r in repos.iter().take(3) {
+                        println!("  {} {} {}", r.full_name, r.updated_at, r.clone_url);
+                    }
+                    assert!(repos.iter().all(|r| r.clone_url.starts_with("https://")));
+                    assert!(
+                        repos.windows(2).all(|w| w[0].updated_at >= w[1].updated_at),
+                        "{} isn't newest first",
+                        account.host
+                    );
+                }
+                Err(e) => println!("{}: error: {e}", account.host),
+            }
         }
     }
 }

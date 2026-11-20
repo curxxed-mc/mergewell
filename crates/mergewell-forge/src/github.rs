@@ -11,7 +11,7 @@ use ureq::Agent;
 
 use crate::ForgeError;
 use crate::browse::{
-    CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
+    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
     Tree, TreeEntry,
 };
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
@@ -67,6 +67,35 @@ impl GitHubBrowser {
             private: r.private,
             web_url: r.html_url,
         })
+    }
+
+    /// Repositories the signed-in user owns, collaborates on, or can reach
+    /// through an organization; most recently updated first (up to 1,000).
+    pub fn my_repositories(&self) -> Result<Vec<AccountRepo>, ForgeError> {
+        if self.token.is_none() {
+            return Err(ForgeError::NotSignedIn(HOST.into()));
+        }
+        const PER_PAGE: usize = 100;
+        let mut out = Vec::new();
+        for page in 1..=10 {
+            let batch: Vec<ApiRepo> = self.get_json(&format!(
+                "{API}/user/repos?affiliation=owner,collaborator,organization_member\
+                 &sort=updated&per_page={PER_PAGE}&page={page}"
+            ))?;
+            let full = batch.len() == PER_PAGE;
+            out.extend(batch.into_iter().map(|r| AccountRepo {
+                full_name: r.full_name,
+                description: r.description.filter(|d| !d.trim().is_empty()),
+                private: r.private,
+                clone_url: r.clone_url,
+                web_url: r.html_url,
+                updated_at: r.pushed_at.or(r.updated_at).unwrap_or_default(),
+            }));
+            if !full {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Up to 100 branches, and whether there are more.
@@ -513,6 +542,12 @@ struct ApiRepo {
     stargazers_count: u64,
     private: bool,
     html_url: String,
+    #[serde(default)]
+    clone_url: String,
+    #[serde(default)]
+    pushed_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -31,6 +31,10 @@ impl Http {
         }
     }
 
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn signed_in(&self) -> bool {
         self.auth.is_some()
     }

@@ -10,6 +10,21 @@ pub struct RepoInfo {
     pub web_url: String,
 }
 
+/// A repository you can access with a signed-in account, as listed by
+/// [`ForgeClient::my_repositories`](crate::ForgeClient::my_repositories).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRepo {
+    /// `owner/name`, or `group/subgroup/name` on GitLab.
+    pub full_name: String,
+    pub description: Option<String>,
+    pub private: bool,
+    /// The HTTPS clone URL.
+    pub clone_url: String,
+    pub web_url: String,
+    /// When it last changed, as the forge reports it (RFC 3339), for sorting.
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitSummary {
     pub sha: String,
