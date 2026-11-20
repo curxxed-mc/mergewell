@@ -3,8 +3,9 @@
 A lightweight desktop Git client written in Rust, with built-in support for
 **GitHub**, **GitLab** and **Codeberg** (plus Forgejo and Gitea).
 
-> Early development. Works today: browse GitHub repos without cloning, clone,
-> stage/commit/push, fetch/pull, branches, stash, commit history with diffs.
+> Early development. Works today: browse GitHub, GitLab and Codeberg repos
+> without cloning, sign in, clone, stage/commit/push, fetch/pull, branches,
+> stash, commit history with diffs, and pull/merge requests.
 
 ## Layout
 
@@ -45,13 +46,17 @@ Done:
 - [x] Stash: when switching branches, manually, and a list of all stashes
 - [x] Auto-refresh when files change on disk
 - [x] Application menu entry and icon
+- [x] Sign in to GitHub, GitLab and Codeberg (browser sign-in or tokens);
+      tokens in the system keyring, with a private file as fallback
+- [x] Browse GitLab and Codeberg/Forgejo repos (files, commits, diffs)
+- [x] Git over HTTPS using your signed-in accounts
+- [x] Pull / merge requests: list, view, create, mark ready, merge, close
+- [x] Recently opened repos; reopens the last one on launch
+- [x] Searchable branch pickers, with site-wide search on big repos
 
 Next:
 
-- [ ] Sign in: GitHub (device flow), GitLab and Codeberg (OAuth), tokens in the system keyring
-- [ ] Browse GitLab and Codeberg/Forgejo repos (files, commits, diffs)
 - [ ] Clone from your forge accounts
-- [ ] Pull / merge requests
 - [ ] Resolve merge conflicts
 - [ ] Packaging: `.deb`, AppImage, Flatpak; CI builds
 - [ ] Plugins: an embedded scripting language (Lua via `mlua`, or Rhai) for
