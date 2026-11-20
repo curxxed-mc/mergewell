@@ -67,6 +67,9 @@ struct App {
     my_repos: my_repos::MyRepos,
     /// Label of the operation running in the background, if any.
     busy: Option<&'static str>,
+    /// The background operation is loading a different repo (browse or
+    /// clone), so the current one is hidden behind a loading message.
+    switching_repo: bool,
     notice: Option<String>,
     error: Option<String>,
 }
@@ -206,6 +209,7 @@ impl App {
             state: state::AppState::load(state::AppState::default_path()),
             my_repos: my_repos::MyRepos::default(),
             busy: None,
+            switching_repo: false,
             notice: None,
             error: None,
         };
@@ -241,6 +245,7 @@ impl App {
             Message::Browse => return self.start_browse(),
             Message::Browsed(result) => {
                 self.busy = None;
+                self.switching_repo = false;
                 match result {
                     Ok(repo) => {
                         self.prs = PrPanel::default();
@@ -423,6 +428,7 @@ impl App {
             }
             Message::Cloned(result) => {
                 self.busy = None;
+                self.switching_repo = false;
                 match result {
                     Ok(path) => {
                         self.open(path, true);
@@ -1268,6 +1274,7 @@ impl App {
             return Task::none();
         }
         self.busy = Some("Loading repository…");
+        self.switching_repo = true;
         let forge = self.detect_forge(&url);
         let client = forge.as_ref().map(|r| self.client_for(r));
         Task::perform(
@@ -1304,6 +1311,7 @@ impl App {
         }
 
         self.busy = Some("Cloning…");
+        self.switching_repo = true;
         Task::perform(
             in_background(move || {
                 if let Some(parent) = dest.parent() {
@@ -1591,7 +1599,10 @@ impl App {
 
         let mut content = column![url_bar, open_bar].spacing(10).padding(16);
 
-        if let Some(label) = self.busy {
+        // While another repo loads, its label replaces the old repo below.
+        if let Some(label) = self.busy
+            && !self.switching_repo
+        {
             content = content.push(text(label).style(text::primary));
         }
         if let Some(notice) = &self.notice {
@@ -1607,6 +1618,12 @@ impl App {
         if self.my_repos.visible {
             let clone_dir = PathBuf::from(expand_home(&self.clone_dir));
             return content.push(self.my_repos.view(idle, &clone_dir)).into();
+        }
+
+        if let (Some(label), true) = (self.busy, self.switching_repo) {
+            return content
+                .push(container(text(label).size(18).style(text::primary)).center(Fill))
+                .into();
         }
 
         content = content.push(match &self.view {
