@@ -51,6 +51,8 @@ struct App {
     clone_dir: String,
     /// The launcher is open over the current repo.
     launcher_open: bool,
+    /// The top bar's ⋯ menu is open.
+    menu_open: bool,
     view: View,
     github: GitHubBrowser,
     accounts: AccountStore,
@@ -179,6 +181,8 @@ enum Message {
     Escape,
     ClearMessages,
     RepoMenu(RepoAction),
+    ToggleMenu,
+    CloseMenu,
     ShowMyRepos,
     HideMyRepos,
     ReloadMyRepos,
@@ -204,6 +208,7 @@ impl App {
             url_input: String::new(),
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             launcher_open: false,
+            menu_open: false,
             view: View::Empty,
             github: github_client(&accounts),
             accounts,
@@ -461,7 +466,9 @@ impl App {
             }
             Message::HideLauncher => self.launcher_open = false,
             Message::Escape => {
-                if self.launcher_open {
+                if self.menu_open {
+                    self.menu_open = false;
+                } else if self.launcher_open {
                     self.launcher_open = false;
                 } else if self.my_repos.visible {
                     self.my_repos.visible = false;
@@ -470,7 +477,10 @@ impl App {
                 }
             }
             Message::ClearMessages => self.clear_messages(),
+            Message::ToggleMenu => self.menu_open = !self.menu_open,
+            Message::CloseMenu => self.menu_open = false,
             Message::RepoMenu(action) => {
+                self.menu_open = false;
                 return self.update(match action {
                     RepoAction::NewBranch => Message::NewBranchStart,
                     RepoAction::RenameBranch => Message::RenameBranchStart,
@@ -1675,8 +1685,16 @@ impl App {
         let top: Element<'_, Message> = match &self.view {
             View::Local(repo) => row![
                 repo_switcher(repo.name()),
-                repo.toolbar(idle, &self.branch_ui),
-                accounts
+                repo.toolbar(idle),
+                accounts,
+                button(text("⋯").size(16))
+                    .style(if self.menu_open {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .padding([4, 12])
+                    .on_press(Message::ToggleMenu),
             ]
             .spacing(8)
             .align_y(iced::Center)
@@ -1721,10 +1739,24 @@ impl App {
                 }
             };
 
+        let mut body: Element<'_, Message> = container(body).padding([12, 16]).height(Fill).into();
+        if let (true, View::Local(repo)) = (self.menu_open, &self.view) {
+            // The menu hangs under the ⋯ button; a click anywhere else closes it.
+            body = iced::widget::stack![
+                body,
+                iced::widget::mouse_area(container(column![]).width(Fill).height(Fill))
+                    .on_press(Message::CloseMenu),
+                container(menu_card(repo.menu_actions(idle, &self.branch_ui)))
+                    .align_right(Fill)
+                    .padding(iced::Padding::ZERO.right(16)),
+            ]
+            .into();
+        }
+
         let page: Element<'_, Message> = column![
             top,
             iced::widget::rule::horizontal(1),
-            container(body).padding([12, 16]).height(Fill),
+            body,
             self.status_bar(),
         ]
         .into();
@@ -1759,19 +1791,40 @@ fn repo_switcher<'a>(name: String) -> Element<'a, Message> {
     .into()
 }
 
-/// A "⋯" menu of actions; empty means nothing to offer, so it's disabled.
-pub(crate) fn more_menu<'a, T>(
-    actions: Vec<T>,
-    on_select: impl Fn(T) -> Message + 'a,
-) -> Element<'a, Message>
-where
-    T: ToString + PartialEq + Clone + 'a,
-{
-    iced::widget::pick_list(actions, None::<T>, on_select)
-        .placeholder("⋯")
-        .text_size(14)
-        .padding([6, 10])
-        .width(Length::Fixed(56.0))
+/// The ⋯ menu's items, as a card that drops below the top bar's right end.
+fn menu_card<'a>(actions: Vec<(RepoAction, bool)>) -> Element<'a, Message> {
+    let items = column(actions.into_iter().map(|(action, enabled)| {
+        button(text(action.to_string()).size(14))
+            .style(button::text)
+            .width(Fill)
+            .padding([7, 14])
+            .on_press_maybe(enabled.then(|| Message::RepoMenu(action)))
+            .into()
+    }))
+    .spacing(2);
+    container(items)
+        .width(Length::Fixed(200.0))
+        .padding(6)
+        .style(|theme: &iced::Theme| {
+            let palette = theme.extended_palette();
+            container::Style {
+                background: Some(palette.background.weak.color.into()),
+                border: iced::Border {
+                    color: palette.background.strong.color,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: iced::Shadow {
+                    color: iced::Color {
+                        a: 0.4,
+                        ..iced::Color::BLACK
+                    },
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
+                },
+                ..container::Style::default()
+            }
+        })
         .into()
 }
 

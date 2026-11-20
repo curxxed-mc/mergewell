@@ -318,7 +318,7 @@ impl LocalRepo {
 
     /// Top-bar controls: branch picker, Fetch / Pull / Push, and a menu of
     /// less common actions.
-    pub fn toolbar<'a>(&'a self, idle: bool, ui: &'a BranchUi) -> Element<'a, Message> {
+    pub fn toolbar(&self, idle: bool) -> Element<'_, Message> {
         let pull_label = match &self.upstream {
             Some(up) if up.behind > 0 => format!("Pull ↓{}", up.behind),
             _ => "Pull".to_string(),
@@ -334,22 +334,6 @@ impl LocalRepo {
         };
         let behind = self.upstream.as_ref().is_some_and(|u| u.behind > 0);
         let selected = self.selected_option(self.branch_combo.options());
-
-        let free = idle && *ui == BranchUi::Idle;
-        let mut actions = Vec::new();
-        if free && self.has_commits {
-            actions.push(RepoAction::NewBranch);
-        }
-        if free && self.branch.is_some() {
-            actions.push(RepoAction::RenameBranch);
-            actions.push(RepoAction::DeleteBranch);
-        }
-        if idle {
-            actions.push(RepoAction::Refresh);
-        }
-        if let Some(f) = &self.forge {
-            actions.push(RepoAction::OpenOnWeb(f.web_url()));
-        }
 
         row![
             combo_box(
@@ -381,11 +365,25 @@ impl LocalRepo {
                 })
                 .on_press_maybe((idle && can_push).then_some(Message::Push))
                 .padding([6, 12]),
-            crate::more_menu(actions, Message::RepoMenu),
         ]
         .spacing(8)
         .align_y(iced::Center)
         .into()
+    }
+
+    /// The ⋯ menu's actions, each with whether it's available right now.
+    pub fn menu_actions(&self, idle: bool, ui: &BranchUi) -> Vec<(RepoAction, bool)> {
+        let free = idle && *ui == BranchUi::Idle;
+        let mut actions = vec![
+            (RepoAction::NewBranch, free && self.has_commits),
+            (RepoAction::RenameBranch, free && self.branch.is_some()),
+            (RepoAction::DeleteBranch, free && self.branch.is_some()),
+            (RepoAction::Refresh, idle),
+        ];
+        if let Some(f) = &self.forge {
+            actions.push((RepoAction::OpenOnWeb(f.web_url()), true));
+        }
+        actions
     }
 
     pub fn view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
