@@ -55,6 +55,7 @@ Done:
 - [x] Searchable branch pickers, with site-wide search on big repos
 - [x] Clone from your forge accounts: list every repo you can reach, filter, browse or clone
 - [x] Themes: 22 built-in themes or follow the system's light/dark mode
+- [x] Code colours: 29 schemes on any theme, with automatic contrast fixing
 
 Next:
 
