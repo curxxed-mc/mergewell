@@ -1,5 +1,7 @@
 # Mergewell
 
+[![CI](https://github.com/curxxed-mc/mergewell/actions/workflows/ci.yml/badge.svg)](https://github.com/curxxed-mc/mergewell/actions/workflows/ci.yml)
+
 A lightweight desktop Git client written in Rust, with built-in support for
 **GitHub**, **GitLab** and **Codeberg** (plus Forgejo and Gitea).
 
