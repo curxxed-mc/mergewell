@@ -53,10 +53,11 @@ Done:
 - [x] Pull / merge requests: list, view, create, mark ready, merge, close
 - [x] Recently opened repos; reopens the last one on launch
 - [x] Searchable branch pickers, with site-wide search on big repos
+- [x] Clone from your forge accounts: list every repo you can reach, filter, browse or clone
+- [x] Themes: 22 built-in themes or follow the system's light/dark mode
 
 Next:
 
-- [ ] Clone from your forge accounts
 - [ ] Resolve merge conflicts
 - [ ] Packaging: `.deb`, AppImage, Flatpak; CI builds
 - [ ] Plugins: an embedded scripting language (Lua via `mlua`, or Rhai) for
