@@ -12,6 +12,8 @@ mod remote;
 mod settings;
 mod shortcuts;
 mod state;
+#[cfg(test)]
+mod ui_tests;
 mod watch;
 
 use handlers::{
@@ -111,6 +113,8 @@ enum Message {
     OpenWeb(String),
     /// A key press no widget used; see [`shortcuts`].
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
+    /// The same key press, once we know whether a text box has focus.
+    Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers, bool),
     Escape,
     ClearMessages,
     ToggleMenu,
@@ -130,10 +134,9 @@ enum Message {
 }
 
 impl App {
-    fn boot() -> (Self, Task<Message>) {
-        let accounts = AccountStore::load(AccountStore::default_path());
-        sync_git_credentials(&accounts);
-        let mut app = Self {
+    /// The app with nothing open, using these accounts and saved state.
+    fn new(accounts: AccountStore, state: state::AppState) -> Self {
+        Self {
             url_input: String::new(),
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             launcher_open: false,
@@ -150,13 +153,22 @@ impl App {
             amend: false,
             undo: None,
             prs: PrPanel::default(),
-            state: state::AppState::load(state::AppState::default_path()),
+            state,
             my_repos: my_repos::MyRepos::default(),
             busy: None,
             switching_repo: false,
             notice: None,
             error: None,
-        };
+        }
+    }
+
+    fn boot() -> (Self, Task<Message>) {
+        let accounts = AccountStore::load(AccountStore::default_path());
+        sync_git_credentials(&accounts);
+        let mut app = Self::new(
+            accounts,
+            state::AppState::load(state::AppState::default_path()),
+        );
 
         // `mergewell <url>` browses it; `mergewell <path>` opens a local repo.
         let task = match std::env::args().nth(1) {
@@ -190,7 +202,19 @@ impl App {
                 }
             }
             Message::Key(key, modifiers) => {
-                if let Some(message) = shortcuts::resolve(self, &key, modifiers) {
+                // Single-line boxes leave keys like ↑/↓ unused, so for the
+                // plain-key shortcuts ask first whether a box has focus.
+                // Everything else (Esc, Ctrl+…) resolves straight away.
+                if shortcuts::needs_focus_check(&key, modifiers) {
+                    use iced::advanced::widget::{operate, operation::focusable};
+                    return operate(focusable::count()).map(move |count| {
+                        Message::Shortcut(key.clone(), modifiers, count.focused.is_some())
+                    });
+                }
+                return self.update(Message::Shortcut(key, modifiers, false));
+            }
+            Message::Shortcut(key, modifiers, typing) => {
+                if let Some(message) = shortcuts::resolve(self, &key, modifiers, typing) {
                     return self.update(message);
                 }
             }

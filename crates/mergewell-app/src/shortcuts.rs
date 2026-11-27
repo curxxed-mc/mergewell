@@ -1,7 +1,9 @@
 //! Keyboard shortcuts: which key does what, given what's on screen.
 //!
-//! Only key presses no widget used reach here (iced's `keyboard::listen`),
-//! so typing in a text box never triggers a shortcut by accident.
+//! Only key presses no widget used reach here (iced's `keyboard::listen`).
+//! A single-line box still leaves keys like ↑/↓ unused, so plain-key
+//! shortcuts also wait until no text box has focus: typing never triggers
+//! one. Ctrl combinations and Esc work anywhere.
 
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
@@ -25,11 +27,22 @@ pub const LIST: &[(&str, &str)] = &[
     ("Esc", "Close the menu, launcher or screen on top"),
 ];
 
-/// The message a key press stands for right now, if any.
-pub fn resolve(app: &App, key: &Key, mods: Modifiers) -> Option<Message> {
+/// Keys that are shortcuts only when not typing: ↑, ↓ and Space unmodified.
+pub fn needs_focus_check(key: &Key, mods: Modifiers) -> bool {
+    mods.is_empty()
+        && matches!(
+            key.as_ref(),
+            Key::Named(Named::ArrowUp | Named::ArrowDown | Named::Space)
+        )
+}
+
+/// The message a key press stands for right now, if any. `typing`: a text
+/// box has focus.
+pub fn resolve(app: &App, key: &Key, mods: Modifiers, typing: bool) -> Option<Message> {
     let ctrl = mods.command();
     let shift = mods.shift();
-    let plain = !ctrl && !mods.alt() && !mods.logo();
+    // Unmodified keys belong to whatever box you're typing in.
+    let plain = !ctrl && !mods.alt() && !mods.logo() && !typing;
 
     // Anywhere.
     match key.as_ref() {

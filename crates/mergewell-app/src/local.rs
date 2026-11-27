@@ -23,6 +23,10 @@ use crate::prs::{LocalContext, PrPanel};
 
 const LOG_LIMIT: usize = 50;
 
+/// Widget ids of the commit message boxes.
+pub const COMMIT_SUMMARY: &str = "commit-summary";
+pub const COMMIT_BODY: &str = "commit-body";
+
 /// Less common actions on a repo on disk, in the top bar's ⋯ menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoAction {
@@ -1042,10 +1046,12 @@ impl LocalRepo {
             );
         let commit_box = column![
             text_input("Summary (required)", draft.summary)
+                .id(COMMIT_SUMMARY)
                 .on_input(|v| LocalMsg::CommitSummaryChanged(v).into())
                 .on_submit_maybe(can_commit.then_some(Message::Local(LocalMsg::Commit)))
                 .padding(8),
             text_editor(draft.body)
+                .id(COMMIT_BODY)
                 .placeholder("Description")
                 .on_action(|v| LocalMsg::CommitBodyAction(v).into())
                 // Ctrl+Enter commits from inside the description too.

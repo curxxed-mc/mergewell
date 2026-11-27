@@ -81,8 +81,8 @@ fn shortcuts<'a>() -> Element<'a, Message> {
     scrollable(
         column![
             text(
-                "Ctrl is Cmd on macOS. Shortcuts don't fire while you're typing in a box, \
-                  except Ctrl+Enter in the commit description."
+                "Ctrl is Cmd on macOS. ↑, ↓ and Space only act when you're not typing \
+                  in a box; Ctrl shortcuts and Esc work anywhere."
             )
             .size(12)
             .style(text::secondary),
