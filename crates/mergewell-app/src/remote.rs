@@ -8,6 +8,7 @@ use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
 use crate::Message;
 use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::prs::PrPanel;
+use crate::{BrowseMsg, LauncherMsg};
 
 /// Everything shown for one branch.
 #[derive(Debug, Clone)]
@@ -182,9 +183,9 @@ impl RemoteRepo {
                     "Search branches…"
                 },
                 self.branch.as_ref(),
-                Message::BranchSelected
+                |v| BrowseMsg::BranchSelected(v).into()
             )
-            .on_input(Message::BranchSearch)
+            .on_input(|v| BrowseMsg::BranchSearch(v).into())
             .padding([5, 10])
             .width(iced::Length::Fixed(240.0)),
             Space::new().width(Fill),
@@ -193,7 +194,9 @@ impl RemoteRepo {
                 .on_press_maybe(web_url.map(Message::OpenWeb))
                 .padding([6, 12]),
             button(text("Clone to disk").size(14))
-                .on_press_maybe(idle.then(|| Message::CloneUrl(self.url.clone())))
+                .on_press_maybe(
+                    idle.then(|| Message::Launcher(LauncherMsg::CloneUrl(self.url.clone())))
+                )
                 .padding([6, 12]),
         ]
         .spacing(8)

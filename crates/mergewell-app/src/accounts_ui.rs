@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use mergewell_forge::oauth::{self, DeviceCode};
 
+use crate::SettingsMsg;
 use crate::{Message, bold};
 
 /// Where an account lives, as offered in the "Add account" form.
@@ -141,11 +142,11 @@ impl AccountsUi {
                         button(text("Remove").size(13))
                             .style(button::danger)
                             .padding([5, 10])
-                            .on_press(Message::RemoveAccountConfirm(i)),
+                            .on_press(Message::Settings(SettingsMsg::RemoveAccountConfirm(i))),
                         button(text("Cancel").size(13))
                             .style(button::secondary)
                             .padding([5, 10])
-                            .on_press(Message::RemoveAccountCancel),
+                            .on_press(Message::Settings(SettingsMsg::RemoveAccountCancel)),
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
@@ -154,7 +155,7 @@ impl AccountsUi {
                     button(text("Remove").size(13))
                         .style(button::secondary)
                         .padding([5, 10])
-                        .on_press(Message::RemoveAccountStart(i))
+                        .on_press(Message::Settings(SettingsMsg::RemoveAccountStart(i)))
                         .into()
                 };
                 container(
@@ -192,7 +193,7 @@ impl AccountsUi {
         let host_input: Element<'a, Message> = match self.provider.fixed_host() {
             Some(host) => text(host).size(14).into(),
             None => text_input("git.example.org", &self.host)
-                .on_input(Message::AccountHostChanged)
+                .on_input(|v| SettingsMsg::AccountHostChanged(v).into())
                 .padding(8)
                 .width(Length::Fixed(260.0))
                 .into(),
@@ -214,11 +215,11 @@ impl AccountsUi {
                                     text(format!("Copy code and open {}", code.app.host)).size(13)
                                 )
                                 .padding([6, 12])
-                                .on_press(Message::OAuthOpen),
+                                .on_press(Message::Settings(SettingsMsg::OAuthOpen)),
                                 button(text("Cancel").size(13))
                                     .style(button::secondary)
                                     .padding([6, 12])
-                                    .on_press(Message::OAuthCancel),
+                                    .on_press(Message::Settings(SettingsMsg::OAuthCancel)),
                             ]
                             .spacing(8),
                             text("Waiting for you to approve Mergewell in the browser…")
@@ -233,7 +234,10 @@ impl AccountsUi {
                     None => row![
                         button(text(format!("Sign in with {site}")))
                             .padding([8, 16])
-                            .on_press_maybe((!self.signing_in).then_some(Message::OAuthStart)),
+                            .on_press_maybe(
+                                (!self.signing_in)
+                                    .then_some(Message::Settings(SettingsMsg::OAuthStart))
+                            ),
                         text("Opens your browser to approve Mergewell. No token to create.")
                             .size(12)
                             .style(text::secondary),
@@ -247,8 +251,10 @@ impl AccountsUi {
         let mut form = column![
             text("Add account").size(18).font(bold()),
             row![
-                pick_list(Provider::ALL, Some(self.provider), Message::ProviderPicked)
-                    .padding([6, 10]),
+                pick_list(Provider::ALL, Some(self.provider), |v| {
+                    SettingsMsg::ProviderPicked(v).into()
+                })
+                .padding([6, 10]),
                 host_input,
             ]
             .spacing(10)
@@ -267,7 +273,10 @@ impl AccountsUi {
                 button(text("Create a token").size(13))
                     .style(button::secondary)
                     .padding([5, 10])
-                    .on_press_maybe((!self.host().is_empty()).then_some(Message::OpenTokenPage)),
+                    .on_press_maybe(
+                        (!self.host().is_empty())
+                            .then_some(Message::Settings(SettingsMsg::OpenTokenPage))
+                    ),
                 text(accounts::token_hint(self.provider.kind()))
                     .size(12)
                     .style(text::secondary),
@@ -277,8 +286,8 @@ impl AccountsUi {
             row![
                 text_input("Paste the token here", &self.token)
                     .secure(true)
-                    .on_input(Message::AccountTokenChanged)
-                    .on_submit_maybe(can_sign_in.then_some(Message::SignIn))
+                    .on_input(|v| SettingsMsg::AccountTokenChanged(v).into())
+                    .on_submit_maybe(can_sign_in.then_some(Message::Settings(SettingsMsg::SignIn)))
                     .padding(8)
                     .width(Length::Fixed(420.0)),
                 button(text(if self.signing_in {
@@ -287,7 +296,7 @@ impl AccountsUi {
                     "Sign in"
                 }))
                 .padding([8, 16])
-                .on_press_maybe(can_sign_in.then_some(Message::SignIn)),
+                .on_press_maybe(can_sign_in.then_some(Message::Settings(SettingsMsg::SignIn))),
             ]
             .spacing(10)
             .align_y(iced::Center),
@@ -306,7 +315,10 @@ impl AccountsUi {
                     button(text("Use that login").size(13))
                         .style(button::secondary)
                         .padding([5, 10])
-                        .on_press_maybe((!self.signing_in).then_some(Message::ImportGhCli)),
+                        .on_press_maybe(
+                            (!self.signing_in)
+                                .then_some(Message::Settings(SettingsMsg::ImportGhCli))
+                        ),
                 ]
                 .spacing(10)
                 .align_y(iced::Center),

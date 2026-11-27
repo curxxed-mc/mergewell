@@ -8,6 +8,7 @@ use iced::widget::{Space, button, column, container, row, scrollable, text, text
 use iced::{Element, Fill};
 use mergewell_forge::{Account, AccountRepo, ForgeClient};
 
+use crate::{LauncherMsg, MyReposMsg};
 use crate::{Message, bold};
 
 /// One account's repos, or why they couldn't be listed.
@@ -61,17 +62,19 @@ impl MyRepos {
             text("Your repositories").size(24).font(bold()).width(Fill),
             button("Reload")
                 .style(button::secondary)
-                .on_press_maybe((!self.loading).then_some(Message::ReloadMyRepos))
+                .on_press_maybe(
+                    (!self.loading).then_some(Message::MyRepos(MyReposMsg::ReloadMyRepos))
+                )
                 .padding([8, 16]),
             button("Done")
-                .on_press(Message::HideMyRepos)
+                .on_press(Message::MyRepos(MyReposMsg::HideMyRepos))
                 .padding([8, 16]),
         ]
         .spacing(8)
         .align_y(iced::Center);
 
         let filter = text_input("Filter by name or description", &self.filter)
-            .on_input(Message::MyReposFilter)
+            .on_input(|v| MyReposMsg::MyReposFilter(v).into())
             .padding(8);
 
         let body: Element<'a, Message> = match &self.groups {
@@ -172,10 +175,14 @@ fn repo_row<'a>(repo: &'a AccountRepo, idle: bool, clone_dir: &Path) -> Element<
             .on_press_maybe(idle.then_some(msg))
     };
     let actions = row![
-        small("Browse", Message::BrowseUrl(repo.web_url.clone())).style(button::secondary),
+        small(
+            "Browse",
+            Message::Launcher(LauncherMsg::BrowseUrl(repo.web_url.clone()))
+        )
+        .style(button::secondary),
         small(
             if on_disk { "Open" } else { "Clone" },
-            Message::CloneUrl(repo.clone_url.clone())
+            Message::Launcher(LauncherMsg::CloneUrl(repo.clone_url.clone()))
         ),
     ]
     .spacing(6);

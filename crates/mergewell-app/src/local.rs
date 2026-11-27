@@ -15,6 +15,7 @@ use mergewell_core::{
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
 
+use crate::LocalMsg;
 use crate::Message;
 use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
@@ -366,14 +367,16 @@ impl LocalRepo {
                 &self.branch_combo,
                 "Search branches…",
                 selected.as_ref(),
-                Message::BranchPicked
+                |v| LocalMsg::BranchPicked(v).into()
             )
             .padding([5, 10])
             .width(Length::Fixed(240.0)),
             Space::new().width(Fill),
             button(text("Fetch").size(14))
                 .style(button::secondary)
-                .on_press_maybe((idle && self.remote_url.is_some()).then_some(Message::Fetch))
+                .on_press_maybe(
+                    (idle && self.remote_url.is_some()).then_some(Message::Local(LocalMsg::Fetch))
+                )
                 .padding([6, 12]),
             button(text(pull_label).size(14))
                 .style(if behind {
@@ -381,7 +384,9 @@ impl LocalRepo {
                 } else {
                     button::secondary
                 })
-                .on_press_maybe((idle && self.upstream.is_some()).then_some(Message::Pull))
+                .on_press_maybe(
+                    (idle && self.upstream.is_some()).then_some(Message::Local(LocalMsg::Pull))
+                )
                 .padding([6, 12]),
             button(text(push_label).size(14))
                 .style(if can_push {
@@ -389,7 +394,7 @@ impl LocalRepo {
                 } else {
                     button::secondary
                 })
-                .on_press_maybe((idle && can_push).then_some(Message::Push))
+                .on_press_maybe((idle && can_push).then_some(Message::Local(LocalMsg::Push)))
                 .padding([6, 12]),
         ]
         .spacing(8)
@@ -542,15 +547,15 @@ impl LocalRepo {
                         button(text(format!("Stash on {from}")).size(13))
                             .padding([5, 10])
                             .on_press_maybe(idle.then(|| {
-                                Message::SwitchBranch(target.clone(), SwitchMode::StashChanges)
+                                Message::Local(LocalMsg::SwitchBranch(target.clone(), SwitchMode::StashChanges))
                             })),
                         button(text(format!("Bring to {target}")).size(13))
                             .style(button::secondary)
                             .padding([5, 10])
                             .on_press_maybe(idle.then(|| {
-                                Message::SwitchBranch(target.clone(), SwitchMode::BringChanges)
+                                Message::Local(LocalMsg::SwitchBranch(target.clone(), SwitchMode::BringChanges))
                             })),
-                        small("Cancel", Some(Message::BranchUiCancel)),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
@@ -577,17 +582,17 @@ impl LocalRepo {
                             },
                             name
                         )
-                        .on_input(Message::BranchNameInput)
-                        .on_submit(Message::BranchNameSubmit)
+                        .on_input(|v| LocalMsg::BranchNameInput(v).into())
+                        .on_submit(Message::Local(LocalMsg::BranchNameSubmit))
                         .padding(6)
                         .width(Length::Fixed(280.0)),
                         button(text(if creating { "Create" } else { "Rename" }).size(13))
                             .padding([5, 10])
                             .on_press_maybe(
                                 (idle && !name.trim().is_empty())
-                                    .then_some(Message::BranchNameSubmit)
+                                    .then_some(Message::Local(LocalMsg::BranchNameSubmit))
                             ),
-                        small("Cancel", Some(Message::BranchUiCancel)),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
                         text(hint).size(12).style(text::secondary),
                     ]
                     .spacing(8)
@@ -644,8 +649,10 @@ impl LocalRepo {
                         button(text(if lost > 0 { "Delete anyway" } else { "Delete" }).size(13))
                             .style(button::danger)
                             .padding([5, 10])
-                            .on_press_maybe(idle.then_some(Message::DeleteBranchConfirm)),
-                        small("Cancel", Some(Message::BranchUiCancel)),
+                            .on_press_maybe(
+                                idle.then_some(Message::Local(LocalMsg::DeleteBranchConfirm))
+                            ),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
@@ -656,7 +663,9 @@ impl LocalRepo {
                         checkbox(*also_remote)
                             .label(format!("Also delete {upstream} on the remote"))
                             .text_size(13)
-                            .on_toggle_maybe(idle.then_some(Message::DeleteRemoteToggled)),
+                            .on_toggle_maybe(
+                                idle.then_some(|v| LocalMsg::DeleteRemoteToggled(v).into()),
+                            ),
                     );
                 }
                 Some(c.into())
@@ -675,10 +684,10 @@ impl LocalRepo {
                         button(text("Discard all").size(13))
                             .style(button::danger)
                             .padding([5, 10])
-                            .on_press_maybe(idle.then(|| Message::Discard(
+                            .on_press_maybe(idle.then(|| Message::Local(LocalMsg::Discard(
                                 self.changes.iter().map(|c| c.path.clone()).collect()
-                            ))),
-                        small("Cancel", Some(Message::BranchUiCancel)),
+                            )))),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
@@ -702,8 +711,10 @@ impl LocalRepo {
                     button(text("Discard").size(13))
                         .style(button::danger)
                         .padding([5, 10])
-                        .on_press_maybe(idle.then_some(Message::DropStashConfirm(stash.index))),
-                    small("Cancel", Some(Message::BranchUiCancel)),
+                        .on_press_maybe(
+                            idle.then_some(Message::Local(LocalMsg::DropStashConfirm(stash.index)))
+                        ),
+                    small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
                 ]
                 .spacing(8)
                 .align_y(iced::Center)
@@ -718,10 +729,12 @@ impl LocalRepo {
                     .width(Fill),
                     button(text("Restore").size(13))
                         .padding([5, 10])
-                        .on_press_maybe(free.then_some(Message::RestoreStash(stash.index))),
+                        .on_press_maybe(
+                            free.then_some(Message::Local(LocalMsg::RestoreStash(stash.index)))
+                        ),
                     small(
                         "Discard",
-                        free.then_some(Message::DropStashStart(stash.index))
+                        free.then_some(Message::Local(LocalMsg::DropStashStart(stash.index)))
                     ),
                 ]
                 .spacing(8)
@@ -764,7 +777,7 @@ impl LocalRepo {
             })
             .width(Fill)
             .padding([4, 8])
-            .on_press(Message::SelectStash(s.index))
+            .on_press(Message::Local(LocalMsg::SelectStash(s.index)))
             .into()
         });
         let mut left = column![scrollable(column(list).spacing(2)).height(Fill)]
@@ -796,11 +809,15 @@ impl LocalRepo {
                     button(text("Discard").size(13))
                         .style(button::danger)
                         .padding([5, 10])
-                        .on_press_maybe(idle.then_some(Message::DropStashConfirm(selected.index))),
+                        .on_press_maybe(
+                            idle.then_some(Message::Local(LocalMsg::DropStashConfirm(
+                                selected.index
+                            )))
+                        ),
                     button(text("Cancel").size(13))
                         .style(button::secondary)
                         .padding([5, 10])
-                        .on_press(Message::BranchUiCancel),
+                        .on_press(Message::Local(LocalMsg::BranchUiCancel)),
                 ]
                 .spacing(6),
             ]
@@ -811,11 +828,15 @@ impl LocalRepo {
             row![
                 button(text(format!("Restore onto {here}")).size(13))
                     .padding([5, 10])
-                    .on_press_maybe(free.then_some(Message::RestoreStash(selected.index))),
+                    .on_press_maybe(
+                        free.then_some(Message::Local(LocalMsg::RestoreStash(selected.index)))
+                    ),
                 button(text("Discard").size(13))
                     .style(button::secondary)
                     .padding([5, 10])
-                    .on_press_maybe(free.then_some(Message::DropStashStart(selected.index))),
+                    .on_press_maybe(
+                        free.then_some(Message::Local(LocalMsg::DropStashStart(selected.index)))
+                    ),
             ]
             .spacing(6)
             .into()
@@ -845,7 +866,7 @@ impl LocalRepo {
             })
             .width(Fill)
             .padding([3, 6])
-            .on_press(Message::SelectStashFile(i))
+            .on_press(Message::Local(LocalMsg::SelectStashFile(i)))
             .into()
         });
         let files = scrollable(column(files).spacing(1))
@@ -890,7 +911,7 @@ impl LocalRepo {
                 row![
                     checkbox(is_staged).on_toggle_maybe(idle.then(|| {
                         let path = path.clone();
-                        move |stage| Message::ToggleStage(path.clone(), stage)
+                        move |stage| Message::Local(LocalMsg::ToggleStage(path.clone(), stage))
                     })),
                     button(label)
                         .style(if selected {
@@ -900,7 +921,7 @@ impl LocalRepo {
                         })
                         .width(Fill)
                         .padding([3, 6])
-                        .on_press(Message::SelectChange(path)),
+                        .on_press(Message::Local(LocalMsg::SelectChange(path))),
                 ]
                 .spacing(4)
                 .align_y(iced::Center)
@@ -917,21 +938,27 @@ impl LocalRepo {
             button(text("Stage all").size(12))
                 .style(button::secondary)
                 .padding([3, 8])
-                .on_press_maybe((idle && staged < total).then_some(Message::StageAll)),
+                .on_press_maybe(
+                    (idle && staged < total).then_some(Message::Local(LocalMsg::StageAll))
+                ),
             button(text("Unstage all").size(12))
                 .style(button::secondary)
                 .padding([3, 8])
-                .on_press_maybe((idle && staged > 0).then_some(Message::UnstageAll)),
+                .on_press_maybe(
+                    (idle && staged > 0).then_some(Message::Local(LocalMsg::UnstageAll))
+                ),
             button(text("Stash").size(12))
                 .style(button::secondary)
                 .padding([3, 8])
-                .on_press_maybe((idle && total > 0).then_some(Message::StashChanges)),
+                .on_press_maybe(
+                    (idle && total > 0).then_some(Message::Local(LocalMsg::StashChanges))
+                ),
             button(text("Discard all…").size(12))
                 .style(button::secondary)
                 .padding([3, 8])
                 .on_press_maybe(
                     (idle && total > 0 && self.has_commits && *draft.branch_ui == BranchUi::Idle)
-                        .then_some(Message::DiscardAllStart)
+                        .then_some(Message::Local(LocalMsg::DiscardAllStart))
                 ),
         ]
         .spacing(6)
@@ -959,22 +986,24 @@ impl LocalRepo {
                 "Amend last commit"
             })
             .text_size(12)
-            .on_toggle_maybe((idle && self.can_amend()).then_some(Message::AmendToggled));
+            .on_toggle_maybe(
+                (idle && self.can_amend()).then_some(|v| LocalMsg::AmendToggled(v).into()),
+            );
         let commit_box = column![
             text_input("Summary (required)", draft.summary)
-                .on_input(Message::CommitSummaryChanged)
-                .on_submit_maybe(can_commit.then_some(Message::Commit))
+                .on_input(|v| LocalMsg::CommitSummaryChanged(v).into())
+                .on_submit_maybe(can_commit.then_some(Message::Local(LocalMsg::Commit)))
                 .padding(8),
             text_editor(draft.body)
                 .placeholder("Description")
-                .on_action(Message::CommitBodyAction)
+                .on_action(|v| LocalMsg::CommitBodyAction(v).into())
                 .height(Length::Fixed(80.0))
                 .padding(8),
             amend_box,
             button(text(commit_label).width(Fill).align_x(iced::Center))
                 .width(Fill)
                 .padding([8, 12])
-                .on_press_maybe(can_commit.then_some(Message::Commit)),
+                .on_press_maybe(can_commit.then_some(Message::Local(LocalMsg::Commit))),
         ]
         .spacing(6);
 
@@ -1003,7 +1032,7 @@ impl LocalRepo {
                         .padding([3, 8])
                         .on_press_maybe(
                             (idle && self.has_commits)
-                                .then(|| Message::Discard(vec![path.clone()]))
+                                .then(|| Message::Local(LocalMsg::Discard(vec![path.clone()])))
                         ),
                 ]
                 .spacing(8)

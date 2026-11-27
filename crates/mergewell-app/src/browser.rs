@@ -5,6 +5,7 @@ use iced::widget::{Space, button, column, container, row, rule, scrollable, text
 use iced::{Element, Fill, Font, Length};
 use mergewell_forge::{CommitSummary, EntryKind, FileContent, LanguageShare, Tree};
 
+use crate::BrowseMsg;
 use crate::commit::CommitView;
 use crate::highlight;
 use crate::{Message, bold};
@@ -204,7 +205,7 @@ impl Browser {
             return column![
                 row![
                     button("← Back")
-                        .on_press(Message::CloseFile)
+                        .on_press(Message::Browse(BrowseMsg::CloseFile))
                         .padding([4, 10]),
                     crumbs
                 ]
@@ -219,19 +220,23 @@ impl Browser {
         let mut list = column![].spacing(2);
         if !self.dir.is_empty() {
             let parent = self.dir.rsplit_once('/').map_or("", |(p, _)| p).to_string();
-            list = list.push(entry_button("..", "", Message::OpenDir(parent)));
+            list = list.push(entry_button(
+                "..",
+                "",
+                Message::Browse(BrowseMsg::OpenDir(parent)),
+            ));
         }
         for e in self.tree.children(&self.dir) {
             let (label, size, msg) = match e.kind {
                 EntryKind::Dir => (
                     format!("{}/", e.name()),
                     String::new(),
-                    Message::OpenDir(e.path.clone()),
+                    Message::Browse(BrowseMsg::OpenDir(e.path.clone())),
                 ),
                 EntryKind::File => (
                     e.name().to_string(),
                     e.size.map(human_size).unwrap_or_default(),
-                    Message::OpenFile(e.path.clone()),
+                    Message::Browse(BrowseMsg::OpenFile(e.path.clone())),
                 ),
                 EntryKind::Submodule => {
                     list = list.push(
@@ -329,7 +334,7 @@ impl Browser {
             .style(button::text)
             .width(Fill)
             .padding([4, 8])
-            .on_press(Message::OpenCommit(c.sha.clone()))
+            .on_press(Message::Browse(BrowseMsg::OpenCommit(c.sha.clone())))
             .into()
         });
         scrollable(column(rows).spacing(2)).height(Fill).into()
@@ -342,7 +347,11 @@ pub fn tab_button<'a>(
     tab: Tab,
     active: Tab,
 ) -> Element<'a, Message> {
-    flat_tab(label, tab == active, Message::TabSelected(tab))
+    flat_tab(
+        label,
+        tab == active,
+        Message::Browse(BrowseMsg::TabSelected(tab)),
+    )
 }
 
 /// A flat tab: plain text, with the active one coloured and underlined.
@@ -414,7 +423,7 @@ fn breadcrumbs<'a>(dir: &str, file: Option<&str>) -> Element<'a, Message> {
         button(text("root").size(14))
             .style(button::text)
             .padding([2, 6])
-            .on_press(Message::OpenDir(String::new()))
+            .on_press(Message::Browse(BrowseMsg::OpenDir(String::new())))
     ]
     .spacing(2)
     .align_y(iced::Center);
@@ -428,7 +437,7 @@ fn breadcrumbs<'a>(dir: &str, file: Option<&str>) -> Element<'a, Message> {
             button(text(part.to_string()).size(14))
                 .style(button::text)
                 .padding([2, 6])
-                .on_press(Message::OpenDir(acc.clone())),
+                .on_press(Message::Browse(BrowseMsg::OpenDir(acc.clone()))),
         );
     }
     if let Some(file) = file {

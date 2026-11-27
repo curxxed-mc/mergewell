@@ -8,6 +8,7 @@ use iced::{Element, Fill, Length};
 use mergewell_core::FileDiff;
 use mergewell_forge::{MergeMethod, PullRequest};
 
+use crate::PrMsg;
 use crate::commit::PreparedDiff;
 use crate::{Message, bold};
 
@@ -222,7 +223,7 @@ impl PrPanel {
             button(text("Refresh").size(13))
                 .style(button::secondary)
                 .padding([5, 10])
-                .on_press_maybe((!self.loading).then_some(Message::PrsRefresh)),
+                .on_press_maybe((!self.loading).then_some(Message::Prs(PrMsg::PrsRefresh))),
         ]
         .spacing(8)
         .align_y(iced::Center);
@@ -242,7 +243,7 @@ impl PrPanel {
                         .size(13),
                     )
                     .padding([5, 10])
-                    .on_press(Message::OpenPr(existing.number)),
+                    .on_press(Message::Prs(PrMsg::OpenPr(existing.number))),
                 );
             } else if ctx.default_branch == Some(branch) {
                 hint = Some(
@@ -259,7 +260,8 @@ impl PrPanel {
                     button(text(format!("New {} from {branch}", noun.singular())).size(13))
                         .padding([5, 10])
                         .on_press_maybe(
-                            (idle && self.list.is_some()).then_some(Message::NewPrStart),
+                            (idle && self.list.is_some())
+                                .then_some(Message::Prs(PrMsg::NewPrStart)),
                         ),
                 );
                 if !ctx.pushed {
@@ -310,7 +312,7 @@ impl PrPanel {
                     .style(button::text)
                     .width(Fill)
                     .padding([6, 8])
-                    .on_press(Message::OpenPr(p.number))
+                    .on_press(Message::Prs(PrMsg::OpenPr(p.number)))
                     .into()
                 }))
                 .spacing(2),
@@ -338,7 +340,7 @@ impl PrPanel {
             button(text(format!("← {}", noun.plural_title())).size(13))
                 .style(button::secondary)
                 .padding([5, 10])
-                .on_press(Message::ClosePr),
+                .on_press(Message::Prs(PrMsg::ClosePr)),
             text(format!("{} {}", noun.number(p.number), p.title))
                 .size(18)
                 .font(bold())
@@ -354,7 +356,7 @@ impl PrPanel {
             actions = actions.push(
                 button(text(format!("Check out as {}", noun.local_branch(p.number))).size(13))
                     .padding([5, 10])
-                    .on_press_maybe(idle.then_some(Message::CheckoutPr(p.number))),
+                    .on_press_maybe(idle.then_some(Message::Prs(PrMsg::CheckoutPr(p.number)))),
             );
         }
 
@@ -416,7 +418,7 @@ impl PrPanel {
                         })
                         .width(Fill)
                         .padding([3, 6])
-                        .on_press(Message::SelectPrFile(i))
+                        .on_press(Message::Prs(PrMsg::SelectPrFile(i)))
                         .into()
                     }))
                     .spacing(1),
@@ -482,11 +484,11 @@ impl PrPanel {
                             button::primary
                         })
                         .padding([5, 12])
-                        .on_press_maybe(free.then_some(Message::PrRun(action))),
+                        .on_press_maybe(free.then_some(Message::Prs(PrMsg::PrRun(action)))),
                     button(text("Cancel").size(13))
                         .style(button::secondary)
                         .padding([5, 12])
-                        .on_press(Message::PrCancelConfirm),
+                        .on_press(Message::Prs(PrMsg::PrCancelConfirm)),
                 ]
                 .spacing(8)
                 .align_y(iced::Center),
@@ -502,7 +504,9 @@ impl PrPanel {
                 .push(
                     button(text("Mark as ready").size(13))
                         .padding([5, 12])
-                        .on_press_maybe(free.then_some(Message::PrRun(PrAction::MarkReady))),
+                        .on_press_maybe(
+                            free.then_some(Message::Prs(PrMsg::PrRun(PrAction::MarkReady))),
+                        ),
                 )
                 .push(
                     text("Drafts can't be merged until they're marked ready.")
@@ -512,11 +516,9 @@ impl PrPanel {
         } else {
             bar = bar
                 .push(
-                    pick_list(
-                        self.merge_methods.as_slice(),
-                        self.merge_method,
-                        Message::PrMergeMethod,
-                    )
+                    pick_list(self.merge_methods.as_slice(), self.merge_method, |v| {
+                        PrMsg::PrMergeMethod(v).into()
+                    })
                     .text_size(13)
                     .padding([5, 10]),
                 )
@@ -524,14 +526,16 @@ impl PrPanel {
                     checkbox(self.delete_branch && !p.from_fork)
                         .label(format!("Delete {} after merge", p.source_branch))
                         .text_size(13)
-                        .on_toggle_maybe((!p.from_fork).then_some(Message::PrDeleteBranch)),
+                        .on_toggle_maybe(
+                            (!p.from_fork).then_some(|v| PrMsg::PrDeleteBranch(v).into()),
+                        ),
                 )
                 .push(
                     button(text("Merge…").size(13))
                         .padding([5, 12])
                         .on_press_maybe(
                             (free && self.merge_method.is_some())
-                                .then_some(Message::PrConfirm(PrAction::Merge)),
+                                .then_some(Message::Prs(PrMsg::PrConfirm(PrAction::Merge))),
                         ),
                 );
         }
@@ -539,7 +543,7 @@ impl PrPanel {
             button(text("Close…").size(13))
                 .style(button::secondary)
                 .padding([5, 12])
-                .on_press_maybe(free.then_some(Message::PrConfirm(PrAction::Close))),
+                .on_press_maybe(free.then_some(Message::Prs(PrMsg::PrConfirm(PrAction::Close)))),
         );
         if self.acting {
             bar = bar.push(text("Working…").size(12).style(text::secondary));
@@ -556,27 +560,25 @@ impl PrPanel {
                 .font(bold()),
             row![
                 text(format!("From {} into", form.source)).size(14),
-                pick_list(
-                    form.targets.as_slice(),
-                    Some(form.target.clone()),
-                    Message::NewPrTarget
-                )
+                pick_list(form.targets.as_slice(), Some(form.target.clone()), |v| {
+                    PrMsg::NewPrTarget(v).into()
+                })
                 .padding([5, 10]),
             ]
             .spacing(8)
             .align_y(iced::Center),
             text_input("Title", &form.title)
-                .on_input(Message::NewPrTitle)
+                .on_input(|v| PrMsg::NewPrTitle(v).into())
                 .padding(8),
             text_editor(&form.body)
                 .placeholder("Description (optional)")
-                .on_action(Message::NewPrBody)
+                .on_action(|v| PrMsg::NewPrBody(v).into())
                 .height(Length::Fixed(160.0))
                 .padding(8),
             checkbox(form.draft)
                 .label("Open as a draft")
                 .text_size(13)
-                .on_toggle(Message::NewPrDraft),
+                .on_toggle(|v| PrMsg::NewPrDraft(v).into()),
             row![
                 button(text(if form.submitting {
                     "Creating…".to_string()
@@ -584,11 +586,11 @@ impl PrPanel {
                     format!("Create {}", noun.singular())
                 }))
                 .padding([8, 16])
-                .on_press_maybe(can_submit.then_some(Message::NewPrSubmit)),
+                .on_press_maybe(can_submit.then_some(Message::Prs(PrMsg::NewPrSubmit))),
                 button("Cancel")
                     .style(button::secondary)
                     .padding([8, 16])
-                    .on_press(Message::NewPrCancel),
+                    .on_press(Message::Prs(PrMsg::NewPrCancel)),
             ]
             .spacing(8),
         ]

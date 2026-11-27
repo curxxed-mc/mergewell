@@ -16,12 +16,13 @@ use mergewell_core::Repository;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
+use crate::LocalMsg;
 use crate::Message;
 
 /// How long to wait for a burst of saves to settle before refreshing.
 const DEBOUNCE: Duration = Duration::from_millis(400);
 
-/// Emits [`Message::FilesChanged`] whenever relevant files in `workdir` change.
+/// Emits [`Message::Local(LocalMsg::FilesChanged)`] whenever relevant files in `workdir` change.
 pub fn repo(workdir: PathBuf) -> Subscription<Message> {
     Subscription::run_with(workdir, watch_stream)
 }
@@ -34,7 +35,11 @@ fn watch_stream(workdir: &PathBuf) -> impl iced::futures::Stream<Item = Message>
         let (tx, mut rx) = mpsc::unbounded::<()>();
         std::thread::spawn(move || watch_thread(workdir, tx));
         while rx.next().await.is_some() {
-            if output.send(Message::FilesChanged).await.is_err() {
+            if output
+                .send(Message::Local(LocalMsg::FilesChanged))
+                .await
+                .is_err()
+            {
                 break;
             }
         }

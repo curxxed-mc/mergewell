@@ -4,6 +4,7 @@ use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Color, Element, Fill, Font, Length};
 use mergewell_core::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
 
+use crate::BrowseMsg;
 use crate::highlight;
 use crate::{Message, bold};
 
@@ -53,7 +54,7 @@ impl CommitView {
 
     pub fn view(&self) -> Element<'_, Message> {
         let back = button("← Commits")
-            .on_press(Message::CloseCommit)
+            .on_press(Message::Browse(BrowseMsg::CloseCommit))
             .padding([4, 10]);
 
         let Some(detail) = &self.detail else {
@@ -136,7 +137,7 @@ impl CommitView {
                 })
                 .width(Fill)
                 .padding([4, 8])
-                .on_press(Message::SelectDiffFile(i))
+                .on_press(Message::Browse(BrowseMsg::SelectDiffFile(i)))
                 .into()
         });
 

@@ -1,0 +1,580 @@
+//! Working in a repo on disk: staging, committing, branches, stashes, syncing, discard and undo.
+
+use std::path::Path;
+
+use iced::Task;
+use iced::widget::text_editor;
+use mergewell_core::{PullOutcome, Repository, SwitchMode};
+
+use crate::local::{BranchOption, BranchUi, LocalRepo, RepoAction};
+use crate::{App, Message, Undo, View, in_background};
+
+/// Working in a repo on disk: staging, committing, branches, stashes, syncing, discard and undo.
+#[derive(Debug, Clone)]
+pub enum LocalMsg {
+    Refresh,
+    Fetch,
+    Pull,
+    Push,
+    SelectChange(String),
+    ToggleStage(String, bool),
+    StageAll,
+    UnstageAll,
+    CommitSummaryChanged(String),
+    CommitBodyAction(text_editor::Action),
+    Commit,
+    Committed(Result<String, String>),
+    BranchPicked(BranchOption),
+    SwitchBranch(String, SwitchMode),
+    BranchUiCancel,
+    NewBranchStart,
+    RenameBranchStart,
+    BranchNameInput(String),
+    BranchNameSubmit,
+    DeleteBranchStart,
+    DeleteBranchConfirm,
+    StashChanges,
+    RestoreStash(usize),
+    DropStashStart(usize),
+    DropStashConfirm(usize),
+    DeleteRemoteToggled(bool),
+    /// The watcher saw relevant changes on disk.
+    FilesChanged,
+    RepoMenu(RepoAction),
+    /// Throws away changes to these files, keeping a backup.
+    Discard(Vec<String>),
+    DiscardAllStart,
+    AmendToggled(bool),
+    UndoCommit,
+    /// The status bar's Undo button.
+    Undo,
+    SelectStash(usize),
+    SelectStashFile(usize),
+    RemoteDone(Result<String, String>),
+}
+
+impl From<LocalMsg> for Message {
+    fn from(msg: LocalMsg) -> Self {
+        Message::Local(msg)
+    }
+}
+
+impl App {
+    pub(crate) fn update_local(&mut self, msg: LocalMsg) -> Task<Message> {
+        match msg {
+            LocalMsg::Discard(paths) => {
+                self.branch_ui = BranchUi::Idle;
+                let n = paths.len();
+                let ok = self.with_local_repo(|repo, changes| {
+                    let picked: Vec<&mergewell_core::FileChange> =
+                        changes.iter().filter(|c| paths.contains(&c.path)).collect();
+                    repo.discard(&picked)
+                });
+                if ok {
+                    self.notice = Some(match paths.as_slice() {
+                        [one] => format!("Discarded changes to {one}."),
+                        _ => format!("Discarded {n} changes."),
+                    });
+                    self.undo = Some(Undo::Discard);
+                }
+            }
+            LocalMsg::DiscardAllStart => self.branch_ui = BranchUi::ConfirmDiscardAll,
+            LocalMsg::AmendToggled(on) => {
+                self.amend = on;
+                // Start from the last commit's message, unless one's typed.
+                if on
+                    && self.commit_summary.trim().is_empty()
+                    && let View::Local(local) = &self.view
+                    && let Ok((summary, body)) = Repository::discover(&local.workdir)
+                        .and_then(|repo| repo.last_commit_message())
+                {
+                    self.commit_summary = summary;
+                    self.commit_body = text_editor::Content::with_text(&body);
+                }
+            }
+            LocalMsg::UndoCommit => {
+                let mut message = None;
+                let ok = self.with_local_repo(|repo, _| {
+                    message = Some(repo.undo_last_commit()?);
+                    Ok(())
+                });
+                if ok && let Some((summary, body)) = message {
+                    self.notice = Some(format!(
+                        "Undid \"{summary}\". Its changes are staged and its message is back in the box."
+                    ));
+                    self.commit_summary = summary;
+                    self.commit_body = text_editor::Content::with_text(&body);
+                    self.amend = false;
+                }
+            }
+            LocalMsg::Undo => match self.undo.take() {
+                Some(Undo::Discard) => {
+                    if self.with_local_repo(|repo, _| repo.undo_discard()) {
+                        self.notice = Some("Brought the discarded changes back.".into());
+                    }
+                }
+                Some(Undo::Commit) => return self.update(Message::Local(LocalMsg::UndoCommit)),
+                None => {}
+            },
+            LocalMsg::RepoMenu(action) => {
+                self.menu_open = false;
+                return self.update(match action {
+                    RepoAction::NewBranch => Message::Local(LocalMsg::NewBranchStart),
+                    RepoAction::RenameBranch => Message::Local(LocalMsg::RenameBranchStart),
+                    RepoAction::DeleteBranch => Message::Local(LocalMsg::DeleteBranchStart),
+                    RepoAction::UndoCommit => Message::Local(LocalMsg::UndoCommit),
+                    RepoAction::Refresh => Message::Local(LocalMsg::Refresh),
+                    RepoAction::OpenOnWeb(url) => Message::OpenWeb(url),
+                    RepoAction::OpenFolder | RepoAction::OpenTerminal => {
+                        let View::Local(local) = &self.view else {
+                            return Task::none();
+                        };
+                        let result = if action == RepoAction::OpenFolder {
+                            std::process::Command::new("xdg-open")
+                                .arg(&local.workdir)
+                                .spawn()
+                                .map(|_| ())
+                                .map_err(|e| format!("Couldn't open the folder: {e}"))
+                        } else {
+                            open_terminal(&local.workdir)
+                        };
+                        if let Err(e) = result {
+                            self.error = Some(e);
+                        }
+                        return Task::none();
+                    }
+                });
+            }
+            LocalMsg::Refresh => self.reload(),
+            LocalMsg::Fetch => {
+                return self.run_local("Fetching…", |repo| {
+                    repo.fetch()?;
+                    Ok("Fetched.".into())
+                });
+            }
+            LocalMsg::Pull => {
+                return self.run_local("Pulling…", |repo| {
+                    Ok(match repo.pull()? {
+                        PullOutcome::UpToDate => "Already up to date.".into(),
+                        PullOutcome::FastForwarded { commits: 1 } => "Pulled 1 commit.".into(),
+                        PullOutcome::FastForwarded { commits } => {
+                            format!("Pulled {commits} commits.")
+                        }
+                    })
+                });
+            }
+            LocalMsg::Push => {
+                return self.run_local("Pushing…", |repo| {
+                    repo.push()?;
+                    Ok("Pushed.".into())
+                });
+            }
+            LocalMsg::SelectChange(path) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_change(path);
+                }
+            }
+            LocalMsg::ToggleStage(path, stage) => {
+                self.with_local_repo(|repo, changes| {
+                    let Some(change) = changes.iter().find(|c| c.path == path) else {
+                        return Ok(());
+                    };
+                    if stage {
+                        repo.stage(&[change])
+                    } else {
+                        repo.unstage(&[change])
+                    }
+                });
+            }
+            LocalMsg::StageAll => {
+                self.with_local_repo(|repo, _| repo.stage_all());
+            }
+            LocalMsg::UnstageAll => {
+                self.with_local_repo(|repo, _| repo.unstage_all());
+            }
+            LocalMsg::CommitSummaryChanged(v) => self.commit_summary = v,
+            LocalMsg::CommitBodyAction(action) => self.commit_body.perform(action),
+            LocalMsg::Commit => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let summary = self.commit_summary.trim().to_string();
+                let amend = self.amend && local.can_amend();
+                if summary.is_empty() || (!amend && local.staged_count() == 0) {
+                    return Task::none();
+                }
+                let body = self.commit_body.text();
+                let workdir = local.workdir.clone();
+                self.busy = Some(if amend {
+                    "Amending…"
+                } else {
+                    "Committing…"
+                });
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        if amend {
+                            repo.amend(&summary, &body)
+                        } else {
+                            repo.commit(&summary, &body)
+                        }
+                        .map_err(|e| e.to_string())
+                    }),
+                    |v| LocalMsg::Committed(v).into(),
+                );
+            }
+            LocalMsg::Committed(result) => {
+                self.busy = None;
+                match result {
+                    Ok(sha) => {
+                        self.notice = Some(format!(
+                            "{} {}: {}",
+                            if self.amend { "Amended" } else { "Committed" },
+                            sha.get(..7).unwrap_or(&sha),
+                            self.commit_summary.trim()
+                        ));
+                        self.commit_summary.clear();
+                        self.commit_body = text_editor::Content::new();
+                        self.amend = false;
+                        self.undo = Some(Undo::Commit);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+            }
+            LocalMsg::BranchPicked(option) => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                if local.current_branch() == Some(option.name.as_str()) {
+                    return Task::none();
+                }
+                if local.changes().is_empty() {
+                    self.switch_branch(option.name, SwitchMode::BringChanges);
+                } else {
+                    self.branch_ui = BranchUi::ConfirmSwitch {
+                        target: option.name,
+                    };
+                }
+            }
+            LocalMsg::SwitchBranch(target, mode) => self.switch_branch(target, mode),
+            LocalMsg::BranchUiCancel => self.branch_ui = BranchUi::Idle,
+            LocalMsg::NewBranchStart => {
+                self.branch_ui = BranchUi::NewBranch {
+                    name: String::new(),
+                    error: None,
+                };
+            }
+            LocalMsg::RenameBranchStart => {
+                if let View::Local(local) = &self.view {
+                    self.branch_ui = BranchUi::Rename {
+                        name: local.current_branch().unwrap_or_default().to_string(),
+                        error: None,
+                    };
+                }
+            }
+            LocalMsg::BranchNameInput(value) => match &mut self.branch_ui {
+                BranchUi::NewBranch { name, error } | BranchUi::Rename { name, error } => {
+                    *name = value;
+                    *error = None;
+                }
+                _ => {}
+            },
+            LocalMsg::BranchNameSubmit => self.submit_branch_name(),
+            LocalMsg::DeleteBranchStart => self.start_delete_branch(),
+            LocalMsg::DeleteBranchConfirm => {
+                if let BranchUi::ConfirmDelete {
+                    name,
+                    switch_to,
+                    also_remote,
+                    upstream,
+                    ..
+                } = std::mem::take(&mut self.branch_ui)
+                {
+                    let also_remote = also_remote && upstream.is_some();
+                    // Deleting on the remote needs the network, so run it in
+                    // the background either way.
+                    return self.run_local("Deleting branch…", move |repo| {
+                        repo.switch_branch(&switch_to, SwitchMode::BringChanges)?;
+                        if also_remote {
+                            repo.delete_remote_branch(&name)?;
+                        }
+                        repo.delete_branch(&name)?;
+                        Ok(match upstream.filter(|_| also_remote) {
+                            Some(up) => format!("Deleted branch {name} and {up}."),
+                            None => format!("Deleted branch {name}."),
+                        })
+                    });
+                }
+            }
+            LocalMsg::DeleteRemoteToggled(on) => {
+                if let BranchUi::ConfirmDelete { also_remote, .. } = &mut self.branch_ui {
+                    *also_remote = on;
+                }
+            }
+            LocalMsg::FilesChanged => {
+                // A background operation reloads when it finishes; don't
+                // refresh underneath it.
+                if self.busy.is_none() {
+                    self.reload();
+                }
+            }
+            LocalMsg::SelectStash(index) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_stash(index);
+                }
+            }
+            LocalMsg::SelectStashFile(index) => {
+                if let View::Local(repo) = &mut self.view {
+                    repo.select_stash_file(index);
+                }
+            }
+            LocalMsg::StashChanges => {
+                if self.with_local_repo(|repo, _| repo.stash_changes()) {
+                    self.notice = Some(
+                        "Stashed your changes on this branch. Restore them from the banner above."
+                            .into(),
+                    );
+                }
+            }
+            LocalMsg::RestoreStash(index) => {
+                if self.with_local_repo(|repo, _| repo.restore_stash(index)) {
+                    self.notice = Some("Restored your stashed changes.".into());
+                }
+            }
+            LocalMsg::DropStashStart(index) => {
+                self.branch_ui = BranchUi::ConfirmDropStash { index };
+            }
+            LocalMsg::DropStashConfirm(index) => {
+                if self.with_local_repo(|repo, _| repo.drop_stash(index)) {
+                    self.notice = Some("Discarded the stashed changes.".into());
+                }
+                self.branch_ui = BranchUi::Idle;
+            }
+            LocalMsg::RemoteDone(result) => {
+                self.busy = None;
+                match result {
+                    Ok(msg) => self.notice = Some(msg),
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+            }
+        }
+        Task::none()
+    }
+}
+
+impl App {
+    /// Runs a quick local Git change (staging, branches, stashes) on the open
+    /// repo, then refreshes. Returns whether it succeeded; errors are shown.
+    pub(crate) fn with_local_repo(
+        &mut self,
+        op: impl FnOnce(&Repository, &[mergewell_core::FileChange]) -> mergewell_core::Result<()>,
+    ) -> bool {
+        let View::Local(local) = &self.view else {
+            return false;
+        };
+        let result =
+            Repository::discover(&local.workdir).and_then(|repo| op(&repo, local.changes()));
+        self.clear_messages();
+        let ok = match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        };
+        self.reload();
+        ok
+    }
+
+    pub(crate) fn switch_branch(&mut self, target: String, mode: SwitchMode) {
+        let ok = self.with_local_repo(|repo, _| repo.switch_branch(&target, mode));
+        self.branch_ui = BranchUi::Idle;
+        if ok {
+            self.notice = Some(match mode {
+                SwitchMode::StashChanges => format!(
+                    "Switched to {target}. Your changes are stashed on the previous branch."
+                ),
+                SwitchMode::BringChanges => format!("Switched to {target}."),
+            });
+        } else if mode == SwitchMode::BringChanges
+            && let Some(e) = &mut self.error
+        {
+            e.push_str("\n\nTip: choose \"Stash\" to put your changes aside first.");
+        }
+    }
+
+    /// Creates or renames a branch from the name box.
+    pub(crate) fn submit_branch_name(&mut self) {
+        let View::Local(local) = &self.view else {
+            return;
+        };
+        let (creating, name) = match &self.branch_ui {
+            BranchUi::NewBranch { name, .. } => (true, name.trim().to_string()),
+            BranchUi::Rename { name, .. } => (false, name.trim().to_string()),
+            _ => return,
+        };
+        if !creating && local.current_branch() == Some(name.as_str()) {
+            self.branch_ui = BranchUi::Idle;
+            return;
+        }
+        let result = Repository::discover(&local.workdir)
+            .map_err(|e| e.to_string())
+            .and_then(|repo| {
+                repo.validate_new_branch_name(&name)?;
+                if creating {
+                    repo.create_branch(&name)
+                } else {
+                    repo.rename_current_branch(&name)
+                }
+                .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.clear_messages();
+                self.notice = Some(if creating {
+                    format!("Created and switched to {name}.")
+                } else {
+                    format!("Renamed the branch to {name}.")
+                });
+                self.branch_ui = BranchUi::Idle;
+                self.reload();
+            }
+            Err(e) => {
+                if let BranchUi::NewBranch { error, .. } | BranchUi::Rename { error, .. } =
+                    &mut self.branch_ui
+                {
+                    *error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Works out where to go after deleting the current branch and what
+    /// would be lost, then asks for confirmation.
+    pub(crate) fn start_delete_branch(&mut self) {
+        let View::Local(local) = &self.view else {
+            return;
+        };
+        let Some(name) = local.current_branch().map(str::to_string) else {
+            return;
+        };
+        if !local.changes().is_empty() {
+            self.clear_messages();
+            self.error = Some("Commit or stash your changes before deleting this branch.".into());
+            return;
+        }
+        let branches = local.branches();
+        let switch_to = branches
+            .default
+            .clone()
+            .filter(|d| *d != name && branches.exists(d))
+            .or_else(|| {
+                branches
+                    .local
+                    .iter()
+                    .find(|b| b.name != name)
+                    .map(|b| b.name.clone())
+            });
+        let Some(switch_to) = switch_to else {
+            self.error = Some(format!(
+                "{name} is the only branch, so there's nowhere to switch to."
+            ));
+            return;
+        };
+        let repo = Repository::discover(&local.workdir).ok();
+        let unmerged = repo
+            .as_ref()
+            .and_then(|r| r.unmerged_commits(&name, &switch_to).ok())
+            .unwrap_or(0);
+        let unmerged_total = repo
+            .as_ref()
+            .and_then(|r| r.commits_not_on(&name, &switch_to).ok())
+            .unwrap_or(0);
+        // Only offer deleting on the remote if the remote branch still exists.
+        let upstream_gone = branches.current().is_some_and(|b| b.upstream_gone);
+        let upstream = repo
+            .as_ref()
+            .and_then(|r| r.upstream_of(&name))
+            .filter(|_| !upstream_gone)
+            .map(|(remote, branch)| format!("{remote}/{branch}"));
+        self.clear_messages();
+        self.branch_ui = BranchUi::ConfirmDelete {
+            name,
+            switch_to,
+            unmerged,
+            upstream,
+            unmerged_total,
+            also_remote: false,
+        };
+    }
+
+    /// Runs a network operation on the open local repository off the UI thread.
+    pub(crate) fn run_local(
+        &mut self,
+        label: &'static str,
+        op: impl FnOnce(&Repository) -> mergewell_core::Result<String> + Send + 'static,
+    ) -> Task<Message> {
+        let View::Local(local) = &self.view else {
+            return Task::none();
+        };
+        let workdir = local.workdir.clone();
+        self.busy = Some(label);
+        self.clear_messages();
+        Task::perform(
+            in_background(move || {
+                let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                op(&repo).map_err(|e| e.to_string())
+            }),
+            |v| LocalMsg::RemoteDone(v).into(),
+        )
+    }
+
+    pub(crate) fn reload(&mut self) {
+        if let View::Local(local) = &self.view {
+            match local.reloaded() {
+                Ok(repo) => self.view = View::Local(self.with_forge(repo)),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+    }
+
+    /// Fills in the forge for a repo on disk, including self-hosted hosts
+    /// you have an account on.
+    pub(crate) fn with_forge(&self, mut repo: LocalRepo) -> LocalRepo {
+        let forge = repo.remote_url().and_then(|u| self.detect_forge(u));
+        repo.set_forge(forge);
+        repo
+    }
+}
+
+/// Opens a terminal in `dir`: `$TERMINAL` if set, else the first common
+/// one installed. Terminals start in their working directory.
+pub(crate) fn open_terminal(dir: &Path) -> Result<(), String> {
+    let mut candidates: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
+    candidates.extend(
+        [
+            "konsole",
+            "gnome-terminal",
+            "kgx",
+            "xfce4-terminal",
+            "ptyxis",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "foot",
+            "xterm",
+        ]
+        .map(String::from),
+    );
+    for term in candidates {
+        match std::process::Command::new(&term).current_dir(dir).spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Couldn't open {term}: {e}")),
+        }
+    }
+    Err("No terminal found. Set $TERMINAL to the one you use.".into())
+}

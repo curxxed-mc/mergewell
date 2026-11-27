@@ -3,6 +3,7 @@
 use iced::widget::{Space, button, column, container, row, rule, scrollable, text};
 use iced::{Border, Color, Element, Fill, Length, Theme};
 
+use crate::SettingsMsg;
 use crate::browser::flat_tab;
 use crate::{Message, bold};
 
@@ -30,7 +31,7 @@ pub fn view<'a>(
     let header = row![
         text("Settings").size(24).font(bold()).width(Fill),
         button("Done")
-            .on_press(Message::HideAccounts)
+            .on_press(Message::Settings(SettingsMsg::HideAccounts))
             .padding([8, 16]),
     ]
     .align_y(iced::Center);
@@ -40,12 +41,12 @@ pub fn view<'a>(
             flat_tab(
                 "Appearance",
                 tab == SettingsTab::Appearance,
-                Message::SettingsTabPicked(SettingsTab::Appearance)
+                Message::Settings(SettingsMsg::SettingsTabPicked(SettingsTab::Appearance))
             ),
             flat_tab(
                 "Accounts",
                 tab == SettingsTab::Accounts,
-                Message::SettingsTabPicked(SettingsTab::Accounts)
+                Message::Settings(SettingsMsg::SettingsTabPicked(SettingsTab::Accounts))
             ),
         ]
         .spacing(2),
@@ -71,7 +72,7 @@ fn appearance<'a>(
         "Light or dark, like your desktop",
         &Theme::Dark,
         chosen.is_none(),
-        Message::ThemePicked(None),
+        Message::Settings(SettingsMsg::ThemePicked(None)),
     );
     let cards = Theme::ALL.iter().map(|theme| {
         let name = theme.to_string();
@@ -86,7 +87,7 @@ fn appearance<'a>(
             mode,
             theme,
             selected,
-            Message::ThemePicked(Some(name)),
+            Message::Settings(SettingsMsg::ThemePicked(Some(name))),
         )
     });
     scrollable(
@@ -199,7 +200,7 @@ fn code_schemes<'a>(chosen: Option<&'a str>, current: &Theme) -> Element<'a, Mes
         default,
         background,
         chosen.is_none(),
-        Message::CodeThemePicked(None),
+        Message::Settings(SettingsMsg::CodeThemePicked(None)),
     );
     let cards = crate::highlight::schemes().map(|name| {
         code_card(
@@ -207,7 +208,7 @@ fn code_schemes<'a>(chosen: Option<&'a str>, current: &Theme) -> Element<'a, Mes
             name,
             background,
             chosen == Some(name),
-            Message::CodeThemePicked(Some(name.to_string())),
+            Message::Settings(SettingsMsg::CodeThemePicked(Some(name.to_string()))),
         )
     });
     row(std::iter::once(matching).chain(cards))
