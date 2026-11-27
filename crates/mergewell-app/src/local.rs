@@ -260,6 +260,59 @@ impl LocalRepo {
         self.selected = Some(path);
     }
 
+    pub fn can_fetch(&self) -> bool {
+        self.remote_url.is_some()
+    }
+
+    pub fn can_pull(&self) -> bool {
+        self.upstream.is_some()
+    }
+
+    /// Commits to push, or a branch with commits that was never pushed.
+    pub fn can_push(&self) -> bool {
+        match &self.upstream {
+            Some(up) => up.ahead > 0,
+            None => self.has_commits && self.branch.is_some() && self.remote_url.is_some(),
+        }
+    }
+
+    /// The tabs shown, in order (Ctrl+1… picks them by position).
+    pub fn tabs(&self) -> Vec<Tab> {
+        let mut tabs = vec![Tab::Changes, Tab::Files, Tab::Commits];
+        if self.forge.is_some() {
+            tabs.push(Tab::PullRequests);
+        }
+        if !self.stashes.is_empty() || self.tab == Tab::Stashes {
+            tabs.push(Tab::Stashes);
+        }
+        tabs
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The change `delta` rows from the selected one (or the first one),
+    /// for moving through the Changes list with the arrow keys.
+    pub fn neighbor_change(&self, delta: isize) -> Option<String> {
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|s| self.changes.iter().position(|c| &c.path == s));
+        let next = match current {
+            Some(i) => i.checked_add_signed(delta)?,
+            None => 0,
+        };
+        self.changes.get(next).map(|c| c.path.clone())
+    }
+
+    /// The selected change and whether it's staged.
+    pub fn selected_change(&self) -> Option<(String, bool)> {
+        let path = self.selected.as_ref()?;
+        let change = self.changes.iter().find(|c| &c.path == path)?;
+        Some((change.path.clone(), change.staged.is_some()))
+    }
+
     pub fn changes(&self) -> &[FileChange] {
         &self.changes
     }
@@ -350,15 +403,13 @@ impl LocalRepo {
             Some(up) if up.behind > 0 => format!("Pull ↓{}", up.behind),
             _ => "Pull".to_string(),
         };
-        let (push_label, can_push) = match &self.upstream {
-            Some(up) if up.ahead > 0 => (format!("Push ↑{}", up.ahead), true),
-            Some(_) => ("Push".to_string(), false),
+        let push_label = match &self.upstream {
+            Some(up) if up.ahead > 0 => format!("Push ↑{}", up.ahead),
+            Some(_) => "Push".to_string(),
             // A branch that's never been pushed: publish it.
-            None => (
-                "Publish branch".to_string(),
-                self.has_commits && self.branch.is_some() && self.remote_url.is_some(),
-            ),
+            None => "Publish branch".to_string(),
         };
+        let can_push = self.can_push();
         let behind = self.upstream.as_ref().is_some_and(|u| u.behind > 0);
         let selected = self.selected_option(self.branch_combo.options());
 
@@ -375,7 +426,7 @@ impl LocalRepo {
             button(text("Fetch").size(14))
                 .style(button::secondary)
                 .on_press_maybe(
-                    (idle && self.remote_url.is_some()).then_some(Message::Local(LocalMsg::Fetch))
+                    (idle && self.can_fetch()).then_some(Message::Local(LocalMsg::Fetch))
                 )
                 .padding([6, 12]),
             button(text(pull_label).size(14))
@@ -384,9 +435,7 @@ impl LocalRepo {
                 } else {
                     button::secondary
                 })
-                .on_press_maybe(
-                    (idle && self.upstream.is_some()).then_some(Message::Local(LocalMsg::Pull))
-                )
+                .on_press_maybe((idle && self.can_pull()).then_some(Message::Local(LocalMsg::Pull)))
                 .padding([6, 12]),
             button(text(push_label).size(14))
                 .style(if can_push {
@@ -421,26 +470,28 @@ impl LocalRepo {
     }
 
     pub fn view<'a>(&'a self, idle: bool, draft: CommitDraft<'a>) -> Element<'a, Message> {
-        let changes_label = format!("Changes ({})", self.changes.len());
-        let mut tabs = vec![
-            tab_button(changes_label, Tab::Changes, self.tab),
-            tab_button("Files", Tab::Files, self.tab),
-            tab_button("Commits", Tab::Commits, self.tab),
-        ];
-        if let Some(forge) = &self.forge {
-            tabs.push(tab_button(
-                crate::prs::Noun::from_kind(forge.kind).plural_title(),
-                Tab::PullRequests,
-                self.tab,
-            ));
-        }
-        if !self.stashes.is_empty() || self.tab == Tab::Stashes {
-            tabs.push(tab_button(
-                format!("Stashes ({})", self.stashes.len()),
-                Tab::Stashes,
-                self.tab,
-            ));
-        }
+        let tabs = self
+            .tabs()
+            .into_iter()
+            .map(|tab| {
+                let label = match tab {
+                    Tab::Changes => format!("Changes ({})", self.changes.len()),
+                    Tab::Files => "Files".into(),
+                    Tab::Commits => "Commits".into(),
+                    Tab::PullRequests => self
+                        .forge
+                        .as_ref()
+                        .map(|f| {
+                            crate::prs::Noun::from_kind(f.kind)
+                                .plural_title()
+                                .to_string()
+                        })
+                        .unwrap_or_default(),
+                    Tab::Stashes => format!("Stashes ({})", self.stashes.len()),
+                };
+                tab_button(label, tab, self.tab)
+            })
+            .collect();
         let place = match (&self.forge, &self.remote_url) {
             (Some(f), _) => format!("{} · {}", f.kind, f.full_name()),
             (None, Some(url)) => url.clone(),
@@ -997,6 +1048,17 @@ impl LocalRepo {
             text_editor(draft.body)
                 .placeholder("Description")
                 .on_action(|v| LocalMsg::CommitBodyAction(v).into())
+                // Ctrl+Enter commits from inside the description too.
+                .key_binding(move |press| {
+                    if press.modifiers.command()
+                        && press.key
+                            == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                    {
+                        can_commit.then(|| text_editor::Binding::Custom(LocalMsg::Commit.into()))
+                    } else {
+                        text_editor::Binding::from_key_press(press)
+                    }
+                })
                 .height(Length::Fixed(80.0))
                 .padding(8),
             amend_box,

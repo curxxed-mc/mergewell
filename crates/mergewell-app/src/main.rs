@@ -10,6 +10,7 @@ mod my_repos;
 mod prs;
 mod remote;
 mod settings;
+mod shortcuts;
 mod state;
 mod watch;
 
@@ -108,6 +109,8 @@ enum View {
 #[derive(Debug, Clone)]
 enum Message {
     OpenWeb(String),
+    /// A key press no widget used; see [`shortcuts`].
+    Key(iced::keyboard::Key, iced::keyboard::Modifiers),
     Escape,
     ClearMessages,
     ToggleMenu,
@@ -184,6 +187,11 @@ impl App {
             Message::OpenWeb(url) => {
                 if let Err(e) = std::process::Command::new("xdg-open").arg(&url).spawn() {
                     self.error = Some(format!("Couldn't open a browser: {e}"));
+                }
+            }
+            Message::Key(key, modifiers) => {
+                if let Some(message) = shortcuts::resolve(self, &key, modifiers) {
+                    return self.update(message);
                 }
             }
             Message::Escape => {
@@ -292,10 +300,9 @@ impl App {
             iced::Subscription::none()
         };
         let keys = iced::keyboard::listen().filter_map(|event| match event {
-            iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                ..
-            } => Some(Message::Escape),
+            iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                Some(Message::Key(key, modifiers))
+            }
             _ => None,
         });
         let system_theme =

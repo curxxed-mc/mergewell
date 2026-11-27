@@ -123,6 +123,15 @@ impl RemoteRepo {
     }
 
     /// The forge to load files and history from, with its client.
+    /// The tabs shown, in order (Ctrl+1… picks them by position).
+    pub fn tabs(&self) -> Vec<Tab> {
+        if self.loader().is_some() {
+            vec![Tab::Files, Tab::Commits, Tab::PullRequests]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn loader(&self) -> Option<(ForgeClient, RepoRef)> {
         Some((self.client.clone()?, self.forge.clone()?))
     }

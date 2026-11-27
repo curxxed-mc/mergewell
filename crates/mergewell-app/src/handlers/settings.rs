@@ -15,6 +15,8 @@ pub enum SettingsMsg {
     ShowAccounts,
     /// Opens Settings at the last section shown.
     ShowSettings,
+    /// Opens Settings at the keyboard shortcut list.
+    ShowShortcuts,
     /// Closes Settings.
     HideAccounts,
     SettingsTabPicked(settings::SettingsTab),
@@ -50,9 +52,15 @@ impl From<SettingsMsg> for Message {
 impl App {
     pub(crate) fn update_settings(&mut self, msg: SettingsMsg) -> Task<Message> {
         match msg {
-            SettingsMsg::ShowAccounts | SettingsMsg::ShowSettings => {
-                if matches!(msg, SettingsMsg::ShowAccounts) {
-                    self.settings_tab = settings::SettingsTab::Accounts;
+            SettingsMsg::ShowAccounts | SettingsMsg::ShowSettings | SettingsMsg::ShowShortcuts => {
+                match msg {
+                    SettingsMsg::ShowAccounts => {
+                        self.settings_tab = settings::SettingsTab::Accounts
+                    }
+                    SettingsMsg::ShowShortcuts => {
+                        self.settings_tab = settings::SettingsTab::Shortcuts;
+                    }
+                    _ => {}
                 }
                 self.my_repos.visible = false;
                 self.launcher_open = false;

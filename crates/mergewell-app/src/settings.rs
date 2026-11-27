@@ -12,6 +12,7 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     Accounts,
+    Shortcuts,
 }
 
 /// The theme saved as `name`, if it's one iced knows.
@@ -48,6 +49,11 @@ pub fn view<'a>(
                 tab == SettingsTab::Accounts,
                 Message::Settings(SettingsMsg::SettingsTabPicked(SettingsTab::Accounts))
             ),
+            flat_tab(
+                "Shortcuts",
+                tab == SettingsTab::Shortcuts,
+                Message::Settings(SettingsMsg::SettingsTabPicked(SettingsTab::Shortcuts))
+            ),
         ]
         .spacing(2),
         rule::horizontal(1),
@@ -56,8 +62,36 @@ pub fn view<'a>(
     let body = match tab {
         SettingsTab::Appearance => appearance(chosen, code_scheme, current),
         SettingsTab::Accounts => accounts,
+        SettingsTab::Shortcuts => shortcuts(),
     };
     column![header, tabs, body].spacing(14).into()
+}
+
+/// The keyboard shortcut list.
+fn shortcuts<'a>() -> Element<'a, Message> {
+    let rows = crate::shortcuts::LIST.iter().map(|(keys, what)| {
+        row![
+            container(text(*keys).size(13).font(iced::Font::MONOSPACE)).width(Length::Fixed(200.0)),
+            text(*what).size(13),
+        ]
+        .spacing(12)
+        .align_y(iced::Center)
+        .into()
+    });
+    scrollable(
+        column![
+            text(
+                "Ctrl is Cmd on macOS. Shortcuts don't fire while you're typing in a box, \
+                  except Ctrl+Enter in the commit description."
+            )
+            .size(12)
+            .style(text::secondary),
+            column(rows).spacing(8),
+        ]
+        .spacing(12),
+    )
+    .height(Fill)
+    .into()
 }
 
 /// "Follow system" plus a card for every built-in theme, each drawn in its
