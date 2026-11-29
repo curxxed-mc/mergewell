@@ -255,12 +255,14 @@ impl LocalRepo {
             .iter()
             .find(|c| c.path == path)
             .and_then(|change| {
-                Repository::discover(&self.workdir)
-                    .and_then(|r| r.working_diff(change))
+                let repo = Repository::discover(&self.workdir).ok()?;
+                // Until the Changes tab shows both sides: unstaged first.
+                repo.unstaged_diff(change)
                     .ok()
                     .flatten()
+                    .or_else(|| repo.staged_diff(change).ok().flatten())
             });
-        self.selected_diff = diff.map(PreparedDiff::new);
+        self.selected_diff = diff.map(|d| PreparedDiff::new(d.file));
         self.selected = Some(path);
     }
 

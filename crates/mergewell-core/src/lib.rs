@@ -7,6 +7,7 @@
 pub mod branches;
 pub mod credentials;
 pub mod diff;
+mod hunks;
 mod status;
 
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ pub use diff::{
     CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
     Selection, build_patch, parse_file_patch,
 };
+pub use hunks::WorkingDiff;
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -260,67 +262,6 @@ impl Repository {
         self.head_id().is_ok()
     }
 
-    /// The diff of an uncommitted change against the last commit, covering
-    /// both staged and unstaged edits. New (untracked) files show as fully
-    /// added. `None` if the file has no changes.
-    pub fn working_diff(&self, change: &FileChange) -> Result<Option<FileDiff>> {
-        if change.unstaged == Some(ChangeKind::Untracked) {
-            return Ok(Some(self.untracked_diff(&change.path)));
-        }
-        let mut paths = vec![change.path.as_str()];
-        if let Some(orig) = &change.original_path {
-            paths.push(orig);
-        }
-        let mut args = vec![
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--find-renames",
-        ];
-        if self.has_commits() {
-            args.push("HEAD");
-        } else {
-            args.push("--cached"); // nothing to compare against but the index
-        }
-        args.push("--");
-        args.extend(paths);
-        let out = self.git(&args)?;
-        Ok(diff::parse_git_diff(&out)
-            .into_iter()
-            .find(|f| f.path == change.path)
-            .or_else(|| diff::parse_git_diff(&out).into_iter().next()))
-    }
-
-    fn untracked_diff(&self, path: &str) -> FileDiff {
-        let bytes = std::fs::read(self.workdir.join(path)).unwrap_or_default();
-        let binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
-        let (patch, additions) = if binary || bytes.is_empty() {
-            (None, 0)
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().collect();
-            let mut patch = format!("@@ -0,0 +1,{} @@\n", lines.len());
-            for line in &lines {
-                patch.push('+');
-                patch.push_str(line);
-                patch.push('\n');
-            }
-            (Some(patch), lines.len())
-        };
-        FileDiff {
-            path: path.to_string(),
-            old_path: None,
-            status: DiffStatus::Added,
-            additions,
-            deletions: 0,
-            binary,
-            patch,
-            too_large: false,
-        }
-    }
-
     /// Stages changes (including deletions and both sides of a rename).
     pub fn stage(&self, changes: &[&FileChange]) -> Result<()> {
         let paths = change_paths(changes);
@@ -536,12 +477,39 @@ impl Repository {
         )
     }
 
+    /// [`Repository::git_with_index`] with input on stdin.
+    pub(crate) fn git_with_index_stdin(
+        &self,
+        index: &Path,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<Vec<u8>> {
+        run_git_raw(
+            Some(&self.workdir),
+            args,
+            &[("GIT_INDEX_FILE", index.as_os_str())],
+            Some(stdin),
+            &[0],
+        )
+    }
+
     pub(crate) fn git_dir(&self) -> PathBuf {
         self.inner.git_dir().to_path_buf()
     }
 
+    /// Runs `git` in the working tree, raw: stdout as bytes, optional
+    /// stdin, and the exit codes that count as success.
+    pub(crate) fn git_raw(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        ok: &[i32],
+    ) -> Result<Vec<u8>> {
+        run_git_raw(Some(&self.workdir), args, &[], stdin, ok)
+    }
+
     /// Runs `git` in the working tree and returns stdout.
-    fn git(&self, args: &[&str]) -> Result<String> {
+    pub(crate) fn git(&self, args: &[&str]) -> Result<String> {
         run_git(Some(&self.workdir), args)
     }
 }
@@ -669,25 +637,52 @@ fn run_git_env(
     args: &[&str],
     env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<String> {
+    let out = run_git_raw(dir, args, env, None, &[0])?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Runs `git` and returns its stdout byte for byte. `stdin` is fed to it if
+/// given; any exit code in `ok` counts as success (`git diff --no-index`
+/// exits 1 when files differ).
+fn run_git_raw(
+    dir: Option<&Path>,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    stdin: Option<&[u8]>,
+    ok: &[i32],
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let mut cmd = Command::new("git");
     cmd.envs(env.iter().copied());
     credentials::apply(&mut cmd);
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
-    let output = cmd
-        .args(args)
+    cmd.args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()?;
-    if !output.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn()?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(input)?;
+        // Dropping the pipe closes it, so git sees the end of its input.
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.code().is_some_and(|c| ok.contains(&c)) {
         return Err(Error::GitCommand {
             command: args.join(" "),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

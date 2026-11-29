@@ -8,6 +8,14 @@ const STASH_PREFIX: &str = "mergewell: ";
 /// Marks the stash a discard saved as its backup.
 pub const DISCARD_PREFIX: &str = "mergewell discarded: ";
 
+/// How the files look once a discard is done, for its backup.
+pub(crate) enum DiscardAfter<'a> {
+    /// Back to the last commit (a whole-file discard).
+    Head,
+    /// With this patch reverse-applied (a hunk or line discard).
+    Reversed(&'a str),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchInfo {
     pub name: String,
@@ -380,42 +388,7 @@ impl Repository {
             1..=3 => names.join(", "),
             n => format!("{} and {} more", names[..2].join(", "), n - 2),
         };
-        let message = format!("{DISCARD_PREFIX}{label}");
-
-        // 1. The backup: HEAD plus these files as they are on disk, in a
-        //    throwaway index, committed in the shape `git stash` uses
-        //    (working tree commit with HEAD and an index commit as parents).
-        let index = self.git_dir().join("mergewell-discard-index");
-        let tree = (|| {
-            self.git_with_index(&index, &["read-tree", "HEAD"])?;
-            let mut add = vec!["add", "-A", "--"];
-            add.extend(paths.iter().map(String::as_str));
-            self.git_with_index(&index, &add)?;
-            self.git_with_index(&index, &["write-tree"])
-        })();
-        let _ = std::fs::remove_file(&index);
-        let tree = tree?;
-        let head = self.git(&["rev-parse", "HEAD"])?;
-        let head = head.trim();
-        let index_commit = self.git(&[
-            "commit-tree",
-            &format!("{head}^{{tree}}"),
-            "-p",
-            head,
-            "-m",
-            "index",
-        ])?;
-        let backup = self.git(&[
-            "commit-tree",
-            tree.trim(),
-            "-p",
-            head,
-            "-p",
-            index_commit.trim(),
-            "-m",
-            &message,
-        ])?;
-        self.git(&["stash", "store", "-m", &message, backup.trim()])?;
+        self.save_discard_backup(&paths, &label, DiscardAfter::Head)?;
 
         // 2. Only now throw the changes away: files HEAD has go back to it,
         //    the rest (new files) leave the index and the disk.
@@ -447,8 +420,64 @@ impl Repository {
         Ok(())
     }
 
+    /// Saves `paths` as a stash marked as a discard backup (`label` says
+    /// what was dropped), before anything is thrown away.
+    ///
+    /// The stash holds only these files, in the shape `git stash` uses:
+    /// its working-tree commit has the files as they are on disk now, and
+    /// its index commit has them as the discard will leave them (`after`).
+    /// [`Repository::restore_discard`] uses the latter to check nothing was
+    /// edited since before it puts the backup back. Both are built in a
+    /// throwaway index, so the real index and working tree aren't touched.
+    pub(crate) fn save_discard_backup(
+        &self,
+        paths: &[String],
+        label: &str,
+        after: DiscardAfter<'_>,
+    ) -> Result<()> {
+        let message = format!("{DISCARD_PREFIX}{label}");
+        let index = self.git_dir().join("mergewell-discard-index");
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        let head = head.trim();
+        let head_tree = format!("{head}^{{tree}}");
+        let trees = (|| -> Result<(String, String)> {
+            self.git_with_index(&index, &["read-tree", "HEAD"])?;
+            let mut add = vec!["add", "-A", "--"];
+            add.extend(paths.iter().map(String::as_str));
+            self.git_with_index(&index, &add)?;
+            let before = self.git_with_index(&index, &["write-tree"])?;
+            let after = match after {
+                DiscardAfter::Head => self.git(&["rev-parse", &head_tree])?,
+                DiscardAfter::Reversed(patch) => {
+                    self.git_with_index_stdin(
+                        &index,
+                        &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+                        patch.as_bytes(),
+                    )?;
+                    self.git_with_index(&index, &["write-tree"])?
+                }
+            };
+            Ok((before.trim().to_string(), after.trim().to_string()))
+        })();
+        let _ = std::fs::remove_file(&index);
+        let (before, after) = trees?;
+        let after_commit = self.git(&["commit-tree", &after, "-p", head, "-m", "after discard"])?;
+        let backup = self.git(&[
+            "commit-tree",
+            &before,
+            "-p",
+            head,
+            "-p",
+            after_commit.trim(),
+            "-m",
+            &message,
+        ])?;
+        self.git(&["stash", "store", "-m", &message, backup.trim()])?;
+        Ok(())
+    }
+
     /// Brings back the most recently discarded changes. Fails if there are
-    /// none, or if they'd clash with edits made since (the backup is kept).
+    /// none, or if a discarded file was edited since (the backup is kept).
     pub fn undo_discard(&self) -> Result<()> {
         let latest = self
             .stashes()?
@@ -458,7 +487,66 @@ impl Repository {
                 command: "undo discard".into(),
                 stderr: "there are no discarded changes to bring back".into(),
             })?;
-        self.restore_stash(latest.index)
+        self.restore_discard(latest.index)
+    }
+
+    /// Puts a discard backup back exactly as it was saved, then drops it.
+    ///
+    /// Unlike restoring an ordinary stash, this works when the file still
+    /// has other changes (a discarded hunk): each file is checked to still
+    /// be just as the discard left it, then overwritten with the backup.
+    /// A file edited since is never overwritten; the backup stays.
+    pub fn restore_discard(&self, index: usize) -> Result<()> {
+        let backup = format!("stash@{{{index}}}");
+        let after = format!("{backup}^2");
+        let names = self.git(&["diff", "--name-only", "-z", "--no-renames", &after, &backup])?;
+        let paths: Vec<&str> = names.split('\0').filter(|p| !p.is_empty()).collect();
+        for path in &paths {
+            let on_disk = self
+                .workdir()
+                .join(path)
+                .exists()
+                .then(|| self.git(&["hash-object", "--", path]))
+                .transpose()?
+                .map(|id| id.trim().to_string());
+            let expected = self
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{after}:{path}"),
+                ])
+                .ok()
+                .map(|id| id.trim().to_string());
+            if on_disk != expected {
+                return Err(Error::GitCommand {
+                    command: "undo discard".into(),
+                    stderr: format!(
+                        "{path} was edited after the discard, so it wasn't overwritten; \
+                         the backup is still under Stashes"
+                    ),
+                });
+            }
+        }
+        let (kept, gone): (Vec<&str>, Vec<&str>) = paths.iter().partition(|path| {
+            self.git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{backup}:{path}"),
+            ])
+            .is_ok()
+        });
+        if !kept.is_empty() {
+            let source = format!("--source={backup}");
+            let mut restore = vec!["restore", source.as_str(), "--worktree", "--"];
+            restore.extend(kept);
+            self.git(&restore)?;
+        }
+        for path in gone {
+            let _ = std::fs::remove_file(self.workdir().join(path));
+        }
+        self.drop_stash(index)
     }
 
     pub fn drop_stash(&self, index: usize) -> Result<()> {
