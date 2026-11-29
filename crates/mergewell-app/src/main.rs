@@ -5,6 +5,7 @@ mod browser;
 mod commit;
 mod handlers;
 mod highlight;
+mod hunk_view;
 mod local;
 mod my_repos;
 mod prs;
@@ -60,6 +61,8 @@ struct App {
     launcher_open: bool,
     /// The top bar's ⋯ menu is open.
     menu_open: bool,
+    /// Keyboard modifiers held right now (Shift+click picks a line range).
+    modifiers: iced::keyboard::Modifiers,
     /// The Settings section shown when Settings is open.
     settings_tab: settings::SettingsTab,
     /// The desktop's light/dark preference, for "Follow system".
@@ -113,6 +116,8 @@ enum Message {
     OpenWeb(String),
     /// A key press no widget used; see [`shortcuts`].
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
+    /// Shift/Ctrl/Alt pressed or released.
+    Modifiers(iced::keyboard::Modifiers),
     /// The same key press, once we know whether a text box has focus.
     Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers, bool),
     Escape,
@@ -141,6 +146,7 @@ impl App {
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             launcher_open: false,
             menu_open: false,
+            modifiers: iced::keyboard::Modifiers::empty(),
             settings_tab: settings::SettingsTab::default(),
             system_mode: iced::theme::Mode::Dark,
             view: View::Empty,
@@ -213,6 +219,7 @@ impl App {
                 }
                 return self.update(Message::Shortcut(key, modifiers, false));
             }
+            Message::Modifiers(modifiers) => self.modifiers = modifiers,
             Message::Shortcut(key, modifiers, typing) => {
                 if let Some(message) = shortcuts::resolve(self, &key, modifiers, typing) {
                     return self.update(message);
@@ -326,6 +333,9 @@ impl App {
         let keys = iced::keyboard::listen().filter_map(|event| match event {
             iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
                 Some(Message::Key(key, modifiers))
+            }
+            iced::keyboard::Event::ModifiersChanged(modifiers) => {
+                Some(Message::Modifiers(modifiers))
             }
             _ => None,
         });

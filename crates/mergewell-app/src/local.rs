@@ -19,6 +19,7 @@ use crate::LocalMsg;
 use crate::Message;
 use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
+use crate::hunk_view::{ChangeDiffs, Side};
 use crate::prs::{LocalContext, PrPanel};
 
 const LOG_LIMIT: usize = 50;
@@ -73,9 +74,10 @@ pub struct LocalRepo {
     stashes: Vec<StashEntry>,
     /// Searchable branch picker, rebuilt whenever the repo reloads.
     branch_combo: combo_box::State<BranchOption>,
-    /// The change selected in the Changes tab and its diff.
+    /// The change selected in the Changes tab and its staged and unstaged
+    /// diffs.
     selected: Option<String>,
-    selected_diff: Option<PreparedDiff>,
+    selected_diffs: Option<ChangeDiffs>,
     /// The stash open in the Stashes tab, its files and the shown diff.
     stash_selected: Option<usize>,
     stash_files: Vec<FileDiff>,
@@ -190,7 +192,7 @@ impl LocalRepo {
             stashes: repo.stashes()?,
             branch_combo: combo_box::State::default(),
             selected: None,
-            selected_diff: None,
+            selected_diffs: None,
             stash_selected: None,
             stash_files: Vec::new(),
             stash_file: 0,
@@ -222,6 +224,10 @@ impl LocalRepo {
             && fresh.changes.iter().any(|c| &c.path == path)
         {
             fresh.select_change(path.clone());
+            // Picked lines go (the diff changed); the focused hunk stays.
+            if let (Some(diffs), Some(focus)) = (fresh.selected_diffs.as_mut(), self.hunk_focus()) {
+                diffs.keep_focus(Some(focus));
+            }
         }
         if let Some(index) = self.stash_selected
             && index < fresh.stashes.len()
@@ -250,20 +256,47 @@ impl LocalRepo {
 
     /// Shows the diff of one uncommitted change.
     pub fn select_change(&mut self, path: String) {
-        let diff = self
+        let diffs = self
             .changes
             .iter()
             .find(|c| c.path == path)
             .and_then(|change| {
                 let repo = Repository::discover(&self.workdir).ok()?;
-                // Until the Changes tab shows both sides: unstaged first.
-                repo.unstaged_diff(change)
-                    .ok()
-                    .flatten()
-                    .or_else(|| repo.staged_diff(change).ok().flatten())
-            });
-        self.selected_diff = diff.map(|d| PreparedDiff::new(d.file));
+                let staged = change
+                    .staged
+                    .is_some()
+                    .then(|| repo.staged_diff(change).ok().flatten())
+                    .flatten();
+                let unstaged = change
+                    .unstaged
+                    .is_some()
+                    .then(|| repo.unstaged_diff(change).ok().flatten())
+                    .flatten();
+                Some(ChangeDiffs::new(staged, unstaged))
+            })
+            .filter(|d| !d.is_empty());
+        self.selected_diffs = diffs;
         self.selected = Some(path);
+    }
+
+    /// The selected file's diffs, if it has any.
+    pub fn diffs(&self) -> Option<&ChangeDiffs> {
+        self.selected_diffs.as_ref()
+    }
+
+    pub fn diffs_mut(&mut self) -> Option<&mut ChangeDiffs> {
+        self.selected_diffs.as_mut()
+    }
+
+    /// The selected file's change, as `git status` reported it.
+    pub fn selected_file(&self) -> Option<&FileChange> {
+        let path = self.selected.as_ref()?;
+        self.changes.iter().find(|c| &c.path == path)
+    }
+
+    /// The hunk with keyboard focus, for S / U / [ / ].
+    pub fn hunk_focus(&self) -> Option<(Side, usize)> {
+        self.selected_diffs.as_ref().and_then(|d| d.focus)
     }
 
     pub fn can_fetch(&self) -> bool {
@@ -1082,8 +1115,8 @@ impl LocalRepo {
             .width(Length::Fixed(340.0))
             .height(Fill);
 
-        let diff: Element<'a, Message> = match (&self.selected_diff, &self.selected) {
-            (Some(diff), _) => diff.view(),
+        let diff: Element<'a, Message> = match (&self.selected_diffs, &self.selected) {
+            (Some(diffs), _) => diffs.view(idle, self.has_commits),
             (None, Some(_)) => text("No text changes to show.").into(),
             (None, None) => container(text("Select a file to see its changes.").size(14))
                 .center(Fill)

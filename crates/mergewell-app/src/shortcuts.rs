@@ -9,6 +9,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 
 use crate::browser::Tab;
+use crate::hunk_view::{HunkOp, Side};
 use crate::{App, BrowseMsg, LauncherMsg, LocalMsg, Message, SettingsMsg, View};
 
 /// Every shortcut, for the list in Settings. Ctrl is Cmd on macOS.
@@ -17,6 +18,11 @@ pub const LIST: &[(&str, &str)] = &[
     ("Ctrl+1 … Ctrl+5", "Switch tabs"),
     ("↑  ↓", "Previous / next file in Changes"),
     ("Space", "Stage or unstage the selected file"),
+    (
+        "S  /  U",
+        "Stage / unstage the hunk with focus (or its picked lines)",
+    ),
+    ("[  ]", "Previous / next hunk"),
     ("Ctrl+Enter", "Commit (also inside the description)"),
     ("Ctrl+Shift+F", "Fetch"),
     ("Ctrl+Shift+L", "Pull"),
@@ -99,6 +105,21 @@ pub fn resolve(app: &App, key: &Key, mods: Modifiers, typing: bool) -> Option<Me
         Key::Named(Named::Space) if plain && idle && on_changes => repo
             .selected_change()
             .map(|(path, staged)| LocalMsg::ToggleStage(path, !staged).into()),
+        // Hunks of the selected file. Letters typed in a box never get here.
+        Key::Character(c) if plain && on_changes => {
+            let focus = repo.hunk_focus();
+            match (c, focus) {
+                ("s" | "S", Some((Side::Unstaged, hunk))) if idle => {
+                    Some(LocalMsg::HunkAction(Side::Unstaged, hunk, HunkOp::Stage).into())
+                }
+                ("u" | "U", Some((Side::Staged, hunk))) if idle => {
+                    Some(LocalMsg::HunkAction(Side::Staged, hunk, HunkOp::Unstage).into())
+                }
+                ("[", _) => Some(LocalMsg::MoveHunkFocus(-1).into()),
+                ("]", _) => Some(LocalMsg::MoveHunkFocus(1).into()),
+                _ => None,
+            }
+        }
         Key::Character(c) if ctrl && shift && idle => match c.to_lowercase().as_str() {
             "f" if repo.can_fetch() => Some(LocalMsg::Fetch.into()),
             "l" if repo.can_pull() => Some(LocalMsg::Pull.into()),
