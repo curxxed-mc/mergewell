@@ -350,6 +350,15 @@ impl Repository {
     /// Applies a stash and removes it. If it conflicts with the working
     /// tree, Git keeps the stash and the error says so.
     pub fn restore_stash(&self, index: usize) -> Result<()> {
+        // A discard backup goes back the careful way: it may hold one hunk
+        // of a file that still has other changes, which `stash pop` refuses.
+        if self
+            .stashes()?
+            .iter()
+            .any(|s| s.index == index && s.discarded)
+        {
+            return self.restore_discard(index);
+        }
         self.git(&["stash", "pop", "--quiet", &format!("stash@{{{index}}}")])?;
         Ok(())
     }

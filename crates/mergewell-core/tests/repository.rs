@@ -1269,4 +1269,19 @@ mod hunks {
         );
         assert_eq!(repo.stashes().unwrap().len(), 1, "the backup stays");
     }
+
+    #[test]
+    fn restoring_a_hunk_backup_from_the_stash_list() {
+        let (t, repo) = committed("hunk-restore-list", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let before = std::fs::read(t.path().join("f.txt")).unwrap();
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![2]))
+            .unwrap();
+        // Restore from the list, like the Stashes tab does.
+        let index = repo.stashes().unwrap()[0].index;
+        repo.restore_stash(index).unwrap();
+        assert_eq!(std::fs::read(t.path().join("f.txt")).unwrap(), before);
+    }
 }
