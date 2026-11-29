@@ -10,6 +10,7 @@ iced = { version = "0.14.0", features = ["advanced"] }
 mergewell-core = { version = "0.1.0", path = "../mergewell-core" }
 mergewell-forge = { version = "0.1.0", path = "../mergewell-forge" }
 notify = "8.2.2"
+open = "5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy"] }

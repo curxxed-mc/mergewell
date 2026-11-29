@@ -8,7 +8,7 @@ use mergewell_core::{PullOutcome, Repository, SwitchMode};
 
 use crate::hunk_view::{HunkOp, Side};
 use crate::local::{BranchOption, BranchUi, LocalRepo, RepoAction};
-use crate::{App, Message, Undo, View, in_background};
+use crate::{App, Message, Undo, View, in_background, open_external};
 use mergewell_core::Selection;
 
 /// Working in a repo on disk: staging, committing, branches, stashes, syncing, discard and undo.
@@ -141,10 +141,7 @@ impl App {
                             return Task::none();
                         };
                         let result = if action == RepoAction::OpenFolder {
-                            std::process::Command::new("xdg-open")
-                                .arg(&local.workdir)
-                                .spawn()
-                                .map(|_| ())
+                            open_external(&local.workdir)
                                 .map_err(|e| format!("Couldn't open the folder: {e}"))
                         } else {
                             open_terminal(&local.workdir)

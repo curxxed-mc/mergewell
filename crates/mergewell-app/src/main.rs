@@ -203,7 +203,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenWeb(url) => {
-                if let Err(e) = std::process::Command::new("xdg-open").arg(&url).spawn() {
+                if let Err(e) = open_external(&url) {
                     self.error = Some(format!("Couldn't open a browser: {e}"));
                 }
             }
@@ -530,6 +530,12 @@ fn modal<'a>(base: Element<'a, Message>, card: Element<'a, Message>) -> Element<
         )
     ]
     .into()
+}
+
+/// Opens a URL or folder with the desktop's default app (`xdg-open` on
+/// Linux, `open` on macOS, the shell on Windows), without waiting for it.
+pub(crate) fn open_external(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    open::that_detached(target)
 }
 
 pub(crate) fn bold() -> Font {
