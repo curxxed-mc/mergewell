@@ -14,7 +14,10 @@ use std::process::Command;
 
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
 pub use credentials::{HttpsCredential, set_https_credentials};
-pub use diff::{CommitDetail, DiffLine, DiffStatus, FileDiff, LineKind};
+pub use diff::{
+    CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
+    Selection, build_patch, parse_file_patch,
+};
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
