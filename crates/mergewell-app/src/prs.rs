@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::FileDiff;
-use mergewell_forge::{MergeMethod, PullRequest};
+use mergewell_forge::{CheckState, Checks, ChecksStatus, MergeMethod, PullRequest};
 
 use crate::PrMsg;
 use crate::commit::PreparedDiff;
@@ -68,6 +68,8 @@ impl Noun {
 
 pub struct OpenPr {
     pub pr: PullRequest,
+    /// Its CI checks: `None` until first loaded.
+    pub checks: Option<Result<Checks, String>>,
     /// `None` while loading.
     files: Option<Result<Vec<FileDiff>, String>>,
     selected: usize,
@@ -109,6 +111,8 @@ pub struct PrPanel {
 pub enum PrAction {
     MarkReady,
     Merge,
+    /// Merge although CI hasn't passed (after confirming).
+    MergeAnyway,
     Close,
 }
 
@@ -149,10 +153,144 @@ impl PrPanel {
         self.confirm = None;
         self.open = Some(OpenPr {
             pr,
+            checks: None,
             files: None,
             selected: 0,
             diff: None,
         });
+    }
+
+    /// New check results for the open PR (and its latest head commit).
+    pub fn checks_loaded(&mut self, number: u64, result: Result<(PullRequest, Checks), String>) {
+        if let Some(open) = &mut self.open
+            && open.pr.number == number
+        {
+            open.checks = Some(result.map(|(pr, checks)| {
+                open.pr.head_sha = pr.head_sha;
+                checks
+            }));
+        }
+    }
+
+    /// The open PR has checks still running (worth rechecking soon).
+    pub fn checks_pending(&self) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|o| o.checks.as_ref())
+            .and_then(|c| c.as_ref().ok())
+            .is_some_and(|c| c.status() == ChecksStatus::Pending)
+    }
+
+    /// Why the open PR shouldn't be merged yet, or `None` if CI allows it.
+    fn merge_blocker(&self) -> Option<String> {
+        let checks = self.open.as_ref()?.checks.as_ref();
+        let plural = |n: usize| if n == 1 { "check" } else { "checks" };
+        match checks {
+            None => Some("Checking CI…".into()),
+            Some(Err(_)) => Some("CI checks couldn't be loaded".into()),
+            Some(Ok(c)) => match c.status() {
+                ChecksStatus::None | ChecksStatus::Passed => None,
+                ChecksStatus::Pending => {
+                    let n = c.count(CheckState::Pending);
+                    Some(format!("Waiting for {n} {}", plural(n)))
+                }
+                ChecksStatus::Failed => {
+                    let n = c.count(CheckState::Failed);
+                    Some(format!("{n} {} failed", plural(n)))
+                }
+            },
+        }
+    }
+
+    /// The open PR's CI checks: a summary, then each check with a link.
+    fn checks_view<'a>(&'a self, open: &'a OpenPr) -> Element<'a, Message> {
+        use crate::contrast::{self, Tone};
+        let recheck = button(text("Recheck").size(12))
+            .style(button::text)
+            .padding([2, 6])
+            .on_press(Message::Prs(PrMsg::RecheckChecks));
+        let summary: Element<'a, Message> = match &open.checks {
+            None => text("Checking CI…").size(12).style(text::secondary).into(),
+            Some(Err(e)) => text(format!("Couldn't load CI checks: {e}"))
+                .size(12)
+                .style(contrast::style(Tone::Danger, contrast::page))
+                .into(),
+            Some(Ok(c)) => {
+                let total = c.checks.len() - c.count(CheckState::Skipped);
+                let (line, tone) = match c.status() {
+                    ChecksStatus::None => (
+                        format!("No CI checks on this {}.", self.noun.singular()),
+                        Tone::Secondary,
+                    ),
+                    ChecksStatus::Passed => (
+                        if total == 1 {
+                            "CI passed (1 check)".to_string()
+                        } else {
+                            format!("CI passed (all {total} checks)")
+                        },
+                        Tone::Success,
+                    ),
+                    ChecksStatus::Pending => (
+                        format!(
+                            "CI running: {} of {total} still going",
+                            c.count(CheckState::Pending)
+                        ),
+                        Tone::Primary,
+                    ),
+                    ChecksStatus::Failed => (
+                        format!(
+                            "CI failed: {} of {total} checks",
+                            c.count(CheckState::Failed)
+                        ),
+                        Tone::Danger,
+                    ),
+                };
+                text(line)
+                    .size(12)
+                    .style(contrast::style(tone, contrast::page))
+                    .into()
+            }
+        };
+        let mut col = column![row![summary, recheck].spacing(8).align_y(iced::Center)].spacing(2);
+        if let Some(Ok(c)) = &open.checks {
+            for check in c.checks.iter().take(8) {
+                let (word, tone) = match check.state {
+                    CheckState::Passed => ("passed", Tone::Success),
+                    CheckState::Failed => ("failed", Tone::Danger),
+                    CheckState::Pending => ("running", Tone::Primary),
+                    CheckState::Skipped => ("skipped", Tone::Secondary),
+                };
+                let mut line = row![
+                    text(word)
+                        .size(11)
+                        .width(Length::Fixed(52.0))
+                        .style(contrast::style(tone, contrast::page)),
+                    text(check.name.as_str()).size(12),
+                ]
+                .spacing(6)
+                .align_y(iced::Center);
+                if let Some(url) = &check.url {
+                    line = line.push(
+                        button(text("Details").size(11))
+                            .style(button::text)
+                            .padding([0, 4])
+                            .on_press(Message::OpenWeb(url.clone())),
+                    );
+                }
+                col = col.push(line);
+            }
+            if c.checks.len() > 8 {
+                col = col.push(
+                    text(format!(
+                        "and {} more (Open on web for all)",
+                        c.checks.len() - 8
+                    ))
+                    .size(11)
+                    .style(text::secondary),
+                );
+            }
+        }
+        col.into()
     }
 
     pub fn files_loaded(&mut self, number: u64, files: Result<Vec<FileDiff>, String>) {
@@ -371,12 +509,11 @@ impl PrPanel {
             meta.push_str("  ·  from a fork");
         }
 
-        let mut head = column![
-            actions,
-            text(meta).size(12).style(text::secondary),
-            self.merge_bar(p, idle)
-        ]
-        .spacing(6);
+        let mut head = column![actions, text(meta).size(12).style(text::secondary)].spacing(6);
+        if let Some(open) = &self.open {
+            head = head.push(self.checks_view(open));
+        }
+        head = head.push(self.merge_bar(p, idle));
         if !p.body.trim().is_empty() {
             head = head.push(
                 container(scrollable(text(p.body.trim()).size(13)).height(Length::Shrink))
@@ -467,6 +604,18 @@ impl PrPanel {
                     "Confirm merge",
                     false,
                 ),
+                PrAction::MergeAnyway => (
+                    format!(
+                        "CI hasn't passed ({}). Merge {} into {} anyway?",
+                        self.merge_blocker()
+                            .unwrap_or_else(|| "it passed meanwhile".into())
+                            .to_lowercase(),
+                        noun.number(p.number),
+                        p.target_branch
+                    ),
+                    "Merge anyway",
+                    true,
+                ),
                 PrAction::Close => (
                     format!("Close {} without merging?", noun.number(p.number)),
                     "Close",
@@ -534,10 +683,22 @@ impl PrPanel {
                     button(text("Merge…").size(13))
                         .padding([5, 12])
                         .on_press_maybe(
-                            (free && self.merge_method.is_some())
+                            (free && self.merge_method.is_some() && self.merge_blocker().is_none())
                                 .then_some(Message::Prs(PrMsg::PrConfirm(PrAction::Merge))),
                         ),
                 );
+            // CI hasn't passed: say why, and keep a deliberate way through.
+            if let Some(reason) = self.merge_blocker() {
+                bar = bar.push(text(reason).size(12).style(text::secondary)).push(
+                    button(text("Merge anyway…").size(13))
+                        .style(button::secondary)
+                        .padding([5, 12])
+                        .on_press_maybe(
+                            (free && self.merge_method.is_some())
+                                .then_some(Message::Prs(PrMsg::PrConfirm(PrAction::MergeAnyway))),
+                        ),
+                );
+            }
         }
         bar = bar.push(iced::widget::Space::new().width(Fill)).push(
             button(text("Close…").size(13))
