@@ -345,6 +345,9 @@ printf 'one\ntwo\nthree\n' >"$R/new.txt"
 launch "$R"
 shot binary
 check "a binary file shows no hunk controls" headers_are 0
+echo "        'deleted' label: $(probe contrast 40 171 100 188):1, 'new' label: $(probe contrast 40 195 100 212):1"
+check "the 'deleted' and 'new' labels are readable" \
+  bash -c "$(declare -f readable probe); OUT='$OUT'; readable 40 171 100 188 && readable 40 195 100 212"
 
 unfocus
 key Down

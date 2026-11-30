@@ -985,16 +985,16 @@ impl LocalRepo {
                     is_staged && change.unstaged.is_some() && kind != ChangeKind::Conflicted;
                 let path = change.path.clone();
                 let name = change.path.rsplit('/').next().unwrap_or(&change.path);
+                let selected = self.selected.as_deref() == Some(change.path.as_str());
                 let mut label = row![
                     text(kind.label())
                         .size(11)
-                        .style(kind_style(kind))
+                        .style(kind_style(kind, selected))
                         .width(Length::Fixed(62.0)),
                     text(name.to_string()).size(13).width(Fill),
                 ]
                 .spacing(6)
                 .align_y(iced::Center);
-                let selected = self.selected.as_deref() == Some(change.path.as_str());
                 if partly {
                     // Plain secondary text is exactly a selected row's colour.
                     let background = if selected {
@@ -1178,10 +1178,23 @@ fn read_file(workdir: &Path, path: &str) -> FileContent {
     }
 }
 
-fn kind_style(kind: ChangeKind) -> fn(&iced::Theme) -> text::Style {
-    match kind {
-        ChangeKind::Added | ChangeKind::Untracked => text::success,
-        ChangeKind::Deleted | ChangeKind::Conflicted => text::danger,
-        _ => text::default,
+/// The colour of a change's "new" / "deleted" / … label, readable on its
+/// row whether or not the row is selected.
+fn kind_style(kind: ChangeKind, selected: bool) -> impl Fn(&iced::Theme) -> text::Style {
+    use crate::contrast::{self, Tone};
+    let background = if selected {
+        contrast::selected_row
+    } else {
+        contrast::page
+    };
+    move |theme| {
+        let tone = match kind {
+            ChangeKind::Added | ChangeKind::Untracked => Tone::Success,
+            ChangeKind::Deleted | ChangeKind::Conflicted => Tone::Danger,
+            _ => return text::default(theme),
+        };
+        text::Style {
+            color: Some(contrast::on(theme, tone, background(theme))),
+        }
     }
 }
