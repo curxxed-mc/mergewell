@@ -3,6 +3,7 @@
 mod accounts_ui;
 mod browser;
 mod commit;
+mod contrast;
 mod handlers;
 mod highlight;
 mod hunk_view;
@@ -274,19 +275,24 @@ impl App {
 
     /// The bar at the bottom: what's running, the last result or error.
     fn status_bar(&self) -> Element<'_, Message> {
+        use contrast::Tone;
+        // Each message's colour, made readable on the bar in any theme.
+        let on_bar = |tone| contrast::style(tone, contrast::status_bar);
         let mut bar = row![].spacing(12).align_y(iced::Center);
         match (self.busy, &self.error, &self.notice) {
-            (Some(label), _, _) => bar = bar.push(text(label).size(13).style(text::primary)),
+            (Some(label), _, _) => {
+                bar = bar.push(text(label).size(13).style(on_bar(Tone::Primary)))
+            }
             (None, None, None) => {
-                bar = bar.push(text("Ready").size(13).style(text::secondary));
+                bar = bar.push(text("Ready").size(13).style(on_bar(Tone::Secondary)));
             }
             _ => {}
         }
         if self.busy.is_none() {
             if let Some(error) = &self.error {
-                bar = bar.push(text(error).size(13).style(text::danger));
+                bar = bar.push(text(error).size(13).style(on_bar(Tone::Danger)));
             } else if let Some(notice) = &self.notice {
-                bar = bar.push(text(notice).size(13).style(text::success));
+                bar = bar.push(text(notice).size(13).style(on_bar(Tone::Success)));
             }
         }
         if let (None, Some(_)) = (self.busy, self.undo) {
@@ -308,7 +314,7 @@ impl App {
             .padding([4, 16])
             .width(Fill)
             .style(|theme: &iced::Theme| container::Style {
-                background: Some(theme.extended_palette().background.weak.color.into()),
+                background: Some(contrast::status_bar(theme).into()),
                 ..container::Style::default()
             })
             .into()

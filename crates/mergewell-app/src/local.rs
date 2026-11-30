@@ -994,10 +994,19 @@ impl LocalRepo {
                 ]
                 .spacing(6)
                 .align_y(iced::Center);
-                if partly {
-                    label = label.push(text("partly").size(11).style(text::secondary));
-                }
                 let selected = self.selected.as_deref() == Some(change.path.as_str());
+                if partly {
+                    // Plain secondary text is exactly a selected row's colour.
+                    let background = if selected {
+                        crate::contrast::selected_row
+                    } else {
+                        crate::contrast::page
+                    };
+                    label = label.push(text("partly").size(11).style(crate::contrast::style(
+                        crate::contrast::Tone::Secondary,
+                        background,
+                    )));
+                }
                 row![
                     checkbox(is_staged).on_toggle_maybe(idle.then(|| {
                         let path = path.clone();

@@ -148,6 +148,7 @@ cat >"$OUT/probe.py" <<'PY'
   probe.py lines added|removed   y of each added / removed line row
   probe.py buttons N         "x y" of header N's buttons, right to left
   probe.py undo              "x y" of the status bar's Undo button
+  probe.py contrast X0 Y0 X1 Y1   best text contrast in that box (WCAG ratio)
 """
 import subprocess, sys, os
 
@@ -212,6 +213,23 @@ elif cmd == "buttons":
             end = None
         x -= 1
     print("\n".join(found))
+elif cmd == "contrast":
+    # The box's most common colour is its background; the text is the pixel
+    # that stands out most from it.
+    from collections import Counter
+    x0, y0, x1, y1 = map(int, sys.argv[2:6])
+    box = [at(x, y) for y in range(y0, y1) for x in range(x0, x1)]
+    bg = Counter(box).most_common(1)[0][0]
+    def lum(c):
+        def ch(v):
+            v /= 255
+            return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+        r, g, b = c
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    def ratio(a, b):
+        la, lb = lum(a), lum(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    print(f"{max(ratio(c, bg) for c in box):.2f}")
 elif cmd == "undo":
     # The status bar's only filled (grey) button; its label splits the
     # grey into pieces, so allow gaps.
@@ -246,6 +264,13 @@ shot staged-first-hunk
 check "Stage hunk staged only the first hunk" \
   bash -c "git -C '$R' show :f.txt | grep -qx 'line 2 edited' && ! git -C '$R' show :f.txt | grep -q 'line 15 edited'"
 check "Staged and Not staged sections both show (1 + 2 hunks)" headers_are 3
+# Text that used to vanish into its background (now ≥ 4.5:1 by design;
+# anti-aliased glyphs measure a bit lower, so ask for 3:1 on screen).
+readable() { awk -v r="$(probe contrast "$@")" 'BEGIN { exit !(r >= 3.0) }'; }
+echo "        status bar message contrast: $(probe contrast 12 697 330 714):1"
+check "the status bar message is readable" readable 12 697 330 714
+echo "        'partly' on the selected row: $(probe contrast 300 146 355 164):1"
+check "the 'partly' badge is readable on the selected row" readable 300 146 355 164
 
 click_header_button 1 1 # Unstage hunk
 wait_until 10 staged_clean
