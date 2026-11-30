@@ -3,8 +3,10 @@
 mod accounts_ui;
 mod browser;
 mod commit;
+mod contrast;
 mod handlers;
 mod highlight;
+mod hunk_view;
 mod local;
 mod my_repos;
 mod prs;
@@ -60,6 +62,8 @@ struct App {
     launcher_open: bool,
     /// The top bar's ⋯ menu is open.
     menu_open: bool,
+    /// Keyboard modifiers held right now (Shift+click picks a line range).
+    modifiers: iced::keyboard::Modifiers,
     /// The Settings section shown when Settings is open.
     settings_tab: settings::SettingsTab,
     /// The desktop's light/dark preference, for "Follow system".
@@ -113,6 +117,8 @@ enum Message {
     OpenWeb(String),
     /// A key press no widget used; see [`shortcuts`].
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
+    /// Shift/Ctrl/Alt pressed or released.
+    Modifiers(iced::keyboard::Modifiers),
     /// The same key press, once we know whether a text box has focus.
     Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers, bool),
     Escape,
@@ -141,6 +147,7 @@ impl App {
             clone_dir: DEFAULT_CLONE_DIR.to_string(),
             launcher_open: false,
             menu_open: false,
+            modifiers: iced::keyboard::Modifiers::empty(),
             settings_tab: settings::SettingsTab::default(),
             system_mode: iced::theme::Mode::Dark,
             view: View::Empty,
@@ -197,7 +204,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenWeb(url) => {
-                if let Err(e) = std::process::Command::new("xdg-open").arg(&url).spawn() {
+                if let Err(e) = open_external(&url) {
                     self.error = Some(format!("Couldn't open a browser: {e}"));
                 }
             }
@@ -213,6 +220,7 @@ impl App {
                 }
                 return self.update(Message::Shortcut(key, modifiers, false));
             }
+            Message::Modifiers(modifiers) => self.modifiers = modifiers,
             Message::Shortcut(key, modifiers, typing) => {
                 if let Some(message) = shortcuts::resolve(self, &key, modifiers, typing) {
                     return self.update(message);
@@ -267,19 +275,24 @@ impl App {
 
     /// The bar at the bottom: what's running, the last result or error.
     fn status_bar(&self) -> Element<'_, Message> {
+        use contrast::Tone;
+        // Each message's colour, made readable on the bar in any theme.
+        let on_bar = |tone| contrast::style(tone, contrast::status_bar);
         let mut bar = row![].spacing(12).align_y(iced::Center);
         match (self.busy, &self.error, &self.notice) {
-            (Some(label), _, _) => bar = bar.push(text(label).size(13).style(text::primary)),
+            (Some(label), _, _) => {
+                bar = bar.push(text(label).size(13).style(on_bar(Tone::Primary)))
+            }
             (None, None, None) => {
-                bar = bar.push(text("Ready").size(13).style(text::secondary));
+                bar = bar.push(text("Ready").size(13).style(on_bar(Tone::Secondary)));
             }
             _ => {}
         }
         if self.busy.is_none() {
             if let Some(error) = &self.error {
-                bar = bar.push(text(error).size(13).style(text::danger));
+                bar = bar.push(text(error).size(13).style(on_bar(Tone::Danger)));
             } else if let Some(notice) = &self.notice {
-                bar = bar.push(text(notice).size(13).style(text::success));
+                bar = bar.push(text(notice).size(13).style(on_bar(Tone::Success)));
             }
         }
         if let (None, Some(_)) = (self.busy, self.undo) {
@@ -301,7 +314,7 @@ impl App {
             .padding([4, 16])
             .width(Fill)
             .style(|theme: &iced::Theme| container::Style {
-                background: Some(theme.extended_palette().background.weak.color.into()),
+                background: Some(contrast::status_bar(theme).into()),
                 ..container::Style::default()
             })
             .into()
@@ -326,6 +339,9 @@ impl App {
         let keys = iced::keyboard::listen().filter_map(|event| match event {
             iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
                 Some(Message::Key(key, modifiers))
+            }
+            iced::keyboard::Event::ModifiersChanged(modifiers) => {
+                Some(Message::Modifiers(modifiers))
             }
             _ => None,
         });
@@ -520,6 +536,12 @@ fn modal<'a>(base: Element<'a, Message>, card: Element<'a, Message>) -> Element<
         )
     ]
     .into()
+}
+
+/// Opens a URL or folder with the desktop's default app (`xdg-open` on
+/// Linux, `open` on macOS, the shell on Windows), without waiting for it.
+pub(crate) fn open_external(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    open::that_detached(target)
 }
 
 pub(crate) fn bold() -> Font {

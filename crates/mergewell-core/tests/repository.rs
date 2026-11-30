@@ -267,10 +267,10 @@ fn stage_commit_and_push() {
 
     // Diffs of uncommitted work.
     let readme = changes.iter().find(|c| c.path == "README.md").unwrap();
-    let d = repo.working_diff(readme).unwrap().unwrap();
+    let d = repo.unstaged_diff(readme).unwrap().unwrap().file;
     assert_eq!((d.additions, d.deletions), (1, 0));
     let new = changes.iter().find(|c| c.path == "new.txt").unwrap();
-    let d = repo.working_diff(new).unwrap().unwrap();
+    let d = repo.unstaged_diff(new).unwrap().unwrap().file;
     assert_eq!((d.status, d.additions), (DiffStatus::Added, 2));
 
     // Stage one file, then unstage it again.
@@ -748,4 +748,540 @@ fn amends_and_undoes_unpushed_commits_only() {
     assert!(repo.undo_last_commit().is_err());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---- Hunk and line staging -------------------------------------------------
+
+mod hunks {
+    use super::TempRepo;
+    use mergewell_core::{ChangeKind, FileChange, Repository, Selection, WorkingDiff};
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    fn change(repo: &Repository, path: &str) -> FileChange {
+        repo.status()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("{path} has no changes"))
+    }
+
+    fn unstaged(repo: &Repository, path: &str) -> Option<WorkingDiff> {
+        repo.unstaged_diff(&change(repo, path)).unwrap()
+    }
+
+    fn staged(repo: &Repository, path: &str) -> Option<WorkingDiff> {
+        let c = repo
+            .status()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.path == path)?;
+        repo.staged_diff(&c).unwrap()
+    }
+
+    /// Lines of the hunks, as "+text" / "-text" (context left out).
+    fn changes(diff: &Option<WorkingDiff>) -> Vec<String> {
+        let Some(patch) = diff.as_ref().and_then(|d| d.patch.as_ref()) else {
+            return Vec::new();
+        };
+        patch
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.is_change())
+            .map(|l| {
+                let sign = if l.kind == mergewell_core::LineKind::Added {
+                    '+'
+                } else {
+                    '-'
+                };
+                format!("{sign}{}", l.text)
+            })
+            .collect()
+    }
+
+    fn git_out(t: &TempRepo, args: &[&str]) -> Vec<u8> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(t.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn index_file(t: &TempRepo, path: &str) -> String {
+        String::from_utf8(git_out(t, &["show", &format!(":{path}")])).unwrap()
+    }
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    fn lines(list: &[usize]) -> BTreeSet<usize> {
+        list.iter().copied().collect()
+    }
+
+    /// Indexes of the changed lines in hunk `h`, in order.
+    fn change_indexes(diff: &WorkingDiff, h: usize) -> Vec<usize> {
+        let hunk = &diff.patch.as_ref().unwrap().hunks[h];
+        (0..hunk.lines.len())
+            .filter(|&i| hunk.lines[i].is_change())
+            .collect()
+    }
+
+    fn committed(name: &str, path: &str, contents: &str) -> (TempRepo, Repository) {
+        let t = TempRepo::new(name);
+        t.write(path, contents);
+        t.git(&["add", "."]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        let repo = Repository::discover(t.path()).unwrap();
+        (t, repo)
+    }
+
+    /// Edits lines 2, 15 and 28 of 30: three separate hunks.
+    fn three_hunks(t: &TempRepo) {
+        let text = numbered(30)
+            .replace("line 2\n", "line 2 edited\n")
+            .replace("line 15\n", "line 15 edited\n")
+            .replace("line 28\n", "line 28 edited\n");
+        t.write("f.txt", &text);
+    }
+
+    // 1.
+    #[test]
+    fn stages_and_unstages_one_of_three_hunks() {
+        let (t, repo) = committed("hunk-one-of-three", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        assert_eq!(diff.patch.as_ref().unwrap().hunks.len(), 3);
+        let c = change(&repo, "f.txt");
+        assert!(
+            repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![1]))
+                .unwrap()
+        );
+
+        assert_eq!(
+            changes(&staged(&repo, "f.txt")),
+            ["-line 15", "+line 15 edited"]
+        );
+        assert_eq!(
+            unstaged(&repo, "f.txt").unwrap().patch.unwrap().hunks.len(),
+            2
+        );
+
+        let s = staged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        assert!(
+            repo.unstage_hunks(&c, s.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+                .unwrap()
+        );
+        assert!(staged(&repo, "f.txt").is_none());
+        assert_eq!(
+            unstaged(&repo, "f.txt").unwrap().patch.unwrap().hunks.len(),
+            3
+        );
+    }
+
+    // 2.
+    #[test]
+    fn partly_staged_file_shows_each_side() {
+        let (t, repo) = committed("hunk-partly", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        // Edit right next to the staged change.
+        let text = std::fs::read_to_string(t.path().join("f.txt")).unwrap();
+        t.write("f.txt", &text.replace("line 3\n", "line 3 edited\n"));
+
+        assert_eq!(
+            changes(&staged(&repo, "f.txt")),
+            ["-line 2", "+line 2 edited"]
+        );
+        assert_eq!(
+            changes(&unstaged(&repo, "f.txt")),
+            [
+                "-line 3",
+                "+line 3 edited",
+                "-line 15",
+                "+line 15 edited",
+                "-line 28",
+                "+line 28 edited"
+            ]
+        );
+        assert!(index_file(&t, "f.txt").contains("line 2 edited\nline 3\n"));
+    }
+
+    // 3.
+    #[test]
+    fn stages_single_lines() {
+        let (t, repo) = committed("hunk-lines", "f.txt", &numbered(10));
+        let text = numbered(10).replace("line 5\n", "line 5\nA\nB\nC\nD\nE\n");
+        t.write("f.txt", &text);
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let picks = change_indexes(&diff, 0);
+        // B and D.
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[picks[1], picks[3]]),
+        };
+        let c = change(&repo, "f.txt");
+        assert!(
+            repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+                .unwrap()
+        );
+        assert_eq!(
+            index_file(&t, "f.txt"),
+            numbered(10).replace("line 5\n", "line 5\nB\nD\n")
+        );
+        assert_eq!(changes(&unstaged(&repo, "f.txt")), ["+A", "+C", "+E"]);
+
+        // A mixed hunk: stage only the removed line.
+        let (t, repo) = committed("hunk-mixed", "g.txt", &numbered(10));
+        t.write("g.txt", &numbered(10).replace("line 4\n", "four\nmore\n"));
+        let diff = unstaged(&repo, "g.txt").unwrap();
+        assert_eq!(changes(&Some(diff.clone())), ["-line 4", "+four", "+more"]);
+        let removed = change_indexes(&diff, 0)[0];
+        let c = change(&repo, "g.txt");
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[removed]),
+        };
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(
+            index_file(&t, "g.txt"),
+            numbered(10).replace("line 4\n", "")
+        );
+    }
+
+    // 4.
+    #[test]
+    fn new_file_lines_stage_and_fully_unstage_to_untracked() {
+        let (t, repo) = committed("hunk-new", "keep.txt", "keep\n");
+        t.write("new.txt", "one\ntwo\nthree\n");
+        let diff = unstaged(&repo, "new.txt").unwrap();
+        let picks = change_indexes(&diff, 0);
+        let c = change(&repo, "new.txt");
+        assert_eq!(c.unstaged, Some(ChangeKind::Untracked));
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[picks[0], picks[2]]),
+        };
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(index_file(&t, "new.txt"), "one\nthree\n");
+        assert_eq!(changes(&unstaged(&repo, "new.txt")), ["+two"]);
+
+        // Unstage part, then the rest: untracked again, not an empty file.
+        let s = staged(&repo, "new.txt").unwrap();
+        let first = change_indexes(&s, 0)[0];
+        let c = change(&repo, "new.txt");
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[first]),
+        };
+        repo.unstage_hunks(&c, s.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(index_file(&t, "new.txt"), "three\n");
+        let s = staged(&repo, "new.txt").unwrap();
+        let c = change(&repo, "new.txt");
+        repo.unstage_hunks(&c, s.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        let c = change(&repo, "new.txt");
+        assert_eq!((c.staged, c.unstaged), (None, Some(ChangeKind::Untracked)));
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("new.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    // 5.
+    #[test]
+    fn deleted_file_stages_as_a_whole_hunk() {
+        let (t, repo) = committed("hunk-deleted", "gone.txt", "a\nb\n");
+        std::fs::remove_file(t.path().join("gone.txt")).unwrap();
+        let diff = unstaged(&repo, "gone.txt").unwrap();
+        assert_eq!(diff.file.status, mergewell_core::DiffStatus::Deleted);
+        let c = change(&repo, "gone.txt");
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        let c = change(&repo, "gone.txt");
+        assert_eq!((c.staged, c.unstaged), (Some(ChangeKind::Deleted), None));
+    }
+
+    // 6.
+    #[test]
+    fn missing_final_newlines_on_either_side() {
+        for (name, before, after) in [
+            ("hunk-eol-old", "a\nb", "a\nb\nc\n"),
+            ("hunk-eol-new", "a\nb\n", "a\nb\nc"),
+            ("hunk-eol-both", "a\nb", "a\nB"),
+        ] {
+            let (t, repo) = committed(name, "f.txt", before);
+            t.write("f.txt", after);
+            let diff = unstaged(&repo, "f.txt").unwrap();
+            let c = change(&repo, "f.txt");
+            repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+                .unwrap();
+            assert_eq!(index_file(&t, "f.txt"), after, "{name}");
+            // And back out.
+            let s = staged(&repo, "f.txt").unwrap();
+            let c = change(&repo, "f.txt");
+            repo.unstage_hunks(&c, s.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+                .unwrap();
+            assert_eq!(index_file(&t, "f.txt"), before, "{name}");
+        }
+    }
+
+    // 7.
+    #[test]
+    fn crlf_files_with_and_without_autocrlf() {
+        // Stored as CRLF: the \r must survive into the index.
+        let (t, repo) = committed("hunk-crlf", "w.txt", "a\r\nb\r\nc\r\n");
+        t.git(&["config", "core.autocrlf", "false"]);
+        t.write("w.txt", "a\r\nB\r\nc\r\nd\r\n");
+        let diff = unstaged(&repo, "w.txt").unwrap();
+        assert!(
+            diff.patch.as_ref().unwrap().hunks[0].lines[1]
+                .text
+                .ends_with('\r')
+        );
+        let c = change(&repo, "w.txt");
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        assert_eq!(index_file(&t, "w.txt"), "a\r\nB\r\nc\r\nd\r\n");
+
+        // core.autocrlf=true: stored LF, CRLF on disk.
+        let t = TempRepo::new("hunk-autocrlf");
+        t.git(&["config", "core.autocrlf", "true"]);
+        t.write("w.txt", "a\r\nb\r\nc\r\n");
+        t.git(&["add", "."]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        let repo = Repository::discover(t.path()).unwrap();
+        t.write("w.txt", "a\r\nB\r\nc\r\nd\r\n");
+        let diff = unstaged(&repo, "w.txt").unwrap();
+        let picks = change_indexes(&diff, 0);
+        let c = change(&repo, "w.txt");
+        // Just "+B" and "-b": "+d" stays unstaged.
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&picks[..2]),
+        };
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(index_file(&t, "w.txt"), "a\nB\nc\n");
+    }
+
+    // 8.
+    #[test]
+    fn renamed_file_hunks_keep_the_rename() {
+        let (t, repo) = committed("hunk-rename", "old.txt", &numbered(20));
+        t.git(&["mv", "old.txt", "moved.txt"]);
+        let edited = numbered(20)
+            .replace("line 2\n", "line 2 edited\n")
+            .replace("line 18\n", "line 18 edited\n");
+        t.write("moved.txt", &edited);
+
+        // Staging a hunk of the edits on top of a staged rename.
+        let diff = unstaged(&repo, "moved.txt").unwrap();
+        let c = change(&repo, "moved.txt");
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        let c = change(&repo, "moved.txt");
+        assert_eq!(c.staged, Some(ChangeKind::Renamed));
+        assert!(index_file(&t, "moved.txt").contains("line 2 edited\n"));
+        assert!(!index_file(&t, "moved.txt").contains("line 18 edited\n"));
+
+        // Unstaging a hunk of a staged rename + edit keeps the rename staged.
+        t.git(&["add", "moved.txt"]);
+        let s = staged(&repo, "moved.txt").unwrap();
+        assert_eq!(s.file.status, mergewell_core::DiffStatus::Renamed);
+        assert_eq!(s.patch.as_ref().unwrap().hunks.len(), 2);
+        let c = change(&repo, "moved.txt");
+        repo.unstage_hunks(&c, s.patch.as_ref().unwrap(), &Selection::Hunks(vec![1]))
+            .unwrap();
+        let c = change(&repo, "moved.txt");
+        assert_eq!(c.staged, Some(ChangeKind::Renamed), "{c:?}");
+        assert_eq!(c.original_path.as_deref(), Some("old.txt"));
+        let index = index_file(&t, "moved.txt");
+        assert!(
+            index.contains("line 2 edited\n") && index.contains("line 18\n"),
+            "{index}"
+        );
+    }
+
+    // 9.
+    #[test]
+    fn binary_and_non_utf8_files_have_no_hunks() {
+        let t = TempRepo::new("hunk-binary");
+        std::fs::write(t.path().join("b.bin"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(t.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        t.git(&["add", "."]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        let repo = Repository::discover(t.path()).unwrap();
+        std::fs::write(t.path().join("b.bin"), [0u8, 9, 9, 9]).unwrap();
+        std::fs::write(t.path().join("latin1.txt"), b"caf\xe9 au lait\n").unwrap();
+        let bin = unstaged(&repo, "b.bin").unwrap();
+        assert!(bin.file.binary && bin.patch.is_none());
+        let latin = unstaged(&repo, "latin1.txt").unwrap();
+        assert!(latin.patch.is_none(), "non-UTF-8 text must not offer hunks");
+    }
+
+    // 10.
+    #[test]
+    fn a_stale_diff_is_refused_and_changes_nothing() {
+        let (t, repo) = committed("hunk-stale", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        // The file changes after the diff was read.
+        t.write(
+            "f.txt",
+            &numbered(30).replace("line 2\n", "line 2 changed again\n"),
+        );
+        let c = change(&repo, "f.txt");
+        let err = repo
+            .stage_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed since its diff was shown"), "{err}");
+        assert!(staged(&repo, "f.txt").is_none());
+        let err = repo
+            .discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refresh and try again"), "{err}");
+        assert!(
+            repo.stashes().unwrap().is_empty(),
+            "no backup for a refused discard"
+        );
+    }
+
+    // 11.
+    #[test]
+    fn discarding_a_hunk_then_undo_restores_the_exact_bytes() {
+        let (t, repo) = committed("hunk-discard", "f.txt", &numbered(30));
+        three_hunks(&t);
+        // A CRLF line and no final newline, to make "exact" mean something.
+        let mut original = std::fs::read(t.path().join("f.txt")).unwrap();
+        original.extend_from_slice(b"crlf\r\nend");
+        std::fs::write(t.path().join("f.txt"), &original).unwrap();
+
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        assert!(
+            repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![1]))
+                .unwrap()
+        );
+        let now = std::fs::read_to_string(t.path().join("f.txt")).unwrap();
+        assert!(
+            now.contains("line 15\n") && now.contains("line 2 edited"),
+            "{now}"
+        );
+        let stashes = repo.stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].discarded);
+        assert_eq!(stashes[0].message, "Discarded: 1 hunk in f.txt");
+
+        repo.undo_discard().unwrap();
+        assert_eq!(std::fs::read(t.path().join("f.txt")).unwrap(), original);
+        assert!(repo.stashes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discarding_lines_of_an_untracked_file() {
+        let (t, repo) = committed("hunk-discard-new", "keep.txt", "keep\n");
+        t.write("new.txt", "one\ntwo\nthree\n");
+        let diff = unstaged(&repo, "new.txt").unwrap();
+        let picks = change_indexes(&diff, 0);
+        let c = change(&repo, "new.txt");
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[picks[1]]),
+        };
+        repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("new.txt")).unwrap(),
+            "one\nthree\n"
+        );
+        assert_eq!(
+            repo.stashes().unwrap()[0].message,
+            "Discarded: 1 line in new.txt"
+        );
+        // All of it: the file goes, and Undo brings it back.
+        let diff = unstaged(&repo, "new.txt").unwrap();
+        let c = change(&repo, "new.txt");
+        repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        assert!(!t.path().join("new.txt").exists());
+        repo.undo_discard().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("new.txt")).unwrap(),
+            "one\nthree\n"
+        );
+    }
+
+    // 12.
+    #[test]
+    fn first_file_of_a_repo_without_commits() {
+        let t = TempRepo::new("hunk-fresh");
+        t.write("first.txt", "a\nb\nc\n");
+        let repo = Repository::discover(t.path()).unwrap();
+        let diff = unstaged(&repo, "first.txt").unwrap();
+        let picks = change_indexes(&diff, 0);
+        let c = change(&repo, "first.txt");
+        let sel = Selection::Lines {
+            hunk: 0,
+            lines: lines(&[picks[0], picks[1]]),
+        };
+        repo.stage_hunks(&c, diff.patch.as_ref().unwrap(), &sel)
+            .unwrap();
+        assert_eq!(index_file(&t, "first.txt"), "a\nb\n");
+        assert_eq!(changes(&staged(&repo, "first.txt")), ["+a", "+b"]);
+        assert_eq!(changes(&unstaged(&repo, "first.txt")), ["+c"]);
+    }
+
+    #[test]
+    fn undo_never_overwrites_edits_made_after_the_discard() {
+        let (t, repo) = committed("hunk-undo-edited", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![0]))
+            .unwrap();
+        // A new edit after the discard.
+        let text = std::fs::read_to_string(t.path().join("f.txt")).unwrap();
+        let edited = text.replace("line 20\n", "line 20 new\n");
+        t.write("f.txt", &edited);
+        let err = repo.undo_discard().unwrap_err().to_string();
+        assert!(err.contains("edited after the discard"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("f.txt")).unwrap(),
+            edited
+        );
+        assert_eq!(repo.stashes().unwrap().len(), 1, "the backup stays");
+    }
+
+    #[test]
+    fn restoring_a_hunk_backup_from_the_stash_list() {
+        let (t, repo) = committed("hunk-restore-list", "f.txt", &numbered(30));
+        three_hunks(&t);
+        let before = std::fs::read(t.path().join("f.txt")).unwrap();
+        let diff = unstaged(&repo, "f.txt").unwrap();
+        let c = change(&repo, "f.txt");
+        repo.discard_hunks(&c, diff.patch.as_ref().unwrap(), &Selection::Hunks(vec![2]))
+            .unwrap();
+        // Restore from the list, like the Stashes tab does.
+        let index = repo.stashes().unwrap()[0].index;
+        repo.restore_stash(index).unwrap();
+        assert_eq!(std::fs::read(t.path().join("f.txt")).unwrap(), before);
+    }
 }

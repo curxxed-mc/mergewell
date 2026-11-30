@@ -6,8 +6,10 @@ use iced::Task;
 use iced::widget::text_editor;
 use mergewell_core::{PullOutcome, Repository, SwitchMode};
 
+use crate::hunk_view::{HunkOp, Side};
 use crate::local::{BranchOption, BranchUi, LocalRepo, RepoAction};
-use crate::{App, Message, Undo, View, in_background};
+use crate::{App, Message, Undo, View, in_background, open_external};
+use mergewell_core::Selection;
 
 /// Working in a repo on disk: staging, committing, branches, stashes, syncing, discard and undo.
 #[derive(Debug, Clone)]
@@ -51,6 +53,15 @@ pub enum LocalMsg {
     SelectStash(usize),
     SelectStashFile(usize),
     RemoteDone(Result<String, String>),
+    /// Clicked a changed line of a hunk (side, hunk, line): pick or unpick it.
+    ToggleLine(Side, usize, usize),
+    /// Clicked a hunk's header: give it keyboard focus.
+    FocusHunk(Side, usize),
+    /// `[` / `]`: focus the previous or next hunk.
+    MoveHunkFocus(isize),
+    /// Stage, unstage or discard a hunk, or its picked lines.
+    HunkAction(Side, usize, HunkOp),
+    HunkDone(HunkOp, Result<String, String>),
 }
 
 impl From<LocalMsg> for Message {
@@ -130,10 +141,7 @@ impl App {
                             return Task::none();
                         };
                         let result = if action == RepoAction::OpenFolder {
-                            std::process::Command::new("xdg-open")
-                                .arg(&local.workdir)
-                                .spawn()
-                                .map(|_| ())
+                            open_external(&local.workdir)
                                 .map_err(|e| format!("Couldn't open the folder: {e}"))
                         } else {
                             open_terminal(&local.workdir)
@@ -352,6 +360,43 @@ impl App {
                 }
                 self.branch_ui = BranchUi::Idle;
             }
+            LocalMsg::ToggleLine(side, hunk, line) => {
+                let range = self.modifiers.shift();
+                if let View::Local(repo) = &mut self.view
+                    && let Some(diffs) = repo.diffs_mut()
+                {
+                    diffs.toggle_line(side, hunk, line, range);
+                }
+            }
+            LocalMsg::FocusHunk(side, hunk) => {
+                if let View::Local(repo) = &mut self.view
+                    && let Some(diffs) = repo.diffs_mut()
+                {
+                    diffs.focus = Some((side, hunk));
+                }
+            }
+            LocalMsg::MoveHunkFocus(delta) => {
+                if let View::Local(repo) = &mut self.view
+                    && let Some(diffs) = repo.diffs_mut()
+                {
+                    diffs.move_focus(delta);
+                }
+            }
+            LocalMsg::HunkAction(side, hunk, op) => return self.hunk_action(side, hunk, op),
+            LocalMsg::HunkDone(op, result) => {
+                self.busy = None;
+                match result {
+                    Ok(message) => {
+                        let did = !message.starts_with("Nothing");
+                        self.notice = Some(message);
+                        if did && op == HunkOp::Discard {
+                            self.undo = Some(Undo::Discard);
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+            }
             LocalMsg::RemoteDone(result) => {
                 self.busy = None;
                 match result {
@@ -512,6 +557,38 @@ impl App {
     }
 
     /// Runs a network operation on the open local repository off the UI thread.
+    /// Stages, unstages or discards a hunk (or its picked lines) of the
+    /// selected file, in the background, from the diff as it's shown.
+    fn hunk_action(&mut self, side: Side, hunk: usize, op: HunkOp) -> Task<Message> {
+        let Some(job) = self.hunk_job(side, hunk, op) else {
+            return Task::none();
+        };
+        self.busy = Some(match op {
+            HunkOp::Stage => "Staging…",
+            HunkOp::Unstage => "Unstaging…",
+            HunkOp::Discard => "Discarding…",
+        });
+        self.clear_messages();
+        Task::perform(in_background(move || job.run()), move |result| {
+            LocalMsg::HunkDone(op, result).into()
+        })
+    }
+
+    /// Everything a hunk action needs, taken from what's on screen.
+    pub(crate) fn hunk_job(&self, side: Side, hunk: usize, op: HunkOp) -> Option<HunkJob> {
+        let View::Local(local) = &self.view else {
+            return None;
+        };
+        let diffs = local.diffs()?;
+        Some(HunkJob {
+            workdir: local.workdir.clone(),
+            change: local.selected_file()?.clone(),
+            patch: diffs.side(side)?.patch()?.clone(),
+            selection: diffs.selection(side, hunk),
+            op,
+        })
+    }
+
     pub(crate) fn run_local(
         &mut self,
         label: &'static str,
@@ -577,4 +654,41 @@ pub(crate) fn open_terminal(dir: &Path) -> Result<(), String> {
         }
     }
     Err("No terminal found. Set $TERMINAL to the one you use.".into())
+}
+
+/// A hunk action, ready to run off the UI thread.
+pub(crate) struct HunkJob {
+    workdir: std::path::PathBuf,
+    change: mergewell_core::FileChange,
+    patch: mergewell_core::FilePatch,
+    selection: Selection,
+    op: HunkOp,
+}
+
+impl HunkJob {
+    /// Runs it; the message for the status bar, or what went wrong.
+    pub(crate) fn run(self) -> Result<String, String> {
+        let repo = Repository::discover(&self.workdir).map_err(|e| e.to_string())?;
+        let (change, patch, selection) = (&self.change, &self.patch, &self.selection);
+        let did = match self.op {
+            HunkOp::Stage => repo.stage_hunks(change, patch, selection),
+            HunkOp::Unstage => repo.unstage_hunks(change, patch, selection),
+            HunkOp::Discard => repo.discard_hunks(change, patch, selection),
+        }
+        .map_err(|e| e.to_string())?;
+        if !did {
+            return Ok("Nothing to do: that selection has no changes.".to_string());
+        }
+        let what = match selection {
+            Selection::Lines { lines, .. } if lines.len() == 1 => "1 line".to_string(),
+            Selection::Lines { lines, .. } => format!("{} lines", lines.len()),
+            Selection::Hunks(_) => "1 hunk".to_string(),
+        };
+        let past = match self.op {
+            HunkOp::Stage => "Staged",
+            HunkOp::Unstage => "Unstaged",
+            HunkOp::Discard => "Discarded",
+        };
+        Ok(format!("{past} {what} of {}.", change.path))
+    }
 }

@@ -9,7 +9,7 @@ use crate::highlight;
 use crate::{Message, bold};
 
 /// Lines rendered per file before cutting off, to keep huge diffs responsive.
-const MAX_DIFF_LINES: usize = 3000;
+pub(crate) const MAX_DIFF_LINES: usize = 3000;
 
 #[derive(Debug, Clone)]
 pub struct CommitView {
@@ -215,7 +215,7 @@ fn file_diff_view<'a>(
         let total = lines.len();
         let mut col = column![].spacing(0);
         for (i, line) in lines.iter().take(MAX_DIFF_LINES).enumerate() {
-            col = col.push(diff_line(line, colored.and_then(|c| c.get(i))));
+            col = col.push(diff_line(line, colored.and_then(|c| c.get(i)), false));
         }
         if total > MAX_DIFF_LINES {
             col = col.push(
@@ -236,7 +236,13 @@ fn file_diff_view<'a>(
     column![header, body].spacing(8).width(Fill).into()
 }
 
-fn diff_line<'a>(line: &'a DiffLine, colored: Option<&'a highlight::Line>) -> Element<'a, Message> {
+/// One diff line: old and new line numbers, then the coloured text on a
+/// green/red/blue tint. `selected` marks a line picked for a line action.
+pub(crate) fn diff_line<'a>(
+    line: &'a DiffLine,
+    colored: Option<&'a highlight::Line>,
+    selected: bool,
+) -> Element<'a, Message> {
     let number = |n: Option<u32>| {
         text(n.map(|n| n.to_string()).unwrap_or_default())
             .font(Font::MONOSPACE)
@@ -282,9 +288,25 @@ fn diff_line<'a>(line: &'a DiffLine, colored: Option<&'a highlight::Line>) -> El
     )
     .padding([1, 6])
     .width(Fill)
-    .style(move |_| container::Style {
-        background: background.map(Into::into),
-        ..container::Style::default()
+    .style(move |theme: &iced::Theme| {
+        let primary = theme.palette().primary;
+        container::Style {
+            background: if selected {
+                Some(Color { a: 0.35, ..primary }.into())
+            } else {
+                background.map(Into::into)
+            },
+            border: iced::Border {
+                color: if selected {
+                    primary
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if selected { 1.0 } else { 0.0 },
+                radius: 2.0.into(),
+            },
+            ..container::Style::default()
+        }
     })
     .into()
 }

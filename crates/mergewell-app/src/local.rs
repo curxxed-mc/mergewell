@@ -19,6 +19,7 @@ use crate::LocalMsg;
 use crate::Message;
 use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
+use crate::hunk_view::{ChangeDiffs, Side};
 use crate::prs::{LocalContext, PrPanel};
 
 const LOG_LIMIT: usize = 50;
@@ -73,9 +74,10 @@ pub struct LocalRepo {
     stashes: Vec<StashEntry>,
     /// Searchable branch picker, rebuilt whenever the repo reloads.
     branch_combo: combo_box::State<BranchOption>,
-    /// The change selected in the Changes tab and its diff.
+    /// The change selected in the Changes tab and its staged and unstaged
+    /// diffs.
     selected: Option<String>,
-    selected_diff: Option<PreparedDiff>,
+    selected_diffs: Option<ChangeDiffs>,
     /// The stash open in the Stashes tab, its files and the shown diff.
     stash_selected: Option<usize>,
     stash_files: Vec<FileDiff>,
@@ -190,7 +192,7 @@ impl LocalRepo {
             stashes: repo.stashes()?,
             branch_combo: combo_box::State::default(),
             selected: None,
-            selected_diff: None,
+            selected_diffs: None,
             stash_selected: None,
             stash_files: Vec::new(),
             stash_file: 0,
@@ -222,6 +224,10 @@ impl LocalRepo {
             && fresh.changes.iter().any(|c| &c.path == path)
         {
             fresh.select_change(path.clone());
+            // Picked lines go (the diff changed); the focused hunk stays.
+            if let (Some(diffs), Some(focus)) = (fresh.selected_diffs.as_mut(), self.hunk_focus()) {
+                diffs.keep_focus(Some(focus));
+            }
         }
         if let Some(index) = self.stash_selected
             && index < fresh.stashes.len()
@@ -250,18 +256,47 @@ impl LocalRepo {
 
     /// Shows the diff of one uncommitted change.
     pub fn select_change(&mut self, path: String) {
-        let diff = self
+        let diffs = self
             .changes
             .iter()
             .find(|c| c.path == path)
             .and_then(|change| {
-                Repository::discover(&self.workdir)
-                    .and_then(|r| r.working_diff(change))
-                    .ok()
-                    .flatten()
-            });
-        self.selected_diff = diff.map(PreparedDiff::new);
+                let repo = Repository::discover(&self.workdir).ok()?;
+                let staged = change
+                    .staged
+                    .is_some()
+                    .then(|| repo.staged_diff(change).ok().flatten())
+                    .flatten();
+                let unstaged = change
+                    .unstaged
+                    .is_some()
+                    .then(|| repo.unstaged_diff(change).ok().flatten())
+                    .flatten();
+                Some(ChangeDiffs::new(staged, unstaged))
+            })
+            .filter(|d| !d.is_empty());
+        self.selected_diffs = diffs;
         self.selected = Some(path);
+    }
+
+    /// The selected file's diffs, if it has any.
+    pub fn diffs(&self) -> Option<&ChangeDiffs> {
+        self.selected_diffs.as_ref()
+    }
+
+    pub fn diffs_mut(&mut self) -> Option<&mut ChangeDiffs> {
+        self.selected_diffs.as_mut()
+    }
+
+    /// The selected file's change, as `git status` reported it.
+    pub fn selected_file(&self) -> Option<&FileChange> {
+        let path = self.selected.as_ref()?;
+        self.changes.iter().find(|c| &c.path == path)
+    }
+
+    /// The hunk with keyboard focus, for S / U / [ / ].
+    pub fn hunk_focus(&self) -> Option<(Side, usize)> {
+        self.selected_diffs.as_ref().and_then(|d| d.focus)
     }
 
     pub fn can_fetch(&self) -> bool {
@@ -950,19 +985,28 @@ impl LocalRepo {
                     is_staged && change.unstaged.is_some() && kind != ChangeKind::Conflicted;
                 let path = change.path.clone();
                 let name = change.path.rsplit('/').next().unwrap_or(&change.path);
+                let selected = self.selected.as_deref() == Some(change.path.as_str());
                 let mut label = row![
                     text(kind.label())
                         .size(11)
-                        .style(kind_style(kind))
+                        .style(kind_style(kind, selected))
                         .width(Length::Fixed(62.0)),
                     text(name.to_string()).size(13).width(Fill),
                 ]
                 .spacing(6)
                 .align_y(iced::Center);
                 if partly {
-                    label = label.push(text("partly").size(11).style(text::secondary));
+                    // Plain secondary text is exactly a selected row's colour.
+                    let background = if selected {
+                        crate::contrast::selected_row
+                    } else {
+                        crate::contrast::page
+                    };
+                    label = label.push(text("partly").size(11).style(crate::contrast::style(
+                        crate::contrast::Tone::Secondary,
+                        background,
+                    )));
                 }
-                let selected = self.selected.as_deref() == Some(change.path.as_str());
                 row![
                     checkbox(is_staged).on_toggle_maybe(idle.then(|| {
                         let path = path.clone();
@@ -1080,8 +1124,8 @@ impl LocalRepo {
             .width(Length::Fixed(340.0))
             .height(Fill);
 
-        let diff: Element<'a, Message> = match (&self.selected_diff, &self.selected) {
-            (Some(diff), _) => diff.view(),
+        let diff: Element<'a, Message> = match (&self.selected_diffs, &self.selected) {
+            (Some(diffs), _) => diffs.view(idle, self.has_commits),
             (None, Some(_)) => text("No text changes to show.").into(),
             (None, None) => container(text("Select a file to see its changes.").size(14))
                 .center(Fill)
@@ -1134,10 +1178,23 @@ fn read_file(workdir: &Path, path: &str) -> FileContent {
     }
 }
 
-fn kind_style(kind: ChangeKind) -> fn(&iced::Theme) -> text::Style {
-    match kind {
-        ChangeKind::Added | ChangeKind::Untracked => text::success,
-        ChangeKind::Deleted | ChangeKind::Conflicted => text::danger,
-        _ => text::default,
+/// The colour of a change's "new" / "deleted" / … label, readable on its
+/// row whether or not the row is selected.
+fn kind_style(kind: ChangeKind, selected: bool) -> impl Fn(&iced::Theme) -> text::Style {
+    use crate::contrast::{self, Tone};
+    let background = if selected {
+        contrast::selected_row
+    } else {
+        contrast::page
+    };
+    move |theme| {
+        let tone = match kind {
+            ChangeKind::Added | ChangeKind::Untracked => Tone::Success,
+            ChangeKind::Deleted | ChangeKind::Conflicted => Tone::Danger,
+            _ => return text::default(theme),
+        };
+        text::Style {
+            color: Some(contrast::on(theme, tone, background(theme))),
+        }
     }
 }

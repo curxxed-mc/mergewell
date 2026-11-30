@@ -479,3 +479,272 @@ fn arrow_keys_work_through_the_real_runtime() {
     let second = local(&app).changes()[1].path.clone();
     assert_eq!(local(&app).selected_change().map(|c| c.0), Some(second));
 }
+
+// ---- Hunk and line staging -------------------------------------------------
+
+mod hunks {
+    use super::*;
+    use crate::hunk_view::{HunkOp, Side};
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    /// A clone (like `repo`) with `base` committed and pushed, then `work`
+    /// written over it (`None` deletes the file).
+    fn custom_repo(
+        scratch: &Scratch,
+        base: &[(&str, &[u8])],
+        work: &[(&str, Option<&[u8]>)],
+    ) -> PathBuf {
+        let seed = scratch.0.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&seed, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&seed, &["config", k, v]);
+        }
+        for (path, bytes) in base {
+            std::fs::write(seed.join(path), bytes).unwrap();
+        }
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-q", "-m", "first"]);
+        git(&scratch.0, &["clone", "-q", "seed", "work"]);
+        let work_dir = scratch.0.join("work");
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&work_dir, &["config", k, v]);
+        }
+        for (path, bytes) in work {
+            match bytes {
+                Some(b) => std::fs::write(work_dir.join(path), b).unwrap(),
+                None => std::fs::remove_file(work_dir.join(path)).unwrap(),
+            }
+        }
+        work_dir
+    }
+
+    /// The app on the Changes tab of `workdir`, with `path` selected.
+    fn open(scratch: &Scratch, workdir: PathBuf, path: &str) -> App {
+        let mut app = app(scratch);
+        app.open(workdir, true);
+        let _ = app.update(BrowseMsg::TabSelected(Tab::Changes).into());
+        let _ = app.update(LocalMsg::SelectChange(path.into()).into());
+        app
+    }
+
+    fn three_hunk_file() -> Vec<u8> {
+        numbered(30)
+            .replace("line 2\n", "line 2 edited\n")
+            .replace("line 15\n", "line 15 edited\n")
+            .replace("line 28\n", "line 28 edited\n")
+            .into_bytes()
+    }
+
+    /// Clicks the button labelled `label` (the first, if several) and
+    /// returns the messages it sent.
+    fn click(app: &App, label: &str) -> Vec<Message> {
+        let mut sim = iced_test::simulator(app.view());
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("no {label:?} button: {e:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn shows(app: &App, label: &str) -> bool {
+        iced_test::simulator(app.view()).find(label).is_ok()
+    }
+
+    /// Feeds messages to the app; a hunk action runs its job right here
+    /// (the app would run it on a background thread) and reports back.
+    fn run(app: &mut App, messages: Vec<Message>) {
+        for m in messages {
+            if let Message::Local(LocalMsg::HunkAction(side, hunk, op)) = m {
+                let job = app.hunk_job(side, hunk, op).expect("nothing to act on");
+                let result = job.run();
+                let _ = app.update(LocalMsg::HunkDone(op, result).into());
+            } else {
+                let _ = app.update(m);
+            }
+        }
+        assert_eq!(app.error, None);
+    }
+
+    fn index_file(workdir: &Path, path: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["show", &format!(":{path}")])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn stage_then_unstage_a_hunk_shows_and_hides_the_sections() {
+        let scratch = Scratch::new("ui-hunk-sections");
+        let work = custom_repo(
+            &scratch,
+            &[("f.txt", numbered(30).as_bytes())],
+            &[("f.txt", Some(&three_hunk_file()))],
+        );
+        let mut app = open(&scratch, work, "f.txt");
+        // Only unstaged changes: no section headers.
+        assert!(!shows(&app, "Staged") && !shows(&app, "Not staged"));
+        assert!(shows(&app, "Stage hunk"));
+
+        let messages = click(&app, "Stage hunk");
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Local(LocalMsg::HunkAction(
+                Side::Unstaged,
+                0,
+                HunkOp::Stage
+            ))]
+        ));
+        run(&mut app, messages);
+        assert!(shows(&app, "Staged") && shows(&app, "Not staged"));
+        assert!(shows(&app, "Unstage hunk"));
+        assert_eq!(app.notice.as_deref(), Some("Staged 1 hunk of f.txt."));
+
+        let messages = click(&app, "Unstage hunk");
+        run(&mut app, messages);
+        assert!(!shows(&app, "Staged") && !shows(&app, "Not staged"));
+        assert!(!shows(&app, "Unstage hunk"));
+    }
+
+    #[test]
+    fn pick_two_lines_and_stage_exactly_those() {
+        let scratch = Scratch::new("ui-hunk-lines");
+        let edited = numbered(10).replace("line 5\n", "line 5\nA\nB\nC\nD\nE\n");
+        let work = custom_repo(
+            &scratch,
+            &[("f.txt", numbered(10).as_bytes())],
+            &[("f.txt", Some(edited.as_bytes()))],
+        );
+        let mut app = open(&scratch, work.clone(), "f.txt");
+        // Hunk lines: 3 context, then A..E at 3..=7. Click B, Shift+click C.
+        run(
+            &mut app,
+            vec![LocalMsg::ToggleLine(Side::Unstaged, 0, 4).into()],
+        );
+        app.modifiers = Modifiers::SHIFT;
+        run(
+            &mut app,
+            vec![LocalMsg::ToggleLine(Side::Unstaged, 0, 5).into()],
+        );
+        app.modifiers = Modifiers::empty();
+        // Context lines can't be picked.
+        run(
+            &mut app,
+            vec![LocalMsg::ToggleLine(Side::Unstaged, 0, 0).into()],
+        );
+        assert!(shows(&app, "Stage 2 lines") && shows(&app, "Discard 2 lines"));
+
+        let messages = click(&app, "Stage 2 lines");
+        run(&mut app, messages);
+        assert_eq!(
+            index_file(&work, "f.txt"),
+            numbered(10).replace("line 5\n", "line 5\nB\nC\n")
+        );
+        // The pick clears after the action.
+        assert!(shows(&app, "Stage hunk") && !shows(&app, "Stage 2 lines"));
+    }
+
+    #[test]
+    fn discard_a_hunk_then_undo_restores_the_file() {
+        let scratch = Scratch::new("ui-hunk-discard");
+        let original = three_hunk_file();
+        let work = custom_repo(
+            &scratch,
+            &[("f.txt", numbered(30).as_bytes())],
+            &[("f.txt", Some(&original))],
+        );
+        let mut app = open(&scratch, work.clone(), "f.txt");
+        let messages = click(&app, "Discard hunk");
+        run(&mut app, messages);
+        let now = std::fs::read(work.join("f.txt")).unwrap();
+        assert_ne!(now, original);
+        assert_eq!(app.undo, Some(crate::Undo::Discard));
+
+        let messages = click(&app, "Undo");
+        run(&mut app, messages);
+        assert_eq!(std::fs::read(work.join("f.txt")).unwrap(), original);
+    }
+
+    #[test]
+    fn no_hunk_buttons_for_binary_and_no_line_picks_when_deleted() {
+        let scratch = Scratch::new("ui-hunk-binary");
+        let work = custom_repo(
+            &scratch,
+            &[("b.bin", &[0u8, 1, 2]), ("gone.txt", b"a\nb\n")],
+            &[("b.bin", Some(&[0u8, 9, 9])), ("gone.txt", None)],
+        );
+        let mut app = open(&scratch, work, "b.bin");
+        assert!(!shows(&app, "Stage hunk") && !shows(&app, "Discard hunk"));
+        assert!(shows(&app, "Discard changes"), "file-level actions stay");
+
+        run(
+            &mut app,
+            vec![LocalMsg::SelectChange("gone.txt".into()).into()],
+        );
+        assert!(shows(&app, "Deleted file: stage or discard it as a whole."));
+        assert!(shows(&app, "Stage hunk"));
+        run(
+            &mut app,
+            vec![LocalMsg::ToggleLine(Side::Unstaged, 0, 0).into()],
+        );
+        assert!(local(&app).diffs().unwrap().picked.is_none());
+    }
+
+    #[test]
+    fn hunk_keys_work_and_stay_out_of_the_summary_box() {
+        let scratch = Scratch::new("ui-hunk-keys");
+        let work = custom_repo(
+            &scratch,
+            &[("f.txt", numbered(30).as_bytes())],
+            &[("f.txt", Some(&three_hunk_file()))],
+        );
+        let mut app = open(&scratch, work.clone(), "f.txt");
+        assert_eq!(local(&app).hunk_focus(), Some((Side::Unstaged, 0)));
+
+        // "]" twice: focus on the third hunk; "[" back to the second.
+        press(&mut app, ch("]"), NONE);
+        press(&mut app, ch("]"), NONE);
+        assert_eq!(local(&app).hunk_focus(), Some((Side::Unstaged, 2)));
+        press(&mut app, ch("["), NONE);
+        assert_eq!(local(&app).hunk_focus(), Some((Side::Unstaged, 1)));
+
+        // "s" stages the focused hunk (line 15's).
+        let pressed = shortcut(&app, ch("s"));
+        run(&mut app, pressed);
+        assert!(index_file(&work, "f.txt").contains("line 15 edited\n"));
+        assert!(!index_file(&work, "f.txt").contains("line 2 edited\n"));
+
+        // Focus the staged hunk and "u" unstages it.
+        run(&mut app, vec![LocalMsg::FocusHunk(Side::Staged, 0).into()]);
+        let pressed = shortcut(&app, ch("u"));
+        run(&mut app, pressed);
+        assert!(!index_file(&work, "f.txt").contains("line 15 edited\n"));
+
+        // Typed into the Summary box, "s" is just a letter.
+        let mut sim = iced_test::simulator(app.view());
+        sim.click(widget::Id::new(COMMIT_SUMMARY)).unwrap();
+        let (status, found) = press_in(&mut sim, &app, ch("s"), NONE, Some("s"));
+        assert_eq!(status, Status::Captured);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// The message a key stands for with nothing focused, without applying
+    /// it (so a hunk action can go through `run`).
+    fn shortcut(app: &App, key: Key) -> Vec<Message> {
+        let mut sim = iced_test::simulator(app.view());
+        let (_, found) = press_in(&mut sim, app, key, NONE, None);
+        found
+    }
+}
