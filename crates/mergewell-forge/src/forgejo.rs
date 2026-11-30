@@ -4,8 +4,8 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
-    RepoInfo, Tree, TreeEntry, strip_draft_prefix,
+    AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
+    PullRequest, RepoInfo, Tree, TreeEntry, status_state, strip_draft_prefix,
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
@@ -287,6 +287,41 @@ impl ForgejoBrowser {
         })
     }
 
+    /// The CI checks on a commit: its commit statuses, which is where
+    /// Forgejo Actions and Woodpecker report.
+    pub fn checks(&self, owner: &str, name: &str, sha: &str) -> Result<Checks, ForgeError> {
+        #[derive(Deserialize)]
+        struct Combined {
+            #[serde(default)]
+            statuses: Option<Vec<Status>>,
+        }
+        #[derive(Deserialize)]
+        struct Status {
+            context: String,
+            status: String,
+            target_url: Option<String>,
+        }
+        if sha.is_empty() {
+            return Ok(Checks::default());
+        }
+        let combined: Combined = self.http.get_json(&format!(
+            "{}/commits/{}/status",
+            self.repo_url(owner, name),
+            encode_component(sha)
+        ))?;
+        let checks = combined
+            .statuses
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| Check {
+                state: status_state(&s.status),
+                name: s.context,
+                url: s.target_url.filter(|u| !u.is_empty()),
+            })
+            .collect();
+        Ok(Checks { checks })
+    }
+
     /// Open pull requests, most recently updated first.
     pub fn pull_requests(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>, ForgeError> {
         let prs: Vec<ApiPull> = self.http.get_json(&format!(
@@ -422,6 +457,8 @@ struct ApiPull {
 struct ApiPullRef {
     #[serde(rename = "ref")]
     branch: String,
+    #[serde(default)]
+    sha: String,
     repo: Option<ApiPullRepo>,
 }
 
@@ -450,6 +487,7 @@ impl ApiPull {
             web_url: self.html_url,
             body: self.body.unwrap_or_default(),
             api_id: String::new(),
+            head_sha: self.head.sha,
         }
     }
 }

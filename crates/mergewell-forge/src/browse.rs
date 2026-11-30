@@ -57,6 +57,105 @@ pub struct PullRequest {
     pub body: String,
     /// GitHub's GraphQL node id (needed to mark a draft ready); empty elsewhere.
     pub api_id: String,
+    /// The latest commit on the source branch, whose CI checks count.
+    pub head_sha: String,
+}
+
+/// One CI check on a pull request: a GitHub check run or commit status,
+/// a GitLab pipeline, a Forgejo commit status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub state: CheckState,
+    /// Where to see its details, if the forge says.
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    /// Queued or running.
+    Pending,
+    Passed,
+    /// Failed, errored, cancelled or timed out.
+    Failed,
+    /// Skipped or neutral: doesn't block.
+    Skipped,
+}
+
+/// Where a pull request's checks stand, taken together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksStatus {
+    /// The forge reports no checks for it.
+    None,
+    Pending,
+    Failed,
+    Passed,
+}
+
+/// A pull request's CI checks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Checks {
+    pub checks: Vec<Check>,
+}
+
+/// A commit status's state (GitHub statuses, Forgejo/Gitea statuses).
+pub(crate) fn status_state(state: &str) -> CheckState {
+    match state {
+        "success" | "warning" => CheckState::Passed,
+        "failure" | "error" => CheckState::Failed,
+        "skipped" => CheckState::Skipped,
+        _ => CheckState::Pending, // "pending", or anything new
+    }
+}
+
+/// A GitHub check run's state from its status and conclusion.
+pub(crate) fn check_run_state(status: &str, conclusion: Option<&str>) -> CheckState {
+    if status != "completed" {
+        return CheckState::Pending;
+    }
+    match conclusion {
+        Some("success") => CheckState::Passed,
+        Some("neutral" | "skipped") => CheckState::Skipped,
+        Some("action_required") | None => CheckState::Pending,
+        // failure, cancelled, timed_out, stale, startup_failure
+        Some(_) => CheckState::Failed,
+    }
+}
+
+/// A GitLab pipeline's state.
+pub(crate) fn pipeline_state(status: &str) -> CheckState {
+    match status {
+        "success" => CheckState::Passed,
+        "failed" | "canceled" => CheckState::Failed,
+        "skipped" => CheckState::Skipped,
+        // created, waiting_for_resource, preparing, pending, running,
+        // manual, scheduled
+        _ => CheckState::Pending,
+    }
+}
+
+impl Checks {
+    /// Failed beats pending beats passed; skipped ones don't count.
+    pub fn status(&self) -> ChecksStatus {
+        let counted = || {
+            self.checks
+                .iter()
+                .filter(|c| c.state != CheckState::Skipped)
+        };
+        if counted().next().is_none() {
+            ChecksStatus::None
+        } else if counted().any(|c| c.state == CheckState::Failed) {
+            ChecksStatus::Failed
+        } else if counted().any(|c| c.state == CheckState::Pending) {
+            ChecksStatus::Pending
+        } else {
+            ChecksStatus::Passed
+        }
+    }
+
+    pub fn count(&self, state: CheckState) -> usize {
+        self.checks.iter().filter(|c| c.state == state).count()
+    }
 }
 
 /// How a pull request's commits land on the target branch.
@@ -328,5 +427,59 @@ mod tests {
             FileContent::from_bytes(vec![b'a'; 11], 10),
             FileContent::TooLarge(11)
         );
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    fn checks(states: &[CheckState]) -> Checks {
+        Checks {
+            checks: states
+                .iter()
+                .map(|&state| Check {
+                    name: "ci".into(),
+                    state,
+                    url: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn overall_status() {
+        use CheckState::*;
+        assert_eq!(checks(&[]).status(), ChecksStatus::None);
+        assert_eq!(checks(&[Skipped]).status(), ChecksStatus::None);
+        assert_eq!(checks(&[Passed, Skipped]).status(), ChecksStatus::Passed);
+        assert_eq!(checks(&[Passed, Pending]).status(), ChecksStatus::Pending);
+        assert_eq!(
+            checks(&[Pending, Failed, Passed]).status(),
+            ChecksStatus::Failed
+        );
+    }
+
+    #[test]
+    fn maps_each_forges_states() {
+        assert_eq!(check_run_state("in_progress", None), CheckState::Pending);
+        assert_eq!(
+            check_run_state("completed", Some("success")),
+            CheckState::Passed
+        );
+        assert_eq!(
+            check_run_state("completed", Some("timed_out")),
+            CheckState::Failed
+        );
+        assert_eq!(
+            check_run_state("completed", Some("skipped")),
+            CheckState::Skipped
+        );
+        assert_eq!(status_state("error"), CheckState::Failed);
+        assert_eq!(status_state("warning"), CheckState::Passed);
+        assert_eq!(status_state("pending"), CheckState::Pending);
+        assert_eq!(pipeline_state("running"), CheckState::Pending);
+        assert_eq!(pipeline_state("canceled"), CheckState::Failed);
+        assert_eq!(pipeline_state("success"), CheckState::Passed);
     }
 }

@@ -11,8 +11,8 @@ use ureq::Agent;
 
 use crate::ForgeError;
 use crate::browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
-    RepoInfo, Tree, TreeEntry,
+    AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
+    PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
@@ -131,6 +131,55 @@ impl GitHubBrowser {
             .filter_map(|r| r.name.strip_prefix("refs/heads/").map(str::to_string))
             .take(50)
             .collect())
+    }
+
+    /// The CI checks on a commit: check runs (GitHub Actions and other
+    /// apps) plus commit statuses (older integrations).
+    pub fn checks(&self, owner: &str, name: &str, sha: &str) -> Result<Checks, ForgeError> {
+        #[derive(Deserialize)]
+        struct Runs {
+            check_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            name: String,
+            status: String,
+            conclusion: Option<String>,
+            html_url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Combined {
+            statuses: Vec<Status>,
+        }
+        #[derive(Deserialize)]
+        struct Status {
+            context: String,
+            state: String,
+            target_url: Option<String>,
+        }
+        if sha.is_empty() {
+            return Ok(Checks::default());
+        }
+        let runs: Runs = self.get_json(&format!(
+            "{API}/repos/{owner}/{name}/commits/{sha}/check-runs?per_page=100"
+        ))?;
+        let combined: Combined =
+            self.get_json(&format!("{API}/repos/{owner}/{name}/commits/{sha}/status"))?;
+        let mut checks: Vec<Check> = runs
+            .check_runs
+            .into_iter()
+            .map(|r| Check {
+                state: check_run_state(&r.status, r.conclusion.as_deref()),
+                name: r.name,
+                url: r.html_url,
+            })
+            .collect();
+        checks.extend(combined.statuses.into_iter().map(|s| Check {
+            state: status_state(&s.state),
+            name: s.context,
+            url: s.target_url,
+        }));
+        Ok(Checks { checks })
     }
 
     /// Open pull requests, most recently updated first.
@@ -611,6 +660,8 @@ struct ApiPull {
 struct ApiPullRef {
     #[serde(rename = "ref")]
     branch: String,
+    #[serde(default)]
+    sha: String,
     repo: Option<ApiPullRepo>,
 }
 
@@ -638,6 +689,7 @@ impl ApiPull {
             web_url: self.html_url,
             body: self.body.unwrap_or_default(),
             api_id: self.node_id,
+            head_sha: self.head.sha,
         }
     }
 }
