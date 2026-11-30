@@ -168,6 +168,9 @@ impl App {
                         PullOutcome::FastForwarded { commits } => {
                             format!("Pulled {commits} commits.")
                         }
+                        PullOutcome::Merged => "Pulled and merged.".into(),
+                        PullOutcome::Rebased => "Pulled and rebased your commits.".into(),
+                        PullOutcome::Conflicts => "Pulling stopped at conflicts.".into(),
                     })
                 });
             }

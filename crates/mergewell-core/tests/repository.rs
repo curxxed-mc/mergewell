@@ -1285,3 +1285,361 @@ mod hunks {
         assert_eq!(std::fs::read(t.path().join("f.txt")).unwrap(), before);
     }
 }
+
+// ---- Diverged pulls and conflicts ------------------------------------------
+
+mod conflicts {
+    use mergewell_core::{
+        ContinueOutcome, Operation, Pick, PullOutcome, PullStrategy, Region, Repository, Side,
+        resolve_regions,
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    struct Pair {
+        base: PathBuf,
+        up: PathBuf,
+        me: PathBuf,
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn identity(dir: &Path) {
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+            ("pull.rebase", "false"),
+        ] {
+            git(dir, &["config", k, v]);
+        }
+        git(dir, &["config", "--unset", "pull.rebase"]);
+    }
+
+    /// An "up" repo and a clone "me" of it, both starting from `files`.
+    fn pair(name: &str, files: &[(&str, &str)]) -> (Pair, Repository) {
+        let base =
+            std::env::temp_dir().join(format!("mergewell-conflict-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let up = base.join("up");
+        std::fs::create_dir_all(&up).unwrap();
+        git(&up, &["init", "-q", "-b", "main"]);
+        identity(&up);
+        for (p, c) in files {
+            std::fs::write(up.join(p), c).unwrap();
+        }
+        git(&up, &["add", "."]);
+        git(&up, &["commit", "-q", "-m", "base"]);
+        git(&base, &["clone", "-q", "up", "me"]);
+        let me = base.join("me");
+        identity(&me);
+        let repo = Repository::discover(&me).unwrap();
+        (Pair { base, up, me }, repo)
+    }
+
+    fn commit(dir: &Path, path: &str, contents: &str, message: &str) {
+        std::fs::write(dir.join(path), contents).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+    }
+
+    fn read(dir: &Path, path: &str) -> String {
+        std::fs::read_to_string(dir.join(path)).unwrap()
+    }
+
+    fn parents(dir: &Path) -> usize {
+        git(dir, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count()
+    }
+
+    #[test]
+    fn diverged_pulls_merge_or_rebase_cleanly() {
+        for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+            let (p, repo) = pair(
+                &format!("clean-{strategy:?}"),
+                &[("a", "a\n"), ("b", "b\n")],
+            );
+            commit(&p.up, "a", "a up\n", "up");
+            commit(&p.me, "b", "b me\n", "me");
+            let outcome = repo.pull_with(strategy).unwrap();
+            assert_eq!(read(&p.me, "a"), "a up\n");
+            assert_eq!(read(&p.me, "b"), "b me\n");
+            assert_eq!(repo.operation(), None);
+            match strategy {
+                PullStrategy::Merge => {
+                    assert_eq!(outcome, PullOutcome::Merged);
+                    assert_eq!(parents(&p.me), 2);
+                }
+                PullStrategy::Rebase => {
+                    assert_eq!(outcome, PullOutcome::Rebased);
+                    assert_eq!(parents(&p.me), 1);
+                    assert_eq!(git(&p.me, &["log", "-1", "--format=%s"]).trim(), "me");
+                    assert_eq!(repo.upstream_status().unwrap().ahead, 1);
+                    assert_eq!(repo.upstream_status().unwrap().behind, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_behind_fast_forwards_whatever_the_strategy() {
+        let (p, repo) = pair("ff", &[("a", "a\n")]);
+        commit(&p.up, "a", "a1\n", "one");
+        commit(&p.up, "a", "a2\n", "two");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Merge).unwrap(),
+            PullOutcome::FastForwarded { commits: 2 }
+        );
+        assert_eq!(
+            repo.pull_with(PullStrategy::Rebase).unwrap(),
+            PullOutcome::UpToDate
+        );
+    }
+
+    #[test]
+    fn merge_conflict_resolved_by_picking_and_continued() {
+        let (p, repo) = pair("merge", &[("f", "a\nb\nc\n")]);
+        commit(&p.up, "f", "a\nTHEIRS\nc\n", "theirs");
+        commit(&p.me, "f", "a\nMINE\nc\n", "mine");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Merge).unwrap(),
+            PullOutcome::Conflicts
+        );
+        let op = repo.operation().unwrap();
+        assert_eq!(
+            op,
+            Operation::Merge {
+                incoming: "origin/main".into()
+            }
+        );
+        assert!(!op.yours_is_theirs());
+        assert!(repo.has_unmerged().unwrap());
+
+        let file = repo.conflict_file("f").unwrap();
+        assert!(file.sides.base && file.sides.ours && file.sides.theirs);
+        assert!(!file.delete_vs_modify());
+        assert_eq!(file.conflict_count(), 1);
+        let regions = file.regions.unwrap();
+        let Region::Conflict {
+            ours, base, theirs, ..
+        } = &regions[1]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (ours.as_str(), base.as_deref(), theirs.as_str()),
+            ("MINE\n", Some("b\n"), "THEIRS\n")
+        );
+
+        let resolved = resolve_regions(&regions, &[Some(Pick::OursThenTheirs)]).unwrap();
+        repo.write_resolution("f", &resolved).unwrap();
+        assert!(!repo.has_unmerged().unwrap());
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(repo.operation(), None);
+        assert_eq!(parents(&p.me), 2);
+        assert_eq!(read(&p.me, "f"), "a\nMINE\nTHEIRS\nc\n");
+    }
+
+    #[test]
+    fn rebase_conflict_swaps_sides_and_replays_the_rest() {
+        let (p, repo) = pair("rebase", &[("f", "a\nb\nc\n"), ("g", "g\n")]);
+        commit(&p.up, "f", "a\nTHEIRS\nc\n", "theirs");
+        commit(&p.me, "f", "a\nMINE\nc\n", "mine");
+        commit(&p.me, "g", "g mine\n", "clean one");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Rebase).unwrap(),
+            PullOutcome::Conflicts
+        );
+        let op = repo.operation().unwrap();
+        assert_eq!(
+            op,
+            Operation::Rebase {
+                branch: Some("main".into()),
+                onto: "origin/main".into(),
+                step: 1,
+                total: 2,
+                commit: Some("mine".into()),
+            }
+        );
+        // In a rebase your commit is git's "theirs".
+        assert!(op.yours_is_theirs());
+        repo.resolve_with("f", Side::Theirs).unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(repo.operation(), None);
+        assert_eq!(read(&p.me, "f"), "a\nMINE\nc\n");
+        assert_eq!(read(&p.me, "g"), "g mine\n");
+        let subjects = git(&p.me, &["log", "--format=%s"]);
+        assert_eq!(
+            subjects.lines().collect::<Vec<_>>(),
+            ["clean one", "mine", "theirs", "base"]
+        );
+    }
+
+    #[test]
+    fn a_rebase_can_stop_more_than_once() {
+        let (p, repo) = pair("rebase-twice", &[("f", "a\n"), ("g", "g\n")]);
+        commit(&p.up, "f", "f up\n", "up f");
+        commit(&p.up, "g", "g up\n", "up g");
+        commit(&p.me, "f", "f me\n", "me f");
+        commit(&p.me, "g", "g me\n", "me g");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Rebase).unwrap(),
+            PullOutcome::Conflicts
+        );
+        repo.resolve_with("f", Side::Theirs).unwrap();
+        assert_eq!(
+            repo.continue_operation().unwrap(),
+            ContinueOutcome::MoreConflicts
+        );
+        assert!(matches!(
+            repo.operation(),
+            Some(Operation::Rebase {
+                step: 2,
+                total: 2,
+                ..
+            })
+        ));
+        // Keeping upstream's g leaves "me g" empty: git drops it.
+        repo.resolve_with("g", Side::Ours).unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(
+            (read(&p.me, "f"), read(&p.me, "g")),
+            ("f me\n".into(), "g up\n".into())
+        );
+        let subjects = git(&p.me, &["log", "--format=%s"]);
+        assert_eq!(
+            subjects.lines().collect::<Vec<_>>(),
+            ["me f", "up g", "up f", "base"]
+        );
+    }
+
+    #[test]
+    fn skipping_drops_the_commit_a_rebase_stopped_at() {
+        let (p, repo) = pair("rebase-skip", &[("f", "a\n"), ("g", "g\n")]);
+        commit(&p.up, "f", "f up\n", "up f");
+        commit(&p.me, "f", "f me\n", "me f");
+        commit(&p.me, "g", "g me\n", "me g");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Rebase).unwrap(),
+            PullOutcome::Conflicts
+        );
+        // Don't resolve "me f": leave it out and carry on.
+        assert_eq!(repo.skip_rebase_commit().unwrap(), ContinueOutcome::Done);
+        assert_eq!(
+            (read(&p.me, "f"), read(&p.me, "g")),
+            ("f up\n".into(), "g me\n".into())
+        );
+        let subjects = git(&p.me, &["log", "--format=%s"]);
+        assert_eq!(
+            subjects.lines().collect::<Vec<_>>(),
+            ["me g", "up f", "base"]
+        );
+    }
+
+    #[test]
+    fn aborting_puts_everything_back() {
+        for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+            let (p, repo) = pair(&format!("abort-{strategy:?}"), &[("f", "a\n")]);
+            commit(&p.up, "f", "up\n", "up");
+            commit(&p.me, "f", "me\n", "me");
+            let head = git(&p.me, &["rev-parse", "HEAD"]);
+            assert_eq!(repo.pull_with(strategy).unwrap(), PullOutcome::Conflicts);
+            repo.abort_operation().unwrap();
+            assert_eq!(repo.operation(), None);
+            assert_eq!(git(&p.me, &["rev-parse", "HEAD"]), head);
+            assert_eq!(read(&p.me, "f"), "me\n");
+        }
+    }
+
+    #[test]
+    fn deleted_on_one_side_changed_on_the_other() {
+        let (p, repo) = pair("delete", &[("f", "a\n"), ("keep", "k\n")]);
+        commit(&p.up, "f", "changed upstream\n", "change");
+        std::fs::remove_file(p.me.join("f")).unwrap();
+        git(&p.me, &["commit", "-qam", "delete"]);
+        assert_eq!(
+            repo.pull_with(PullStrategy::Merge).unwrap(),
+            PullOutcome::Conflicts
+        );
+        let file = repo.conflict_file("f").unwrap();
+        assert!(file.delete_vs_modify());
+        assert!(!file.sides.ours && file.sides.theirs);
+        assert!(file.regions.is_none());
+        repo.resolve_with("f", Side::Ours).unwrap(); // ours deleted it
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert!(!p.me.join("f").exists());
+    }
+
+    #[test]
+    fn binary_conflict_takes_a_whole_side() {
+        let (p, repo) = pair("binary", &[("b.bin", "\0base")]);
+        commit(&p.up, "b.bin", "\0up", "up");
+        commit(&p.me, "b.bin", "\0me", "me");
+        assert_eq!(
+            repo.pull_with(PullStrategy::Merge).unwrap(),
+            PullOutcome::Conflicts
+        );
+        assert!(repo.conflict_file("b.bin").unwrap().regions.is_none());
+        repo.resolve_with("b.bin", Side::Theirs).unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(read(&p.me, "b.bin"), "\0up");
+    }
+
+    #[test]
+    fn mark_resolved_waits_for_the_markers_to_go() {
+        let (p, repo) = pair("mark", &[("f", "a\n")]);
+        commit(&p.up, "f", "up\n", "up");
+        commit(&p.me, "f", "me\n", "me");
+        repo.pull_with(PullStrategy::Merge).unwrap();
+        let err = repo.mark_resolved("f").unwrap_err().to_string();
+        assert!(err.contains("still has conflict markers"), "{err}");
+        std::fs::write(p.me.join("f"), "edited by hand\n").unwrap();
+        repo.mark_resolved("f").unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(read(&p.me, "f"), "edited by hand\n");
+    }
+
+    #[test]
+    fn uncommitted_changes_are_stashed_and_put_back() {
+        let (p, repo) = pair("autostash", &[("a", "a\n"), ("b", "b\n"), ("w", "w\n")]);
+        commit(&p.up, "a", "a up\n", "up");
+        commit(&p.me, "b", "b me\n", "me");
+        std::fs::write(p.me.join("w"), "work in progress\n").unwrap();
+        assert_eq!(
+            repo.pull_with(PullStrategy::Rebase).unwrap(),
+            PullOutcome::Rebased
+        );
+        assert_eq!(read(&p.me, "w"), "work in progress\n");
+        assert_eq!(read(&p.me, "a"), "a up\n");
+    }
+
+    #[test]
+    fn reads_pull_rebase_from_config() {
+        let (p, repo) = pair("pref", &[("a", "a\n")]);
+        assert_eq!(repo.pull_preference(), None);
+        git(&p.me, &["config", "pull.rebase", "true"]);
+        assert_eq!(repo.pull_preference(), Some(PullStrategy::Rebase));
+        git(&p.me, &["config", "pull.rebase", "false"]);
+        assert_eq!(repo.pull_preference(), Some(PullStrategy::Merge));
+    }
+}

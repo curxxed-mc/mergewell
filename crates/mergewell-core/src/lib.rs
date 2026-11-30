@@ -5,6 +5,7 @@
 //! their config, credential helpers, SSH keys, hooks and signing all just work.
 
 pub mod branches;
+mod conflicts;
 pub mod credentials;
 pub mod diff;
 mod hunks;
@@ -14,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
+pub use conflicts::{
+    ConflictFile, ConflictSides, ContinueOutcome, Operation, Pick, PullOutcome, PullStrategy,
+    Region, Side, parse_conflict_markers, resolve_regions,
+};
 pub use credentials::{HttpsCredential, set_https_credentials};
 pub use diff::{
     CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
@@ -508,6 +513,16 @@ impl Repository {
         run_git_raw(Some(&self.workdir), args, &[], stdin, ok)
     }
 
+    /// Runs `git` in the working tree with extra environment variables.
+    pub(crate) fn git_env(&self, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+        let env: Vec<(&str, &std::ffi::OsStr)> = env
+            .iter()
+            .map(|(k, v)| (*k, std::ffi::OsStr::new(*v)))
+            .collect();
+        let out = run_git_raw(Some(&self.workdir), args, &env, None, &[0])?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// Runs `git` in the working tree and returns stdout.
     pub(crate) fn git(&self, args: &[&str]) -> Result<String> {
         run_git(Some(&self.workdir), args)
@@ -544,12 +559,6 @@ pub struct UpstreamStatus {
     pub ahead: usize,
     /// Upstream commits not pulled yet.
     pub behind: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PullOutcome {
-    UpToDate,
-    FastForwarded { commits: usize },
 }
 
 /// Branches on a remote, read without cloning.
