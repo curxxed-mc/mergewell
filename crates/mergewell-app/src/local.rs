@@ -10,7 +10,8 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::{
-    Branches, ChangeKind, FileChange, FileDiff, Repository, StashEntry, SwitchMode, UpstreamStatus,
+    Branches, ChangeKind, FileChange, FileDiff, Operation, PullStrategy, Repository, StashEntry,
+    SwitchMode, UpstreamStatus,
 };
 use mergewell_forge::github::MAX_FILE_BYTES;
 use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
@@ -19,6 +20,7 @@ use crate::LocalMsg;
 use crate::Message;
 use crate::browser::{Browser, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
+use crate::conflict_view::ConflictView;
 use crate::hunk_view::{ChangeDiffs, Side};
 use crate::prs::{LocalContext, PrPanel};
 
@@ -75,9 +77,14 @@ pub struct LocalRepo {
     /// Searchable branch picker, rebuilt whenever the repo reloads.
     branch_combo: combo_box::State<BranchOption>,
     /// The change selected in the Changes tab and its staged and unstaged
-    /// diffs.
+    /// diffs, or its conflicts if it's conflicted.
     selected: Option<String>,
     selected_diffs: Option<ChangeDiffs>,
+    selected_conflict: Option<ConflictView>,
+    /// A merge, rebase, cherry-pick or revert waiting to be finished.
+    operation: Option<Operation>,
+    /// `pull.rebase` from git config, if set.
+    pull_preference: Option<PullStrategy>,
     /// The stash open in the Stashes tab, its files and the shown diff.
     stash_selected: Option<usize>,
     stash_files: Vec<FileDiff>,
@@ -130,6 +137,10 @@ pub enum BranchUi {
     },
     /// "Discard all": throw away every uncommitted change?
     ConfirmDiscardAll,
+    /// Pull with both sides moved: merge or rebase?
+    ConfirmPull,
+    /// Give up on the merge/rebase in progress?
+    ConfirmAbort,
 }
 
 /// An entry in the branch picker.
@@ -193,6 +204,9 @@ impl LocalRepo {
             branch_combo: combo_box::State::default(),
             selected: None,
             selected_diffs: None,
+            selected_conflict: None,
+            operation: repo.operation(),
+            pull_preference: repo.pull_preference(),
             stash_selected: None,
             stash_files: Vec::new(),
             stash_file: 0,
@@ -224,6 +238,14 @@ impl LocalRepo {
             && fresh.changes.iter().any(|c| &c.path == path)
         {
             fresh.select_change(path.clone());
+            // Conflict picks survive a refresh if the file didn't change
+            // (saving another file in an editor refreshes too).
+            if let (Some(old), Some(new)) =
+                (&self.selected_conflict, fresh.selected_conflict.as_mut())
+                && old.file == new.file
+            {
+                new.picks = old.picks.clone();
+            }
             // Picked lines go (the diff changed); the focused hunk stays.
             if let (Some(diffs), Some(focus)) = (fresh.selected_diffs.as_mut(), self.hunk_focus()) {
                 diffs.keep_focus(Some(focus));
@@ -256,6 +278,20 @@ impl LocalRepo {
 
     /// Shows the diff of one uncommitted change.
     pub fn select_change(&mut self, path: String) {
+        let conflicted = self
+            .changes
+            .iter()
+            .any(|c| c.path == path && c.display_kind() == ChangeKind::Conflicted);
+        if conflicted {
+            self.selected_conflict = Repository::discover(&self.workdir)
+                .and_then(|repo| repo.conflict_file(&path))
+                .ok()
+                .map(|file| ConflictView::new(file, self.operation.as_ref()));
+            self.selected_diffs = None;
+            self.selected = Some(path);
+            return;
+        }
+        self.selected_conflict = None;
         let diffs = self
             .changes
             .iter()
@@ -277,6 +313,55 @@ impl LocalRepo {
             .filter(|d| !d.is_empty());
         self.selected_diffs = diffs;
         self.selected = Some(path);
+    }
+
+    /// How many commits a rebase in progress is replaying.
+    pub fn rebase_total(&self) -> Option<usize> {
+        match &self.operation {
+            Some(Operation::Rebase { total, .. }) => Some(*total),
+            _ => None,
+        }
+    }
+
+    /// Commits ahead of the upstream, if there is one.
+    pub fn ahead(&self) -> Option<usize> {
+        self.upstream.as_ref().map(|u| u.ahead)
+    }
+
+    /// "merge", "rebase", "cherry-pick" or "revert", for messages.
+    pub fn operation_noun(&self) -> &'static str {
+        match &self.operation {
+            Some(Operation::Rebase { .. }) => "rebase",
+            Some(Operation::CherryPick) => "cherry-pick",
+            Some(Operation::Revert) => "revert",
+            _ => "merge",
+        }
+    }
+
+    pub fn pull_preference(&self) -> Option<PullStrategy> {
+        self.pull_preference
+    }
+
+    /// The branch and its upstream have both moved.
+    pub fn diverged(&self) -> bool {
+        self.upstream
+            .as_ref()
+            .is_some_and(|u| u.ahead > 0 && u.behind > 0)
+    }
+
+    /// Files still conflicted.
+    pub fn conflicted(&self) -> impl Iterator<Item = &FileChange> {
+        self.changes
+            .iter()
+            .filter(|c| c.display_kind() == ChangeKind::Conflicted)
+    }
+
+    pub fn conflict_view(&self) -> Option<&ConflictView> {
+        self.selected_conflict.as_ref()
+    }
+
+    pub fn conflict_view_mut(&mut self) -> Option<&mut ConflictView> {
+        self.selected_conflict.as_mut()
     }
 
     /// The selected file's diffs, if it has any.
@@ -304,13 +389,17 @@ impl LocalRepo {
     }
 
     pub fn can_pull(&self) -> bool {
-        self.upstream.is_some()
+        self.upstream.is_some() && self.operation.is_none()
     }
 
     /// Commits to push, or a branch with commits that was never pushed.
     pub fn can_push(&self) -> bool {
+        if self.operation.is_some() {
+            return false;
+        }
         match &self.upstream {
-            Some(up) => up.ahead > 0,
+            // Behind too: the remote would refuse it until you pull.
+            Some(up) => up.ahead > 0 && up.behind == 0,
             None => self.has_commits && self.branch.is_some() && self.remote_url.is_some(),
         }
     }
@@ -399,7 +488,8 @@ impl LocalRepo {
 
     /// The last commit can be amended: it exists and isn't pushed.
     pub fn can_amend(&self) -> bool {
-        self.has_commits && !self.head_pushed
+        // Mid-merge or mid-rebase, HEAD isn't your commit to rewrite.
+        self.has_commits && !self.head_pushed && self.operation.is_none()
     }
 
     /// The last commit can be taken back: not pushed, not the first.
@@ -407,8 +497,13 @@ impl LocalRepo {
         self.can_amend() && self.head_has_parent
     }
 
+    /// Files staged for the next commit. A conflicted file is in the index
+    /// but not staged in any useful sense, so it doesn't count.
     pub fn staged_count(&self) -> usize {
-        self.changes.iter().filter(|c| c.staged.is_some()).count()
+        self.changes
+            .iter()
+            .filter(|c| c.staged.is_some() && c.display_kind() != ChangeKind::Conflicted)
+            .count()
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -605,6 +700,74 @@ impl LocalRepo {
         options.iter().find(|o| o.name == current).cloned()
     }
 
+    /// What's in progress and what's left, with Continue / Abort (and Skip
+    /// for a rebase).
+    fn operation_banner<'a>(
+        &'a self,
+        idle: bool,
+        ui: &'a BranchUi,
+    ) -> Option<Element<'a, Message>> {
+        let op = self.operation.as_ref()?;
+        let left = self.conflicted().count();
+        let what = match op {
+            Operation::Merge { incoming } => format!("Merging {incoming}"),
+            Operation::Rebase {
+                onto,
+                step,
+                total,
+                commit,
+                ..
+            } => match commit {
+                Some(c) => {
+                    format!("Rebasing onto {onto}: commit {step} of {total}, \u{201c}{c}\u{201d}")
+                }
+                None => format!("Rebasing onto {onto}: commit {step} of {total}"),
+            },
+            Operation::CherryPick => "Cherry-picking a commit".into(),
+            Operation::Revert => "Reverting a commit".into(),
+        };
+        let status = match left {
+            0 => "All conflicts resolved.".to_string(),
+            1 => "1 file still has conflicts.".to_string(),
+            n => format!("{n} files still have conflicts."),
+        };
+        let free = idle && *ui == BranchUi::Idle;
+        let noun = match op {
+            Operation::Merge { .. } => "merge",
+            Operation::Rebase { .. } => "rebase",
+            Operation::CherryPick => "cherry-pick",
+            Operation::Revert => "revert",
+        };
+        let mut bar = row![
+            column![
+                text(what).size(13).font(crate::bold()),
+                text(status).size(12).style(text::secondary),
+            ]
+            .spacing(2)
+            .width(Fill),
+            button(text(format!("Continue {noun}")).size(13))
+                .padding([5, 10])
+                .on_press_maybe((free && left == 0).then(|| LocalMsg::ContinueOperation.into())),
+        ]
+        .spacing(8)
+        .align_y(iced::Center);
+        if matches!(op, Operation::Rebase { .. }) {
+            bar = bar.push(
+                button(text("Skip this commit").size(13))
+                    .style(button::secondary)
+                    .padding([5, 10])
+                    .on_press_maybe(free.then(|| LocalMsg::SkipCommit.into())),
+            );
+        }
+        bar = bar.push(
+            button(text(format!("Abort {noun}")).size(13))
+                .style(button::secondary)
+                .padding([5, 10])
+                .on_press_maybe(free.then(|| LocalMsg::AbortStart.into())),
+        );
+        Some(bar.into())
+    }
+
     /// The branch step in progress (switch prompt, new/rename name box,
     /// delete confirmation) and banners for changes stashed on this branch;
     /// `None` when there's nothing to show.
@@ -761,6 +924,55 @@ impl LocalRepo {
                 Some(c.into())
             }
             BranchUi::ConfirmDropStash { .. } => None,
+            BranchUi::ConfirmPull => {
+                let (ahead, behind) = self
+                    .upstream
+                    .as_ref()
+                    .map_or((0, 0), |u| (u.ahead, u.behind));
+                let upstream = self
+                    .upstream
+                    .as_ref()
+                    .map_or("the remote", |u| u.upstream.as_str());
+                let commits = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+                Some(
+                    row![
+                        text(format!(
+                            "Your branch and {upstream} have both moved ({} here, {} there). \
+                             Merge them, or replay your {} on top (rebase)?",
+                            commits(ahead),
+                            commits(behind),
+                            commits(ahead)
+                        ))
+                        .size(13)
+                        .width(Fill),
+                        button(text("Merge").size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| LocalMsg::PullWith(PullStrategy::Merge).into())),
+                        button(text("Rebase").size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| LocalMsg::PullWith(PullStrategy::Rebase).into())),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                )
+            }
+            BranchUi::ConfirmAbort => Some(
+                row![
+                    text("Give up and put everything back as it was before? Conflicts you've resolved are lost.")
+                        .size(13)
+                        .width(Fill),
+                    button(text("Abort").size(13))
+                        .style(button::danger)
+                        .padding([5, 10])
+                        .on_press_maybe(idle.then(|| LocalMsg::AbortOperation.into())),
+                    small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+                .into(),
+            ),
             BranchUi::ConfirmDiscardAll => {
                 let n = self.changes.len();
                 Some(
@@ -788,6 +1000,10 @@ impl LocalRepo {
         if let Some(step) = step {
             any = true;
             col = col.push(container(step).padding(8).style(container::rounded_box));
+        }
+        if let Some(banner) = self.operation_banner(idle, ui) {
+            any = true;
+            col = col.push(container(banner).padding(8).style(container::rounded_box));
         }
 
         for stash in self.stashes_here() {
@@ -980,7 +1196,7 @@ impl LocalRepo {
         } else {
             let rows = self.changes.iter().map(|change| {
                 let kind = change.display_kind();
-                let is_staged = change.staged.is_some();
+                let is_staged = change.staged.is_some() && kind != ChangeKind::Conflicted;
                 let partly =
                     is_staged && change.unstaged.is_some() && kind != ChangeKind::Conflicted;
                 let path = change.path.clone();
@@ -1038,7 +1254,10 @@ impl LocalRepo {
                 .style(button::secondary)
                 .padding([3, 8])
                 .on_press_maybe(
-                    (idle && staged < total).then_some(Message::Local(LocalMsg::StageAll))
+                    // Staging a conflicted file marks it resolved, markers
+                    // and all: resolve conflicts one by one instead.
+                    (idle && staged < total && self.conflicted().next().is_none())
+                        .then_some(Message::Local(LocalMsg::StageAll))
                 ),
             button(text("Unstage all").size(12))
                 .style(button::secondary)
@@ -1067,7 +1286,9 @@ impl LocalRepo {
         let amend = draft.amend && self.can_amend();
         let has_summary = !draft.summary.trim().is_empty();
         // Amending can change just the message, so needs nothing staged.
-        let can_commit = idle && has_summary && (amend || staged > 0);
+        // git refuses to commit while files are still conflicted.
+        let can_commit =
+            idle && has_summary && (amend || staged > 0) && self.conflicted().next().is_none();
         let commit_label = match (amend, staged) {
             (true, 0) => "Amend last commit".to_string(),
             (true, n) => format!(
@@ -1131,8 +1352,9 @@ impl LocalRepo {
                 .center(Fill)
                 .into(),
         };
-        let right: Element<'a, Message> = match &self.selected {
-            Some(path) => column![
+        let right: Element<'a, Message> = match (&self.selected_conflict, &self.selected) {
+            (Some(conflict), _) => conflict.view(idle),
+            (None, Some(path)) => column![
                 row![
                     text(path.as_str())
                         .size(13)
@@ -1153,7 +1375,7 @@ impl LocalRepo {
             ]
             .spacing(8)
             .into(),
-            None => diff,
+            (None, None) => diff,
         };
 
         row![left, right].spacing(14).height(Fill).into()

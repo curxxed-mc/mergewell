@@ -1519,6 +1519,14 @@ mod conflicts {
                 ..
             })
         ));
+        // Later stops show the common ancestor too.
+        let regions = repo.conflict_file("g").unwrap().regions.unwrap();
+        assert!(
+            regions
+                .iter()
+                .any(|r| matches!(r, Region::Conflict { base: Some(b), .. } if b == "g\n")),
+            "{regions:?}"
+        );
         // Keeping upstream's g leaves "me g" empty: git drops it.
         repo.resolve_with("g", Side::Ours).unwrap();
         assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);

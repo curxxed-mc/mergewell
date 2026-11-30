@@ -4,8 +4,11 @@ use std::path::Path;
 
 use iced::Task;
 use iced::widget::text_editor;
-use mergewell_core::{PullOutcome, Repository, SwitchMode};
+use mergewell_core::{
+    ContinueOutcome, PullOutcome, PullStrategy, Repository, Side as GitSide, SwitchMode,
+};
 
+use crate::conflict_view::Choice;
 use crate::hunk_view::{HunkOp, Side};
 use crate::local::{BranchOption, BranchUi, LocalRepo, RepoAction};
 use crate::{App, Message, Undo, View, in_background, open_external};
@@ -62,6 +65,25 @@ pub enum LocalMsg {
     /// Stage, unstage or discard a hunk, or its picked lines.
     HunkAction(Side, usize, HunkOp),
     HunkDone(HunkOp, Result<String, String>),
+    /// Pull with a merge or rebase (both sides moved).
+    PullWith(PullStrategy),
+    Pulled(Result<PullOutcome, String>),
+    /// Pick how to resolve one conflict of the selected file.
+    ConflictPick(usize, Choice),
+    /// Resolve a whole file with git's side.
+    ResolveFile(String, GitSide),
+    /// Write the selected file with its picks and stage it.
+    SaveResolution,
+    /// Stage a file resolved by hand.
+    MarkResolved(String),
+    OpenInEditor(String),
+    ContinueOperation,
+    SkipCommit,
+    /// Continuing or skipping finished: the result, what it was ("merge",
+    /// "rebase", …) and, for a rebase, how many commits it was replaying.
+    Continued(Result<ContinueOutcome, String>, &'static str, Option<usize>),
+    AbortStart,
+    AbortOperation,
 }
 
 impl From<LocalMsg> for Message {
@@ -161,6 +183,17 @@ impl App {
                 });
             }
             LocalMsg::Pull => {
+                if let View::Local(local) = &self.view
+                    && local.diverged()
+                {
+                    return match local.pull_preference() {
+                        Some(strategy) => self.update(LocalMsg::PullWith(strategy).into()),
+                        None => {
+                            self.branch_ui = BranchUi::ConfirmPull;
+                            Task::none()
+                        }
+                    };
+                }
                 return self.run_local("Pulling…", |repo| {
                     Ok(match repo.pull()? {
                         PullOutcome::UpToDate => "Already up to date.".into(),
@@ -190,6 +223,11 @@ impl App {
                     let Some(change) = changes.iter().find(|c| c.path == path) else {
                         return Ok(());
                     };
+                    // Staging a conflicted file marks it resolved: only once
+                    // its conflict markers are gone.
+                    if stage && change.display_kind() == mergewell_core::ChangeKind::Conflicted {
+                        return repo.mark_resolved(&path);
+                    }
                     if stage {
                         repo.stage(&[change])
                     } else {
@@ -400,6 +438,153 @@ impl App {
                 }
                 self.reload();
             }
+            LocalMsg::PullWith(strategy) => {
+                self.branch_ui = BranchUi::Idle;
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let workdir = local.workdir.clone();
+                self.busy = Some(match strategy {
+                    PullStrategy::Merge => "Pulling and merging…",
+                    PullStrategy::Rebase => "Pulling and rebasing…",
+                });
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        repo.pull_with(strategy).map_err(|e| e.to_string())
+                    }),
+                    |r| LocalMsg::Pulled(r).into(),
+                );
+            }
+            LocalMsg::Pulled(result) => {
+                self.busy = None;
+                let stopped = matches!(result, Ok(PullOutcome::Conflicts));
+                match result {
+                    Ok(outcome) => {
+                        self.notice = Some(match outcome {
+                            PullOutcome::UpToDate => "Already up to date.".into(),
+                            PullOutcome::FastForwarded { commits } => format!(
+                                "Pulled {commits} commit{}.",
+                                if commits == 1 { "" } else { "s" }
+                            ),
+                            PullOutcome::Merged => "Pulled and merged.".into(),
+                            PullOutcome::Rebased => {
+                                "Pulled and replayed your commits on top.".into()
+                            }
+                            PullOutcome::Conflicts => {
+                                "Stopped at conflicts: resolve each file, then Continue.".into()
+                            }
+                        })
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+                if stopped {
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::ConflictPick(conflict, choice) => {
+                if let View::Local(repo) = &mut self.view
+                    && let Some(view) = repo.conflict_view_mut()
+                {
+                    view.choose(conflict, choice);
+                }
+            }
+            LocalMsg::ResolveFile(path, side) => {
+                if self.with_local_repo(|repo, _| repo.resolve_with(&path, side)) {
+                    self.notice = Some(format!("Resolved {path}."));
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::SaveResolution => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let Some((path, text)) = local
+                    .conflict_view()
+                    .and_then(|v| Some((v.file.path.clone(), v.resolved()?)))
+                else {
+                    return Task::none();
+                };
+                if self.with_local_repo(|repo, _| repo.write_resolution(&path, &text)) {
+                    self.notice = Some(format!("Resolved {path}."));
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::MarkResolved(path) => {
+                if self.with_local_repo(|repo, _| repo.mark_resolved(&path)) {
+                    self.notice = Some(format!("Marked {path} as resolved."));
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::OpenInEditor(path) => {
+                if let View::Local(local) = &self.view
+                    && let Err(e) = open_external(local.workdir.join(&path))
+                {
+                    self.error = Some(format!("Couldn't open {path}: {e}"));
+                }
+            }
+            LocalMsg::ContinueOperation | LocalMsg::SkipCommit => {
+                let skip = matches!(msg, LocalMsg::SkipCommit);
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let workdir = local.workdir.clone();
+                let noun = local.operation_noun();
+                let replaying = local.rebase_total();
+                self.busy = Some(if skip { "Skipping…" } else { "Continuing…" });
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        if skip {
+                            repo.skip_rebase_commit()
+                        } else {
+                            repo.continue_operation()
+                        }
+                        .map_err(|e| e.to_string())
+                    }),
+                    move |r| LocalMsg::Continued(r, noun, replaying).into(),
+                );
+            }
+            LocalMsg::Continued(result, noun, replaying) => {
+                self.busy = None;
+                let done = matches!(result, Ok(ContinueOutcome::Done));
+                match result {
+                    Ok(ContinueOutcome::Done) => {
+                        let mut what = noun.to_string();
+                        what[..1].make_ascii_uppercase();
+                        self.notice = Some(format!("{what} finished."));
+                    }
+                    Ok(ContinueOutcome::MoreConflicts) => {
+                        self.notice = Some("The next commit has conflicts too.".into())
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+                // git drops a replayed commit that no longer changes
+                // anything; say so rather than let it vanish.
+                if let (true, Some(total), View::Local(local)) = (done, replaying, &self.view)
+                    && let Some(kept) = local.ahead()
+                    && kept < total
+                {
+                    let n = total - kept;
+                    self.notice = Some(format!(
+                        "Rebase finished; {n} commit{} left out (skipped, or empty after resolving).",
+                        if n == 1 { " was" } else { "s were" },
+                    ));
+                }
+                self.show_first_conflict();
+            }
+            LocalMsg::AbortStart => self.branch_ui = BranchUi::ConfirmAbort,
+            LocalMsg::AbortOperation => {
+                self.branch_ui = BranchUi::Idle;
+                return self.run_local("Aborting…", |repo| {
+                    repo.abort_operation()?;
+                    Ok("Aborted: everything is back as it was.".into())
+                });
+            }
             LocalMsg::RemoteDone(result) => {
                 self.busy = None;
                 match result {
@@ -590,6 +775,18 @@ impl App {
             selection: diffs.selection(side, hunk),
             op,
         })
+    }
+
+    /// On the Changes tab, selects the first file still conflicted.
+    fn show_first_conflict(&mut self) {
+        let View::Local(local) = &mut self.view else {
+            return;
+        };
+        let first = local.conflicted().next().map(|c| c.path.clone());
+        if let Some(path) = first {
+            local.set_tab(crate::browser::Tab::Changes);
+            local.select_change(path);
+        }
     }
 
     pub(crate) fn run_local(

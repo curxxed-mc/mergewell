@@ -463,7 +463,11 @@ impl Repository {
             return Ok(ContinueOutcome::Done);
         };
         let verb = op.verb();
-        let result = self.git_env(&[verb, "--continue"], &[("GIT_EDITOR", "true")]);
+        // diff3 again, so a rebase's later stops show the common ancestor.
+        let result = self.git_env(
+            &["-c", "merge.conflictStyle=diff3", verb, "--continue"],
+            &[("GIT_EDITOR", "true")],
+        );
         match (result, self.operation()) {
             (_, None) => Ok(ContinueOutcome::Done),
             (Ok(_), Some(_)) => Ok(ContinueOutcome::MoreConflicts),
@@ -485,7 +489,10 @@ impl Repository {
     /// Leaves out the commit a rebase stopped at (e.g. it's empty once its
     /// conflicts are resolved) and moves on.
     pub fn skip_rebase_commit(&self) -> Result<ContinueOutcome> {
-        let result = self.git_env(&["rebase", "--skip"], &[("GIT_EDITOR", "true")]);
+        let result = self.git_env(
+            &["-c", "merge.conflictStyle=diff3", "rebase", "--skip"],
+            &[("GIT_EDITOR", "true")],
+        );
         match (result, self.operation()) {
             (_, None) => Ok(ContinueOutcome::Done),
             (Ok(_), Some(_)) => Ok(ContinueOutcome::MoreConflicts),

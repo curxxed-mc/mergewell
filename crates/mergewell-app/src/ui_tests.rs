@@ -902,3 +902,232 @@ mod pr_checks {
         assert!(shows(&many, "and 3 more (Open on web for all)"));
     }
 }
+
+// ---- Diverged pulls and conflicts --------------------------------------------
+
+mod conflicts {
+    use super::*;
+    use crate::LocalMsg;
+    use mergewell_core::{ContinueOutcome, Repository};
+
+    /// An upstream and a clone that have both changed `f`'s second line.
+    fn diverged(scratch: &Scratch, commits_here: &[(&str, &str, &str)]) -> PathBuf {
+        let up = scratch.0.join("up");
+        std::fs::create_dir_all(&up).unwrap();
+        git(&up, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&up, &["config", k, v]);
+        }
+        std::fs::write(up.join("f"), "a\nbase\nc\n").unwrap();
+        std::fs::write(up.join("g"), "g\n").unwrap();
+        git(&up, &["add", "."]);
+        git(&up, &["commit", "-q", "-m", "base"]);
+        git(&scratch.0, &["clone", "-q", "up", "me"]);
+        let me = scratch.0.join("me");
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&me, &["config", k, v]);
+        }
+        std::fs::write(up.join("f"), "a\nINCOMING\nc\n").unwrap();
+        git(&up, &["commit", "-qam", "incoming"]);
+        for (path, contents, message) in commits_here {
+            std::fs::write(me.join(path), contents).unwrap();
+            git(&me, &["commit", "-qam", message]);
+        }
+        git(&me, &["fetch", "-q"]);
+        me
+    }
+
+    fn open(scratch: &Scratch, me: PathBuf) -> App {
+        let mut app = app(scratch);
+        app.open(me, true);
+        let _ = app.update(BrowseMsg::TabSelected(Tab::Changes).into());
+        app
+    }
+
+    fn click(app: &App, label: &str) -> Vec<Message> {
+        let mut sim = iced_test::simulator(app.view());
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("no {label:?}: {e:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn shows(app: &App, label: &str) -> bool {
+        iced_test::simulator(app.view()).find(label).is_ok()
+    }
+
+    /// Feeds messages to the app; ones that run in the background run
+    /// here instead and report back as the app's task would.
+    fn run(app: &mut App, messages: Vec<Message>) {
+        for m in messages {
+            let workdir = match &app.view {
+                View::Local(l) => l.workdir.clone(),
+                _ => panic!("no repo"),
+            };
+            let repo = Repository::discover(&workdir).unwrap();
+            let followup: Option<Message> = match &m {
+                Message::Local(LocalMsg::PullWith(strategy)) => {
+                    let _ = app.update(m.clone());
+                    Some(
+                        LocalMsg::Pulled(repo.pull_with(*strategy).map_err(|e| e.to_string()))
+                            .into(),
+                    )
+                }
+                Message::Local(LocalMsg::ContinueOperation) => {
+                    let (noun, total) = match &app.view {
+                        View::Local(l) => (l.operation_noun(), l.rebase_total()),
+                        _ => unreachable!(),
+                    };
+                    let _ = app.update(m.clone());
+                    Some(
+                        LocalMsg::Continued(
+                            repo.continue_operation().map_err(|e| e.to_string()),
+                            noun,
+                            total,
+                        )
+                        .into(),
+                    )
+                }
+                Message::Local(LocalMsg::AbortOperation) => {
+                    let _ = app.update(m.clone());
+                    repo.abort_operation().unwrap();
+                    Some(LocalMsg::RemoteDone(Ok("Aborted.".into())).into())
+                }
+                _ => None,
+            };
+            match followup {
+                Some(f) => {
+                    let _ = app.update(f);
+                }
+                None => {
+                    let _ = app.update(m);
+                }
+            }
+        }
+    }
+
+    /// Clicks the button labelled `label`, then lets the app act on it.
+    fn tap(app: &mut App, label: &str) {
+        let messages = click(app, label);
+        run(app, messages);
+    }
+
+    fn head_parents(dir: &Path) -> usize {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["log", "-1", "--format=%P"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .count()
+    }
+
+    #[test]
+    fn pull_asks_merge_or_rebase_then_resolve_and_continue() {
+        let scratch = Scratch::new("ui-conflict-merge");
+        let me = diverged(&scratch, &[("f", "a\nYOURS\nc\n", "yours")]);
+        let mut app = open(&scratch, me.clone());
+        // Behind and ahead: Push waits, Pull asks.
+        assert!(
+            click(&app, "Push ↑1").is_empty(),
+            "push should wait for a pull"
+        );
+        tap(&mut app, "Pull ↓1");
+        assert!(shows(&app, "Merge") && shows(&app, "Rebase"));
+
+        tap(&mut app, "Merge");
+        assert!(shows(&app, "Merging origin/main"));
+        assert!(shows(&app, "1 file still has conflicts."));
+        assert!(shows(&app, "YOURS") && shows(&app, "INCOMING") && shows(&app, "base"));
+        // Not finishable yet, and the file's checkbox won't mark it resolved.
+        assert!(click(&app, "Continue merge").is_empty());
+        run(
+            &mut app,
+            vec![LocalMsg::ToggleStage("f".into(), true).into()],
+        );
+        assert!(
+            app.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("still has conflict markers")
+        );
+
+        tap(&mut app, "Both, yours first");
+        tap(&mut app, "Save resolution");
+        assert!(shows(&app, "All conflicts resolved."));
+        tap(&mut app, "Continue merge");
+        assert_eq!(app.notice.as_deref(), Some("Merge finished."));
+        assert!(!shows(&app, "Merging origin/main"));
+        assert_eq!(
+            std::fs::read_to_string(me.join("f")).unwrap(),
+            "a\nYOURS\nINCOMING\nc\n"
+        );
+        assert_eq!(head_parents(&me), 2);
+    }
+
+    #[test]
+    fn rebase_labels_your_commit_as_yours_and_reports_dropped_commits() {
+        let scratch = Scratch::new("ui-conflict-rebase");
+        let me = diverged(
+            &scratch,
+            &[
+                ("f", "a\nYOURS\nc\n", "yours"),
+                ("g", "g mine\n", "clean one"),
+            ],
+        );
+        let mut app = open(&scratch, me.clone());
+        tap(&mut app, "Pull ↓1");
+        tap(&mut app, "Rebase");
+        assert!(shows(
+            &app,
+            "Rebasing onto origin/main: commit 1 of 2, \u{201c}yours\u{201d}"
+        ));
+        assert!(shows(&app, "Skip this commit"));
+        // Taking the incoming side for the whole file empties "yours".
+        tap(&mut app, "Use incoming for the whole file");
+        tap(&mut app, "Continue rebase");
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Rebase finished; 1 commit was left out (skipped, or empty after resolving).")
+        );
+        assert_eq!(
+            std::fs::read_to_string(me.join("f")).unwrap(),
+            "a\nINCOMING\nc\n"
+        );
+        assert_eq!(std::fs::read_to_string(me.join("g")).unwrap(), "g mine\n");
+        assert_eq!(head_parents(&me), 1);
+    }
+
+    #[test]
+    fn abort_asks_first_and_restores_everything() {
+        let scratch = Scratch::new("ui-conflict-abort");
+        let me = diverged(&scratch, &[("f", "a\nYOURS\nc\n", "yours")]);
+        let mut app = open(&scratch, me.clone());
+        tap(&mut app, "Pull ↓1");
+        tap(&mut app, "Merge");
+        // Stage all would mark the conflict resolved: it waits.
+        assert!(click(&app, "Stage all").is_empty());
+        tap(&mut app, "Abort merge");
+        assert!(shows(&app, "Abort"));
+        tap(&mut app, "Abort");
+        assert!(!shows(&app, "Merging origin/main"));
+        assert_eq!(
+            std::fs::read_to_string(me.join("f")).unwrap(),
+            "a\nYOURS\nc\n"
+        );
+        assert!(matches!(
+            Repository::discover(&me).unwrap().continue_operation(),
+            Ok(ContinueOutcome::Done)
+        ));
+    }
+}

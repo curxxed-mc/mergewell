@@ -378,6 +378,88 @@ sleep 1
 shot typed-in-summary
 check "typing s ] u in Summary staged nothing" is_untracked new.txt
 
+echo
+echo "5. Pulling when both sides moved, and conflicts"
+# These screens have rows of identical grey buttons, so this scenario clicks
+# fixed positions. They match the files below in the 1000x720 window; if the
+# layout changes, update them (the screenshots show where things moved).
+diverged_pair() { # diverged_pair name: an "up" repo and a clone "me", in $UP / $R
+  UP="$OUT/repos/$1-up"
+  R="$OUT/repos/$1"
+  rm -rf "$UP" "$R" && mkdir -p "$UP"
+  git -C "$UP" init -q -b main
+  git -C "$UP" config user.name Test && git -C "$UP" config user.email test@example.com
+  git -C "$UP" config commit.gpgsign false
+}
+clone_me() {
+  git clone -q "$UP" "$R"
+  git -C "$R" config user.name Test && git -C "$R" config user.email test@example.com
+  git -C "$R" config commit.gpgsign false
+}
+in_operation() { [ -e "$R/.git/MERGE_HEAD" ] || [ -d "$R/.git/rebase-merge" ]; }
+no_operation() { ! in_operation; }
+
+diverged_pair merge
+printf 'fn main() {\n    let greeting = "hello";\n    println!("{greeting}");\n}\n' >"$UP/main.rs"
+printf 'one\ntwo\nthree\n' >"$UP/notes.txt"
+git -C "$UP" add . && git -C "$UP" commit -qm base
+clone_me
+sed -i 's/"hello"/"hi there"/' "$R/main.rs" && git -C "$R" commit -qam "Friendlier greeting"
+sed -i 's/"hello"/"good morning"/' "$UP/main.rs" && sed -i 's/two/TWO/' "$UP/notes.txt"
+git -C "$UP" commit -qam "Morning greeting"
+git -C "$R" fetch -q
+launch "$R"
+click 740 24 # Pull ↓1
+sleep 1
+shot pull-asks
+click 805 127 # Merge
+wait_until 10 in_operation
+shot merge-conflict
+check "Merge stopped at the conflict in main.rs" bash -c "git -C '$R' status --porcelain | grep -q '^UU main.rs'"
+click 413 376 # Use yours
+sleep 0.5
+click 495 664 # Save resolution
+wait_until 10 bash -c "! git -C '$R' ls-files -u | grep -q ."
+check "Use yours + Save resolved it" bash -c "grep -q 'hi there' '$R/main.rs' && ! git -C '$R' ls-files -u | grep -q ."
+click 810 127 # Continue merge
+wait_until 10 no_operation
+shot merge-finished
+check "Continue merge made the merge commit" bash -c "[ \$(git -C '$R' log -1 --format=%P | wc -w) -eq 2 ]"
+check "…keeping yours and the incoming notes.txt" bash -c "grep -q 'hi there' '$R/main.rs' && grep -qx TWO '$R/notes.txt'"
+
+diverged_pair rebase
+printf 'colour = "red"\nsize = 1\n' >"$UP/config.toml"
+printf 'v1\n' >"$UP/VERSION"
+git -C "$UP" add . && git -C "$UP" commit -qm base
+clone_me
+sed -i 's/red/green/' "$R/config.toml" && git -C "$R" commit -qam "Use green"
+echo v2-mine >"$R/VERSION" && git -C "$R" commit -qam "Bump to v2"
+sed -i 's/red/blue/' "$UP/config.toml" && echo v2 >"$UP/VERSION" && git -C "$UP" commit -qam "Blue and v2"
+git -C "$R" fetch -q
+launch "$R"
+click 740 24 # Pull ↓1
+sleep 1
+click 875 127 # Rebase
+wait_until 10 in_operation
+shot rebase-first-stop
+check "Rebase stopped at commit 1 of 2" bash -c "[ \$(cat '$R/.git/rebase-merge/msgnum') = 1 ]"
+click 413 341 # Use yours (your commit: green)
+sleep 0.5
+click 495 664 # Save resolution
+wait_until 10 bash -c "! git -C '$R' ls-files -u | grep -q ."
+click 679 127 # Continue rebase
+wait_until 10 bash -c "[ \$(cat '$R/.git/rebase-merge/msgnum' 2>/dev/null) = 2 ]"
+shot rebase-second-stop
+check "…then stopped at commit 2 of 2" bash -c "[ \$(cat '$R/.git/rebase-merge/msgnum') = 2 ]"
+click 643 203 # Use incoming for the whole file
+wait_until 10 bash -c "! git -C '$R' ls-files -u | grep -q ."
+click 679 127 # Continue rebase
+wait_until 10 no_operation
+shot rebase-finished
+check "Rebase finished, linear, with yours on top" \
+  bash -c "[ \$(git -C '$R' log -1 --format=%P | wc -w) -eq 1 ] && [ \"\$(git -C '$R' log -1 --format=%s)\" = 'Use green' ]"
+check "…green kept (yours), v2 taken (incoming)" bash -c "grep -q green '$R/config.toml' && grep -qx v2 '$R/VERSION'"
+
 # ----------------------------------------------------------------- report --
 
 echo

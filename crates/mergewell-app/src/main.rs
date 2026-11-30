@@ -3,6 +3,7 @@
 mod accounts_ui;
 mod browser;
 mod commit;
+mod conflict_view;
 mod contrast;
 mod handlers;
 mod highlight;
