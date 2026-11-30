@@ -748,3 +748,157 @@ mod hunks {
         found
     }
 }
+
+// ---- CI checks gate merging --------------------------------------------------
+
+mod pr_checks {
+    use super::*;
+    use crate::PrMsg;
+    use crate::prs::{PrAction, PrPanel};
+    use mergewell_forge::{Check, CheckState, Checks, MergeMethod, PullRequest};
+
+    fn pr() -> PullRequest {
+        PullRequest {
+            number: 7,
+            title: "Add a thing".into(),
+            author: "me".into(),
+            source_branch: "thing".into(),
+            target_branch: "main".into(),
+            from_fork: false,
+            draft: false,
+            updated: "2026-11-30".into(),
+            web_url: "https://example.org/pr/7".into(),
+            body: String::new(),
+            api_id: String::new(),
+            head_sha: "abc".into(),
+        }
+    }
+
+    fn checks(states: &[CheckState]) -> Checks {
+        Checks {
+            checks: states
+                .iter()
+                .enumerate()
+                .map(|(i, &state)| Check {
+                    name: format!("job {i}"),
+                    state,
+                    url: Some(format!("https://example.org/ci/{i}")),
+                })
+                .collect(),
+        }
+    }
+
+    /// The PR panel with PR #7 open and these check results (`None`: still
+    /// loading).
+    fn panel(result: Option<Result<Checks, String>>) -> PrPanel {
+        let mut panel = PrPanel {
+            list: Some(Ok(vec![pr()])),
+            merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash],
+            merge_method: Some(MergeMethod::Squash),
+            ..PrPanel::default()
+        };
+        panel.open_pr(pr());
+        if let Some(result) = result {
+            panel.checks_loaded(7, result.map(|c| (pr(), c)));
+        }
+        panel
+    }
+
+    fn click(panel: &PrPanel, label: &str) -> Vec<Message> {
+        let mut sim = iced_test::simulator(panel.view(true, None));
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("no {label:?} button: {e:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn shows(panel: &PrPanel, label: &str) -> bool {
+        iced_test::simulator(panel.view(true, None))
+            .find(label)
+            .is_ok()
+    }
+
+    fn confirms(messages: &[Message], action: PrAction) -> bool {
+        matches!(messages, [Message::Prs(PrMsg::PrConfirm(a))] if *a == action)
+    }
+
+    #[test]
+    fn merge_waits_for_ci_and_merge_anyway_asks_first() {
+        for (result, reason) in [
+            (None, "Checking CI…"),
+            (
+                Some(Ok(checks(&[CheckState::Passed, CheckState::Pending]))),
+                "Waiting for 1 check",
+            ),
+            (
+                Some(Ok(checks(&[CheckState::Failed, CheckState::Failed]))),
+                "2 checks failed",
+            ),
+            (
+                Some(Err("HTTP 500".to_string())),
+                "CI checks couldn't be loaded",
+            ),
+        ] {
+            let mut panel = panel(result);
+            assert!(shows(&panel, reason), "{reason}");
+            // Merge… is disabled: clicking it sends nothing.
+            assert!(click(&panel, "Merge…").is_empty(), "{reason}");
+            // Merge anyway… asks first…
+            let messages = click(&panel, "Merge anyway…");
+            assert!(confirms(&messages, PrAction::MergeAnyway), "{reason}");
+            panel.confirm = Some(PrAction::MergeAnyway);
+            // …then the confirmation sends the merge.
+            let messages = click(&panel, "Merge anyway");
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Message::Prs(PrMsg::PrRun(PrAction::MergeAnyway))]
+                ),
+                "{reason}: {messages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_is_open_when_ci_passed_or_there_is_none() {
+        for result in [
+            checks(&[CheckState::Passed, CheckState::Skipped]),
+            checks(&[]),
+            checks(&[CheckState::Skipped]),
+        ] {
+            let panel = panel(Some(Ok(result.clone())));
+            assert!(!shows(&panel, "Merge anyway…"), "{result:?}");
+            assert!(
+                confirms(&click(&panel, "Merge…"), PrAction::Merge),
+                "{result:?}"
+            );
+        }
+        assert!(shows(
+            &panel(Some(Ok(checks(&[CheckState::Passed])))),
+            "CI passed (1 check)"
+        ));
+        assert!(shows(
+            &panel(Some(Ok(checks(&[])))),
+            "No CI checks on this pull request."
+        ));
+    }
+
+    #[test]
+    fn each_check_links_to_its_details() {
+        let failed = panel(Some(Ok(checks(&[CheckState::Failed]))));
+        assert!(shows(&failed, "job 0") && shows(&failed, "failed"));
+        let messages = click(&failed, "Details");
+        assert!(
+            matches!(messages.as_slice(), [Message::OpenWeb(url)] if url == "https://example.org/ci/0"),
+            "{messages:?}"
+        );
+        assert!(!failed.checks_pending());
+        assert!(panel(Some(Ok(checks(&[CheckState::Pending])))).checks_pending());
+    }
+
+    #[test]
+    fn long_check_lists_say_how_many_more() {
+        let many = panel(Some(Ok(checks(&[CheckState::Passed; 11]))));
+        assert!(shows(&many, "CI passed (all 11 checks)"));
+        assert!(shows(&many, "and 3 more (Open on web for all)"));
+    }
+}

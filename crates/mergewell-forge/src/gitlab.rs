@@ -4,8 +4,8 @@
 use serde::Deserialize;
 
 use crate::browse::{
-    AccountRepo, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest, PullRequest,
-    RepoInfo, Tree, TreeEntry, strip_draft_prefix,
+    AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
+    PullRequest, RepoInfo, Tree, TreeEntry, pipeline_state, strip_draft_prefix,
 };
 use crate::github::MAX_FILE_BYTES;
 use crate::http::{Http, encode_component};
@@ -267,6 +267,30 @@ impl GitLabBrowser {
         })
     }
 
+    /// The CI checks on a merge request: its latest pipeline.
+    pub fn checks(&self, full_name: &str, iid: u64) -> Result<Checks, ForgeError> {
+        #[derive(Deserialize)]
+        struct Pipeline {
+            id: u64,
+            status: String,
+            web_url: Option<String>,
+        }
+        let pipelines: Vec<Pipeline> = self.http.get_json(&format!(
+            "{}/merge_requests/{iid}/pipelines?per_page=1",
+            self.project(full_name)
+        ))?;
+        let checks = pipelines
+            .into_iter()
+            .take(1)
+            .map(|p| Check {
+                name: format!("Pipeline #{}", p.id),
+                state: pipeline_state(&p.status),
+                url: p.web_url,
+            })
+            .collect();
+        Ok(Checks { checks })
+    }
+
     /// Open merge requests, most recently updated first.
     pub fn pull_requests(&self, full_name: &str) -> Result<Vec<PullRequest>, ForgeError> {
         let url = format!(
@@ -476,6 +500,8 @@ struct ApiMergeRequest {
     target_project_id: Option<u64>,
     updated_at: String,
     web_url: String,
+    #[serde(default)]
+    sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -497,6 +523,7 @@ impl ApiMergeRequest {
             web_url: self.web_url,
             body: self.description.unwrap_or_default(),
             api_id: String::new(),
+            head_sha: self.sha.unwrap_or_default(),
         }
     }
 }

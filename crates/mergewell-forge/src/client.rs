@@ -4,8 +4,8 @@
 use mergewell_core::{CommitDetail, FileDiff};
 
 use crate::browse::{
-    AccountRepo, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest, RepoInfo,
-    Tree,
+    AccountRepo, Checks, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest,
+    RepoInfo, Tree,
 };
 use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
@@ -129,6 +129,15 @@ impl ForgeClient {
         }
     }
 
+    /// The CI checks on a pull request's latest commit.
+    pub fn checks(&self, r: &RepoRef, pr: &PullRequest) -> Result<Checks, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.checks(&r.owner, &r.name, &pr.head_sha),
+            Self::GitLab(c) => c.checks(&r.full_name(), pr.number),
+            Self::Forgejo(c) => c.checks(&r.owner, &r.name, &pr.head_sha),
+        }
+    }
+
     pub fn pull_request_files(
         &self,
         r: &RepoRef,
@@ -246,6 +255,55 @@ mod tests {
                     );
                 }
                 Err(e) => println!("{}: error: {e}", account.host),
+            }
+        }
+    }
+
+    /// CI checks on real forges, with your signed-in accounts.
+    /// `cargo test -p mergewell-forge reads_ci_checks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn reads_ci_checks() {
+        use crate::{CheckState, ChecksStatus, RepoRef};
+        let store = AccountStore::load(AccountStore::default_path());
+        for account in store.accounts() {
+            let client = ForgeClient::new(account.kind, &account.host, account.token().ok());
+            match account.kind {
+                // This repo's own PR #1: its CI "check" job passed.
+                crate::ForgeKind::GitHub => {
+                    let ForgeClient::GitHub(gh) = &client else {
+                        unreachable!()
+                    };
+                    let checks = gh
+                        .checks(
+                            "curxxed-mc",
+                            "mergewell",
+                            "e31cd166749f69932ceb6b1d8646a57fe8d0eec9",
+                        )
+                        .unwrap();
+                    println!("github: {checks:?}");
+                    assert!(
+                        checks
+                            .checks
+                            .iter()
+                            .any(|c| c.name == "check" && c.state == CheckState::Passed)
+                    );
+                    assert_eq!(checks.status(), ChecksStatus::Passed);
+                }
+                // Whatever merge requests are open: the call must work.
+                crate::ForgeKind::GitLab => {
+                    for repo in client.my_repositories().unwrap() {
+                        let Some(r) = crate::detect(&repo.web_url) else {
+                            continue;
+                        };
+                        let r: RepoRef = r;
+                        for pr in client.pull_requests(&r).unwrap_or_default() {
+                            let checks = client.checks(&r, &pr).unwrap();
+                            println!("gitlab !{}: {:?} {:?}", pr.number, checks.status(), checks);
+                        }
+                    }
+                }
+                crate::ForgeKind::Forgejo => {}
             }
         }
     }

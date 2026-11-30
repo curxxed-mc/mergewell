@@ -347,7 +347,13 @@ impl App {
         });
         let system_theme =
             iced::system::theme_changes().map(|v| SettingsMsg::SystemTheme(v).into());
-        iced::Subscription::batch([watcher, renewal, keys, system_theme])
+        // While the open PR's CI is still running, look again every 15 s.
+        let checks = if self.prs.checks_pending() {
+            iced::Subscription::run(checks_poll)
+        } else {
+            iced::Subscription::none()
+        };
+        iced::Subscription::batch([watcher, renewal, keys, system_theme, checks])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -577,6 +583,22 @@ fn same_repository(a: &str, b: &str) -> bool {
             clean(a) == clean(b)
         }
     }
+}
+
+/// A tick every 15 seconds, for rechecking CI that's still running.
+fn checks_poll() -> impl iced::futures::Stream<Item = Message> {
+    use iced::futures::SinkExt;
+    iced::stream::channel(
+        1,
+        async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+            loop {
+                in_background(|| std::thread::sleep(std::time::Duration::from_secs(15))).await;
+                if output.send(Message::Prs(PrMsg::ChecksTick)).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 /// Every 10 minutes, renews browser sign-ins that expire within 20 minutes

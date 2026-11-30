@@ -32,6 +32,15 @@ pub enum PrMsg {
     PrActionDone(u64, PrAction, Result<(), String>),
     PrMergeMethod(mergewell_forge::MergeMethod),
     PrDeleteBranch(bool),
+    /// Fresh CI checks for a PR (with its latest head commit).
+    ChecksLoaded(
+        u64,
+        Result<(mergewell_forge::PullRequest, mergewell_forge::Checks), String>,
+    ),
+    /// Reload the open PR's checks (the Recheck button).
+    RecheckChecks,
+    /// Time to look again at checks that were still running.
+    ChecksTick,
 }
 
 impl From<PrMsg> for Message {
@@ -53,7 +62,7 @@ impl App {
                     && let Some((client, forge)) = self.pr_context()
                 {
                     self.prs.open_pr(pr);
-                    return Task::perform(
+                    let files = Task::perform(
                         in_background(move || {
                             let files = client
                                 .pull_request_files(&forge, number)
@@ -62,9 +71,17 @@ impl App {
                         }),
                         |(n, files)| Message::Prs(PrMsg::PrFilesLoaded(n, files)),
                     );
+                    return Task::batch([files, self.load_checks()]);
                 }
             }
             PrMsg::PrFilesLoaded(number, files) => self.prs.files_loaded(number, files),
+            PrMsg::ChecksLoaded(number, result) => self.prs.checks_loaded(number, result),
+            PrMsg::RecheckChecks => return self.load_checks(),
+            PrMsg::ChecksTick => {
+                if self.prs.checks_pending() {
+                    return self.load_checks();
+                }
+            }
             PrMsg::ClosePr => self.prs.open = None,
             PrMsg::SelectPrFile(i) => self.prs.select_file(i),
             PrMsg::CheckoutPr(number) => {
@@ -230,7 +247,7 @@ impl App {
                     in_background(move || {
                         let result = match action {
                             PrAction::MarkReady => client.mark_ready(&forge, &open),
-                            PrAction::Merge => {
+                            PrAction::Merge | PrAction::MergeAnyway => {
                                 client.merge_pull_request(&forge, &open, method, delete)
                             }
                             PrAction::Close => client.close_pull_request(&forge, open.number),
@@ -253,7 +270,7 @@ impl App {
                             });
                             self.notice = Some(format!("Marked {label} as ready."));
                         }
-                        PrAction::Merge => {
+                        PrAction::Merge | PrAction::MergeAnyway => {
                             self.prs.remove_pr(number);
                             self.notice = Some(format!("Merged {label}."));
                             // Pull the merge into a local copy, if one is open.
@@ -275,6 +292,36 @@ impl App {
 }
 
 impl App {
+    /// Loads the open PR's CI checks in the background. Re-reads the PR
+    /// first, so a push since it was opened (a new head commit) counts.
+    pub(crate) fn load_checks(&self) -> Task<Message> {
+        let (Some(number), Some((client, forge))) = (
+            self.prs.open.as_ref().map(|o| o.pr.number),
+            self.pr_context(),
+        ) else {
+            return Task::none();
+        };
+        let shown = self.prs.open.as_ref().map(|o| o.pr.clone());
+        Task::perform(
+            in_background(move || {
+                let latest = client
+                    .pull_requests(&forge)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|p| p.number == number))
+                    .or(shown)
+                    .ok_or_else(|| "it's no longer open".to_string());
+                let result = latest.and_then(|pr| {
+                    client
+                        .checks(&forge, &pr)
+                        .map(|checks| (pr, checks))
+                        .map_err(|e| e.to_string())
+                });
+                (number, result)
+            }),
+            |(n, r)| Message::Prs(PrMsg::ChecksLoaded(n, r)),
+        )
+    }
+
     /// The forge client and repo behind the open repository's PRs.
     pub(crate) fn pr_context(&self) -> Option<(ForgeClient, RepoRef)> {
         match &self.view {
