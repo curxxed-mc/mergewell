@@ -908,7 +908,7 @@ mod pr_checks {
 mod pr_review {
     use super::*;
     use crate::PrMsg;
-    use crate::prs::{PrPanel, PrTab};
+    use crate::prs::{InlineTarget, PrPanel, PrTab};
     use iced::widget::text_editor::{Action, Content, Edit};
     use mergewell_core::{DiffStatus, FileDiff};
     use mergewell_forge::{
@@ -940,10 +940,12 @@ mod pr_review {
         }
     }
 
+    // Not a known language, so diff lines are plain text tests can find.
     fn thread(line: Option<u32>, body: &str) -> Entry {
         Entry::Thread {
+            id: format!("t-{body}"),
             anchor: Anchor {
-                path: "a.rs".into(),
+                path: "a.zzz".into(),
                 line,
                 old_side: false,
             },
@@ -964,7 +966,7 @@ mod pr_review {
         panel.files_loaded(
             7,
             Ok(vec![FileDiff {
-                path: "a.rs".into(),
+                path: "a.zzz".into(),
                 old_path: None,
                 status: DiffStatus::Modified,
                 additions: 1,
@@ -1037,7 +1039,7 @@ mod pr_review {
             [Message::Prs(PrMsg::PrTab(PrTab::Conversation))]
         ));
         tab(&mut panel, PrTab::Conversation);
-        assert!(shows(&panel, "please look") && shows(&panel, "a.rs:2"));
+        assert!(shows(&panel, "please look") && shows(&panel, "a.zzz:2"));
         assert!(matches!(
             click(&panel, "Show in changes").as_slice(),
             [Message::Prs(PrMsg::ShowPrFile(0))]
@@ -1102,6 +1104,91 @@ mod pr_review {
         assert_eq!(written(&panel), "half a thought");
         assert!(panel.review_sent(7, &Ok(())));
         assert_eq!(written(&panel), "");
+    }
+
+    fn inline_text(panel: &mut PrPanel, text: &str) {
+        let inline = panel.open.as_mut().unwrap().inline.as_mut().unwrap();
+        inline.content = Content::with_text(text);
+    }
+
+    fn starts(panel: &mut PrPanel, label: &str) {
+        match click(panel, label).as_slice() {
+            [Message::Prs(PrMsg::InlineStart(target))] => panel.start_inline(target.clone()),
+            other => panic!("{label}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn comment_on_a_line_and_the_text_follows_to_another() {
+        let mut panel = panel();
+        // Line numbers are part of the row: "two" is removed line 2.
+        starts(&mut panel, "-two");
+        let target = panel.open.as_ref().unwrap().inline.as_ref().unwrap();
+        assert!(matches!(
+            &target.target,
+            InlineTarget::Line(l) if l.path == "a.zzz" && l.old == Some(2) && l.new.is_none()
+        ));
+        assert!(shows(&panel, "Comment on a.zzz:2"));
+        assert!(click(&panel, "Send").is_empty(), "nothing written yet");
+        inline_text(&mut panel, "why?");
+        assert!(matches!(
+            click(&panel, "Send").as_slice(),
+            [Message::Prs(PrMsg::InlineSubmit)]
+        ));
+        starts(&mut panel, " one");
+        assert!(shows(&panel, "Comment on a.zzz:1"));
+        let inline = panel.open.as_ref().unwrap().inline.as_ref().unwrap();
+        assert_eq!(inline.content.text().trim(), "why?");
+    }
+
+    #[test]
+    fn reply_in_a_thread_and_keep_the_text_if_it_fails() {
+        let mut panel = panel();
+        tab(&mut panel, PrTab::Conversation);
+        starts(&mut panel, "Reply");
+        assert!(matches!(
+            &panel.open.as_ref().unwrap().inline.as_ref().unwrap().target,
+            InlineTarget::Thread(id, _) if id == "t-why shout?"
+        ));
+        inline_text(&mut panel, "because");
+        panel
+            .open
+            .as_mut()
+            .unwrap()
+            .inline
+            .as_mut()
+            .unwrap()
+            .sending = true;
+        assert!(panel.sending_inline());
+        assert!(!panel.inline_sent(7, &Err("HTTP 500".into())));
+        assert!(shows(&panel, "HTTP 500"));
+        // Going back keeps it, in the review box.
+        panel.close_pr();
+        panel.open_pr(pr(7, "abc"));
+        assert_eq!(written(&panel), "because");
+    }
+
+    #[test]
+    fn threads_without_a_line_cant_be_replied_to_on_forgejo() {
+        let mut panel = panel();
+        panel.open.as_mut().unwrap().conversation = Some(Ok(Conversation {
+            entries: vec![thread(None, "outdated remark")],
+            truncated: false,
+        }));
+        assert!(shows(&panel, "Reply"));
+        panel.replies_need_line = true;
+        assert!(!shows(&panel, "Reply"));
+    }
+
+    #[test]
+    fn no_line_comments_on_a_diff_that_has_moved_on() {
+        let mut panel = panel();
+        starts(&mut panel, "-two");
+        inline_text(&mut panel, "why?");
+        panel.checks_loaded(7, Ok((pr(7, "new"), Checks::default())));
+        assert!(click(&panel, "Send").is_empty());
+        assert!(click(&panel, "+TWO").is_empty());
+        assert!(!shows(&panel, "Click a line to comment on it."));
     }
 
     #[test]
@@ -1196,7 +1283,7 @@ mod conflicts {
                 }
                 Message::Local(LocalMsg::ContinueOperation) => {
                     let (noun, total) = match &app.view {
-                        View::Local(l) => (l.operation_noun(), l.rebase_total()),
+                        View::Local(l) => (l.operation_noun(), l.rebasing()),
                         _ => unreachable!(),
                     };
                     let _ = app.update(m.clone());
@@ -1343,5 +1430,253 @@ mod conflicts {
             Repository::discover(&me).unwrap().continue_operation(),
             Ok(ContinueOutcome::Done)
         ));
+    }
+}
+
+// ---- History, blame, joining branches ----------------------------------------
+
+mod history {
+    use super::*;
+    use crate::LocalMsg;
+    use crate::history_view::{BranchChoice, HistoryRequest, PAGE, SearchKind};
+    use crate::local::{Apply, BranchUi, read_history};
+    use mergewell_core::{ApplyOutcome, PullOutcome, PullStrategy, Repository};
+
+    /// A clone of a GitHub-looking remote on `main`, with a `side` branch.
+    fn open(scratch: &Scratch) -> (App, PathBuf) {
+        let dir = scratch.0.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Ann Author"),
+            ("user.email", "1+ann@users.noreply.github.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&dir, &["config", k, v]);
+        }
+        std::fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(
+            &dir,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "Base work",
+                "-m",
+                "Co-authored-by: Bob Builder <bob@example.org>",
+            ],
+        );
+        git(
+            &dir,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&dir, &["switch", "-q", "-c", "side"]);
+        std::fs::write(dir.join("s.txt"), "side\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "Side work"]);
+        git(&dir, &["switch", "-q", "main"]);
+        let mut app = app(scratch);
+        app.open(dir.clone(), true);
+        let _ = app.update(BrowseMsg::TabSelected(Tab::Commits).into());
+        (app, dir)
+    }
+
+    fn click(app: &App, label: &str) -> Vec<Message> {
+        let mut sim = iced_test::simulator(app.view());
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("no {label:?}: {e:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn shows(app: &App, label: &str) -> bool {
+        iced_test::simulator(app.view()).find(label).is_ok()
+    }
+
+    fn local(app: &App) -> &crate::local::LocalRepo {
+        match &app.view {
+            View::Local(l) => l,
+            _ => panic!("no repo"),
+        }
+    }
+
+    /// Reads a request as the app's background task would.
+    fn answer(app: &mut App, request: HistoryRequest) {
+        let repo = Repository::discover(&local(app).workdir).unwrap();
+        let found = read_history(&repo, &request, PAGE);
+        let _ = app.update(LocalMsg::HistoryLoaded(request, found).into());
+    }
+
+    fn open_commit(app: &mut App, rev: &str) {
+        let repo = Repository::discover(&local(app).workdir).unwrap();
+        let detail = repo.commit_detail(rev).unwrap();
+        let sha = detail.sha.clone();
+        let _ = app.update(BrowseMsg::ShowCommit(sha.clone()).into());
+        let _ = app.update(BrowseMsg::CommitLoaded(sha, Ok(detail)).into());
+    }
+
+    #[test]
+    fn commits_show_coauthors_emails_and_a_link_once_pushed() {
+        let scratch = Scratch::new("ui-commit-people");
+        let (mut app, dir) = open(&scratch);
+        assert!(shows(&app, "with Bob Builder"));
+        assert!(shows(&app, "1+ann@users.noreply.github.com"));
+        assert!(matches!(
+            click(&app, "Web").as_slice(),
+            [Message::OpenWeb(url)] if url.starts_with("https://github.com/o/r/commit/")
+        ));
+        open_commit(&mut app, "HEAD");
+        assert!(shows(&app, "Co-authored by Bob Builder <bob@example.org>"));
+        assert!(matches!(
+            click(&app, "Open on web").as_slice(),
+            [Message::OpenWeb(_)]
+        ));
+        // Not pushed: there's no page for it.
+        open_commit(&mut app, "side");
+        assert!(!shows(&app, "Open on web"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn search_another_branch_then_clear() {
+        let scratch = Scratch::new("ui-history-search");
+        let (mut app, _) = open(&scratch);
+        assert!(!shows(&app, "Side work"));
+        let _ = app.update(LocalMsg::HistoryBranch(BranchChoice(Some("side".into()))).into());
+        assert!(shows(&app, "Reading history…"));
+        let request = local(&app).history().request();
+        answer(&mut app, request);
+        assert!(shows(&app, "Side work") && shows(&app, "Base work"));
+
+        let _ = app.update(LocalMsg::HistoryKind(SearchKind::Author).into());
+        let _ = app.update(LocalMsg::HistoryText("nobody".into()).into());
+        let _ = app.update(LocalMsg::HistorySearch.into());
+        // An answer to something else is ignored.
+        answer(&mut app, HistoryRequest::default());
+        assert!(shows(&app, "Side work"));
+        let request = local(&app).history().request();
+        answer(&mut app, request);
+        assert!(shows(&app, "No commits match."));
+        let _ = app.update(LocalMsg::HistoryClear.into());
+        assert!(shows(&app, "Base work") && !shows(&app, "Side work"));
+    }
+
+    #[test]
+    fn file_history_and_blame_lead_to_the_commit() {
+        let scratch = Scratch::new("ui-blame");
+        let (mut app, dir) = open(&scratch);
+        let _ = app.update(BrowseMsg::TabSelected(Tab::Files).into());
+        let _ = app.update(BrowseMsg::OpenFile("f.txt".into()).into());
+        let messages = click(&app, "Blame");
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Local(LocalMsg::Blame(p))] if p == "f.txt"
+        ));
+        let _ = app.update(LocalMsg::Blame("f.txt".into()).into());
+        assert!(shows(&app, "Reading blame…"));
+        let lines = Repository::discover(&dir).unwrap().blame("f.txt").unwrap();
+        let sha = lines[0].sha.clone();
+        let date = lines[0].date.clone();
+        let _ = app.update(LocalMsg::BlameLoaded("f.txt".into(), Ok(lines)).into());
+        let messages = click(&app, &format!("{}  {date}  Ann Author", &sha[..7]));
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Browse(BrowseMsg::ShowCommit(s))] if *s == sha
+        ));
+        assert!(matches!(
+            click(&app, "History").as_slice(),
+            [Message::Local(LocalMsg::FileHistory(p))] if p == "f.txt"
+        ));
+        let _ = app.update(LocalMsg::FileHistory("f.txt".into()).into());
+        let request = local(&app).history().request();
+        answer(&mut app, request);
+        assert!(shows(&app, "History of f.txt") && shows(&app, "Base work"));
+    }
+
+    #[test]
+    fn cherry_pick_or_revert_asks_first() {
+        let scratch = Scratch::new("ui-apply");
+        let (mut app, dir) = open(&scratch);
+        open_commit(&mut app, "side");
+        assert!(!shows(&app, "Revert…"));
+        for m in click(&app, "Cherry-pick…") {
+            let _ = app.update(m);
+        }
+        assert!(shows(
+            &app,
+            "Copy \u{201c}Side work\u{201d} onto main as a new commit?"
+        ));
+        assert!(matches!(
+            click(&app, "Cherry-pick").as_slice(),
+            [Message::Local(LocalMsg::ApplyConfirm)]
+        ));
+        let BranchUi::ConfirmApply { sha, .. } = app.branch_ui.clone() else {
+            panic!()
+        };
+        let _ = app.update(LocalMsg::ApplyConfirm.into());
+        let done = Repository::discover(&dir).unwrap().cherry_pick(&sha);
+        assert!(matches!(done, Ok(ApplyOutcome::Done)));
+        let _ = app
+            .update(LocalMsg::Applied(Apply::CherryPick, done.map_err(|e| e.to_string())).into());
+        assert_eq!(app.notice.as_deref(), Some("Cherry-picked."));
+        open_commit(&mut app, "HEAD");
+        assert!(shows(&app, "Revert…") && !shows(&app, "Cherry-pick…"));
+    }
+
+    #[test]
+    fn merge_and_rebase_say_what_will_happen() {
+        let scratch = Scratch::new("ui-join");
+        let (mut app, dir) = open(&scratch);
+        let _ = app.update(LocalMsg::JoinStart(PullStrategy::Merge).into());
+        assert!(shows(&app, "Merge which branch into main?"));
+        assert!(click(&app, "Merge").is_empty());
+        let _ = app.update(LocalMsg::JoinTarget("side".into()).into());
+        assert!(shows(&app, "Merge 1 commit from side into main."));
+        assert!(matches!(
+            click(&app, "Merge").as_slice(),
+            [Message::Local(LocalMsg::JoinConfirm)]
+        ));
+        let _ = app.update(LocalMsg::JoinConfirm.into());
+        let done = Repository::discover(&dir)
+            .unwrap()
+            .join_branch("refs/heads/side", PullStrategy::Merge);
+        assert!(matches!(done, Ok(PullOutcome::FastForwarded { .. })));
+        let _ = app
+            .update(LocalMsg::Joined(PullStrategy::Merge, done.map_err(|e| e.to_string())).into());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Moved up to it: nothing needed merging.")
+        );
+        // Rebasing what's already pushed comes with a warning.
+        git(&dir, &["switch", "-q", "-c", "other", "main~1"]);
+        std::fs::write(dir.join("o.txt"), "o\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "Other"]);
+        git(&dir, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        let _ = app.update(LocalMsg::JoinStart(PullStrategy::Rebase).into());
+        let _ = app.update(LocalMsg::JoinTarget("main".into()).into());
+        assert!(shows(&app, "Replay 1 commit of other on top of main."));
+        assert!(shows(
+            &app,
+            "1 of those is already pushed. Rebasing rewrites them, and the remote then only takes a force push, which Mergewell doesn't do."
+        ));
+    }
+
+    #[test]
+    fn only_web_addresses_are_opened() {
+        let scratch = Scratch::new("ui-openweb");
+        let mut app = app(&scratch);
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:x",
+            "/bin/sh",
+            "httpsx://y",
+        ] {
+            app.error = None;
+            let _ = app.update(Message::OpenWeb(bad.into()));
+            assert_eq!(app.error, Some(format!("Not a web address: {bad}")));
+        }
     }
 }

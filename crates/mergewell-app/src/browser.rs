@@ -3,11 +3,13 @@
 
 use iced::widget::{Space, button, column, container, row, rule, scrollable, text};
 use iced::{Element, Fill, Font, Length};
-use mergewell_forge::{CommitSummary, EntryKind, FileContent, LanguageShare, Tree};
+use mergewell_core::BlameLine;
+use mergewell_forge::{CommitSummary, EntryKind, FileContent, LanguageShare, RepoRef, Tree};
 
-use crate::BrowseMsg;
 use crate::commit::CommitView;
 use crate::highlight;
+use crate::history_view::BlameView;
+use crate::{BrowseMsg, LocalMsg};
 use crate::{Message, bold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub struct Browser {
     file: Option<(String, Option<FileContent>)>,
     /// Syntax-coloured lines of the open file, if its language is known.
     file_lines: Option<Vec<highlight::Line>>,
+    /// The open file blamed, if asked for; `None` inside while loading.
+    blame: Option<Option<BlameView>>,
     readme_lines: Option<Vec<highlight::Line>>,
     languages: Vec<LanguageShare>,
     /// The commit opened from the Commits tab.
@@ -46,6 +50,7 @@ impl Browser {
         });
         Self {
             file_lines: None,
+            blame: None,
             readme_lines,
             languages: mergewell_forge::languages::breakdown(&tree),
             tree,
@@ -101,6 +106,7 @@ impl Browser {
         self.dir = dir;
         self.file = None;
         self.file_lines = None;
+        self.blame = None;
     }
 
     /// Marks `path` as open (loading) and returns its size from the tree.
@@ -108,6 +114,7 @@ impl Browser {
         let size = self.tree.get(&path)?.size;
         self.file = Some((path, None));
         self.file_lines = None;
+        self.blame = None;
         Some(size)
     }
 
@@ -125,6 +132,32 @@ impl Browser {
 
     pub fn close_file(&mut self) {
         self.file = None;
+        self.blame = None;
+    }
+
+    pub fn commits(&self) -> &[CommitSummary] {
+        &self.commits
+    }
+
+    /// The open commit, once loaded.
+    pub fn open_commit(&self) -> Option<&mergewell_core::CommitDetail> {
+        self.commit.as_ref()?.detail()
+    }
+
+    /// Starts blaming the open file.
+    pub fn start_blame(&mut self) {
+        self.blame = Some(None);
+    }
+
+    pub fn close_blame(&mut self) {
+        self.blame = None;
+    }
+
+    /// Takes a finished blame, if that file is still the one open.
+    pub fn blame_loaded(&mut self, path: &str, lines: Option<Vec<BlameLine>>) {
+        if self.file.as_ref().is_some_and(|(open, _)| open == path) && self.blame.is_some() {
+            self.blame = lines.map(|l| Some(BlameView::new(path, l)));
+        }
     }
 
     /// Keeps the folder and open file from `old` when they still exist,
@@ -177,11 +210,23 @@ impl Browser {
 
     /// The file list (or an open file). At the top level, an About column
     /// on the right shows `description` and the language breakdown.
-    pub fn files_view<'a>(&'a self, description: Option<&'a str>) -> Element<'a, Message> {
+    /// `on_disk` adds a file's history and blame.
+    pub fn files_view<'a>(
+        &'a self,
+        description: Option<&'a str>,
+        on_disk: bool,
+    ) -> Element<'a, Message> {
         let crumbs = breadcrumbs(&self.dir, self.file.as_ref().map(|(p, _)| p.as_str()));
 
-        if let Some((_, file)) = &self.file {
+        if let Some((path, file)) = &self.file {
             let body: Element<'_, Message> = match file {
+                _ if matches!(self.blame, Some(None)) => text("Reading blame…").into(),
+                Some(FileContent::Text(_)) if matches!(self.blame, Some(Some(_))) => {
+                    match &self.blame {
+                        Some(Some(blame)) => blame.view(),
+                        _ => text("").into(),
+                    }
+                }
                 None => text("Loading file…").into(),
                 Some(FileContent::Text(t)) => {
                     let body: Element<'_, Message> = match &self.file_lines {
@@ -202,19 +247,29 @@ impl Browser {
                     text(format!("Too large to preview ({}).", human_size(*n))).into()
                 }
             };
-            return column![
-                row![
-                    button("← Back")
-                        .on_press(Message::Browse(BrowseMsg::CloseFile))
-                        .padding([4, 10]),
-                    crumbs
-                ]
-                .spacing(10)
-                .align_y(iced::Center),
-                body
+            let mut bar = row![
+                button("← Back")
+                    .on_press(Message::Browse(BrowseMsg::CloseFile))
+                    .padding([4, 10]),
+                container(crumbs).width(Fill),
             ]
             .spacing(10)
-            .into();
+            .align_y(iced::Center);
+            if on_disk {
+                let small = |label, msg: LocalMsg| {
+                    button(text(label).size(13))
+                        .style(button::secondary)
+                        .padding([5, 10])
+                        .on_press(msg.into())
+                };
+                bar = bar.push(small("History", LocalMsg::FileHistory(path.clone())));
+                if self.blame.is_some() {
+                    bar = bar.push(small("Hide blame", LocalMsg::BlameClose));
+                } else if matches!(file, Some(FileContent::Text(_))) {
+                    bar = bar.push(small("Blame", LocalMsg::Blame(path.clone())));
+                }
+            }
+            return column![bar, body].spacing(10).into();
         }
 
         let mut list = column![].spacing(2);
@@ -304,40 +359,101 @@ impl Browser {
         )
     }
 
-    pub fn commits_view(&self) -> Element<'_, Message> {
+    /// The commit list, or the open commit.
+    pub fn commits_view<'a>(&'a self, extras: CommitsExtras<'a>) -> Element<'a, Message> {
+        let web = |sha: &str| extras.links.as_ref().and_then(|l| l.url(sha));
         if let Some(commit) = &self.commit {
-            return commit.view();
+            return commit.view(web(&commit.sha), extras.actions);
         }
-        if self.commits.is_empty() {
-            return text("No commits yet.").into();
-        }
-        let rows = self.commits.iter().map(|c| {
-            button(
-                row![
-                    text(c.sha.get(..7).unwrap_or(&c.sha).to_string())
-                        .font(Font::MONOSPACE)
-                        .size(13)
-                        .width(Length::Fixed(70.0)),
-                    text(&c.summary).size(14).width(Fill),
-                    text(&c.author)
-                        .size(13)
-                        .style(text::secondary)
-                        .width(Length::Fixed(140.0)),
-                    text(&c.date)
-                        .size(13)
-                        .style(text::secondary)
-                        .width(Length::Fixed(90.0)),
-                ]
-                .spacing(10)
-                .align_y(iced::Center),
-            )
-            .style(button::text)
-            .width(Fill)
-            .padding([4, 8])
-            .on_press(Message::Browse(BrowseMsg::OpenCommit(c.sha.clone())))
+        let commits = extras.results.unwrap_or(&self.commits);
+        let list: Element<'a, Message> = if commits.is_empty() {
+            text(if extras.results.is_some() {
+                "No commits match."
+            } else {
+                "No commits yet."
+            })
             .into()
-        });
-        scrollable(column(rows).spacing(2)).height(Fill).into()
+        } else {
+            let rows = commits.iter().map(|c| {
+                let mut what = column![text(&c.summary).size(14)].spacing(1);
+                if !c.coauthors.is_empty() {
+                    let names: Vec<&str> = c.coauthors.iter().map(|p| p.name.as_str()).collect();
+                    what = what.push(
+                        text(format!("with {}", names.join(", ")))
+                            .size(11)
+                            .style(text::secondary),
+                    );
+                }
+                let open = button(
+                    row![
+                        text(c.sha.get(..7).unwrap_or(&c.sha).to_string())
+                            .font(Font::MONOSPACE)
+                            .size(13)
+                            .width(Length::Fixed(70.0)),
+                        what.width(Fill),
+                        container(column![
+                            text(&c.author).size(13).style(text::secondary),
+                            text(&c.email)
+                                .size(11)
+                                .style(text::secondary)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        ])
+                        .width(Length::Fixed(270.0)),
+                        text(&c.date)
+                            .size(13)
+                            .style(text::secondary)
+                            .width(Length::Fixed(90.0)),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Center),
+                )
+                .style(button::text)
+                .width(Fill)
+                .padding([4, 8])
+                .on_press(Message::Browse(BrowseMsg::OpenCommit(c.sha.clone())));
+                let mut line = row![open].align_y(iced::Center);
+                if extras.links.is_some() {
+                    // Kept in place, so columns line up, when there's no page.
+                    line = line.push(
+                        button(text("Web").size(12))
+                            .style(button::text)
+                            .padding([4, 8])
+                            .on_press_maybe(web(&c.sha).map(Message::OpenWeb)),
+                    );
+                }
+                line.into()
+            });
+            scrollable(column(rows).spacing(2).push(extras.footer))
+                .spacing(4)
+                .height(Fill)
+                .into()
+        };
+        column![].push(extras.header).push(list).spacing(10).into()
+    }
+}
+
+/// What the Commits tab shows around the list, besides the commits.
+#[derive(Default)]
+pub struct CommitsExtras<'a> {
+    pub links: Option<CommitLinks<'a>>,
+    pub header: Option<Element<'a, Message>>,
+    /// Instead of the latest commits.
+    pub results: Option<&'a [CommitSummary]>,
+    pub footer: Option<Element<'a, Message>>,
+    /// For the open commit.
+    pub actions: Option<Element<'a, Message>>,
+}
+
+/// Pages for commits on their forge.
+pub struct CommitLinks<'a> {
+    pub forge: &'a RepoRef,
+    /// Commits it doesn't have yet.
+    pub unpushed: Option<&'a std::collections::HashSet<String>>,
+}
+
+impl CommitLinks<'_> {
+    fn url(&self, sha: &str) -> Option<String> {
+        (!self.unpushed.is_some_and(|u| u.contains(sha))).then(|| self.forge.commit_url(sha))
     }
 }
 

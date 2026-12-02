@@ -160,7 +160,7 @@ impl Repository {
         Ok(parse_log(&self.git_env(&args, env)?))
     }
 
-    /// The commits of HEAD that the primary remote doesn't have yet (as of
+    /// The commits of local branches that the primary remote doesn't have yet (as of
     /// the last fetch): they have no page on the forge.
     pub fn unpushed(&self) -> Result<Vec<String>> {
         let Some(remote) = self.primary_remote() else {
@@ -169,6 +169,7 @@ impl Repository {
         let out = self.git(&[
             "rev-list",
             "HEAD",
+            "--branches",
             "--not",
             &format!("--remotes={}", remote.name),
             "--",

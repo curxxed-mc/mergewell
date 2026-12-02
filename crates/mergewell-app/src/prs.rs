@@ -5,10 +5,10 @@ use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Element, Fill, Length};
-use mergewell_core::FileDiff;
+use mergewell_core::{DiffLine, FileDiff, LineKind};
 use mergewell_forge::{
-    CheckState, Checks, ChecksStatus, Conversation, Entry, MergeMethod, Note, PullRequest,
-    ReviewState, Verdict,
+    Anchor, CheckState, Checks, ChecksStatus, Conversation, Entry, ForgeClient, LineRef,
+    MergeMethod, Note, PullRequest, ReviewState, Verdict,
 };
 
 use crate::PrMsg;
@@ -87,6 +87,23 @@ pub struct OpenPr {
     /// It's being sent.
     pub sending: bool,
     pub review_error: Option<String>,
+    /// The comment being written in the diff, if any.
+    pub inline: Option<InlineDraft>,
+}
+
+/// A comment being written on a line of the diff or in a thread.
+pub struct InlineDraft {
+    pub target: InlineTarget,
+    pub content: text_editor::Content,
+    pub sending: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineTarget {
+    Line(LineRef),
+    /// A reply: the thread's id and where it is.
+    Thread(String, Anchor),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +145,8 @@ pub struct PrPanel {
     pub verdicts: Vec<Verdict>,
     /// Unsent comments, by PR number, kept while another is open.
     pub(crate) drafts: std::collections::HashMap<u64, String>,
+    /// Threads can be replied to only where they have a line (Forgejo).
+    pub replies_need_line: bool,
 }
 
 /// Actions on an open pull request that change it on the forge.
@@ -176,7 +195,17 @@ impl PrPanel {
     /// Closes the open PR's view, keeping an unsent comment for later.
     pub fn close_pr(&mut self) {
         if let Some(open) = self.open.take() {
-            let text = open.draft.text();
+            let mut text = open.draft.text().trim_end().to_string();
+            // An unsent line comment isn't lost, though its place is.
+            if let Some(inline) = &open.inline {
+                let unsent = inline.content.text();
+                if !unsent.trim().is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(unsent.trim());
+                }
+            }
             if text.trim().is_empty() {
                 self.drafts.remove(&open.pr.number);
             } else {
@@ -197,6 +226,7 @@ impl PrPanel {
             draft,
             sending: false,
             review_error: None,
+            inline: None,
             pr,
             checks: None,
             files: None,
@@ -224,6 +254,63 @@ impl PrPanel {
         {
             open.conversation = Some(result);
         }
+    }
+
+    /// Opens the box for a comment there. Text already in one moves along.
+    pub fn start_inline(&mut self, target: InlineTarget) {
+        let Some(open) = &mut self.open else { return };
+        match &mut open.inline {
+            Some(inline) if inline.sending => {}
+            Some(inline) => {
+                inline.target = target;
+                inline.error = None;
+            }
+            None => {
+                open.inline = Some(InlineDraft {
+                    target,
+                    content: text_editor::Content::new(),
+                    sending: false,
+                    error: None,
+                })
+            }
+        }
+    }
+
+    /// Sending a line comment or reply finished. Returns whether it worked
+    /// and its PR is still open.
+    pub fn inline_sent(&mut self, number: u64, result: &Result<(), String>) -> bool {
+        let Some(open) = self.open.as_mut().filter(|o| o.pr.number == number) else {
+            return false;
+        };
+        match result {
+            Ok(()) => {
+                open.inline = None;
+                true
+            }
+            Err(e) => {
+                if let Some(inline) = &mut open.inline {
+                    inline.sending = false;
+                    inline.error = Some(e.clone());
+                }
+                false
+            }
+        }
+    }
+
+    pub fn sending_inline(&self) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|o| o.inline.as_ref())
+            .is_some_and(|i| i.sending)
+    }
+
+    pub fn set_client(&mut self, client: &ForgeClient) {
+        self.verdicts = client.verdicts().to_vec();
+        self.replies_need_line = !client.can_reply(&Anchor {
+            path: String::new(),
+            line: None,
+            old_side: false,
+        });
     }
 
     /// Sending a comment or review finished. Returns whether it worked and
@@ -643,7 +730,7 @@ impl PrPanel {
                 .width(Length::Fixed(260.0))
                 .height(Fill);
                 let diff: Element<'a, Message> = match &open.diff {
-                    Some(d) => open.diff_view(d),
+                    Some(d) => open.diff_view(d, idle, self.replies_need_line),
                     None => text("").into(),
                 };
                 column![
@@ -700,7 +787,12 @@ impl PrPanel {
                 .style(text::secondary)
                 .into(),
             Some(Ok(c)) => {
-                let mut col = column(c.entries.iter().map(|e| open.entry_view(e))).spacing(8);
+                let mut col = column(
+                    c.entries
+                        .iter()
+                        .map(|e| open.entry_view(e, idle, self.replies_need_line)),
+                )
+                .spacing(8);
                 if c.truncated {
                     col = col.push(
                         text("There's more than fits here (Open on web for all).")
@@ -712,7 +804,7 @@ impl PrPanel {
             }
         };
 
-        let moved = open.pr.head_sha != open.reviewed_sha;
+        let moved = open.moved();
         let empty = open.draft.text().trim().is_empty();
         let free = idle && !self.acting && !open.sending;
         let mut buttons = row![].spacing(8).align_y(iced::Center);
@@ -984,17 +1076,26 @@ fn note_view<'a>(note: &'a Note, did: &'a str) -> Element<'a, Message> {
     col.into()
 }
 
-/// A thread's notes in a box.
-fn thread_view<'a>(notes: &'a [Note], resolved: bool) -> Element<'a, Message> {
-    let mut col = column(notes.iter().map(|n| note_view(n, ""))).spacing(8);
-    if resolved {
-        col = col.push(text("Resolved").size(11).style(text::secondary));
+/// `path:line`, or just the path.
+fn place(anchor: &Anchor) -> String {
+    match anchor.line {
+        Some(l) => format!("{}:{l}", anchor.path),
+        None => anchor.path.clone(),
     }
-    container(col)
-        .padding(8)
-        .width(Fill)
-        .style(container::rounded_box)
-        .into()
+}
+
+/// A diff line as something to comment on; `None` for hunk headers.
+fn line_ref(file: &FileDiff, line: &DiffLine) -> Option<LineRef> {
+    matches!(
+        line.kind,
+        LineKind::Added | LineKind::Removed | LineKind::Context
+    )
+    .then(|| LineRef {
+        path: file.path.clone(),
+        old_path: file.old_path.clone(),
+        old: line.old,
+        new: line.new,
+    })
 }
 
 impl OpenPr {
@@ -1005,62 +1106,196 @@ impl OpenPr {
         }
     }
 
+    /// The branch has commits that weren't there when this was opened.
+    fn moved(&self) -> bool {
+        self.pr.head_sha != self.reviewed_sha
+    }
+
     /// The selected file's diff with its threads under their lines. Ones
     /// whose line isn't in the diff (outdated, or on the file) go on top.
-    fn diff_view<'a>(&'a self, diff: &'a PreparedDiff) -> Element<'a, Message> {
+    /// Clicking a line starts a comment on it.
+    fn diff_view<'a>(
+        &'a self,
+        diff: &'a PreparedDiff,
+        idle: bool,
+        replies_need_line: bool,
+    ) -> Element<'a, Message> {
         let threads: Vec<_> = match &self.conversation {
             Some(Ok(c)) => c
                 .threads(diff.path())
                 .filter_map(|e| match e {
-                    Entry::Thread {
-                        anchor,
-                        resolved,
-                        notes,
-                    } => Some((
+                    Entry::Thread { anchor, .. } => Some((
                         anchor
                             .line
                             .filter(|&l| diff.has_line(anchor.old_side, l))
                             .map(|l| (anchor.old_side, l)),
-                        *resolved,
-                        notes,
+                        e,
                     )),
                     _ => None,
                 })
                 .collect(),
             _ => Vec::new(),
         };
-        let mut loose = threads.iter().filter(|(at, ..)| at.is_none()).peekable();
-        let top = loose.peek().is_some().then(|| {
-            let boxes = column(loose.map(|(_, resolved, notes)| thread_view(notes, *resolved)));
-            container(
-                column![
-                    text("On lines not in this diff:")
-                        .size(12)
-                        .style(text::secondary),
-                    scrollable(boxes.spacing(6)),
-                ]
-                .spacing(4),
-            )
-            .max_height(180)
-            .into()
-        });
-        diff.view_with(top, |line| {
-            let here: Vec<_> = threads
-                .iter()
-                .filter(|(at, ..)| at.is_some_and(|(old, n)| commit::at(line, old, n)))
-                .map(|(_, resolved, notes)| thread_view(notes, *resolved))
-                .collect();
-            (!here.is_empty()).then(|| {
-                container(column(here).spacing(6))
-                    .padding([6, 12])
-                    .width(Fill)
-                    .into()
+        let show = |e: &'a Entry| self.thread_view(e, idle, replies_need_line);
+        let mut top = column![].spacing(6);
+        if !self.moved() {
+            top = top.push(
+                text("Click a line to comment on it.")
+                    .size(12)
+                    .style(text::secondary),
+            );
+        }
+        let loose: Vec<_> = threads.iter().filter(|(at, _)| at.is_none()).collect();
+        if !loose.is_empty() {
+            top = top.push(
+                container(
+                    column![
+                        text("On lines not in this diff:")
+                            .size(12)
+                            .style(text::secondary),
+                        scrollable(column(loose.into_iter().map(|(_, e)| show(e))).spacing(6)),
+                    ]
+                    .spacing(4),
+                )
+                .max_height(240),
+            );
+        }
+        // A comment on a line that's elsewhere now: still in reach.
+        if let Some(InlineDraft {
+            target: InlineTarget::Line(at),
+            ..
+        }) = &self.inline
+            && !(at.path == diff.path() && {
+                let a = at.anchor();
+                a.line.is_some_and(|l| diff.has_line(a.old_side, l))
             })
-        })
+        {
+            top = top.push(self.composer(format!("Comment on {}", place(&at.anchor())), idle));
+        }
+        diff.view_with(
+            Some(top.into()),
+            |line| {
+                let mut here: Vec<Element<'a, Message>> = threads
+                    .iter()
+                    .filter(|(at, _)| at.is_some_and(|(old, n)| commit::at(line, old, n)))
+                    .map(|(_, e)| show(e))
+                    .collect();
+                if let Some(InlineDraft {
+                    target: InlineTarget::Line(at),
+                    ..
+                }) = &self.inline
+                    && line_ref(diff.file(), line).as_ref() == Some(at)
+                {
+                    here.push(self.composer(format!("Comment on {}", place(&at.anchor())), idle));
+                }
+                (!here.is_empty()).then(|| {
+                    container(column(here).spacing(6))
+                        .padding([6, 12])
+                        .width(Fill)
+                        .into()
+                })
+            },
+            |line| {
+                if self.moved() {
+                    return None;
+                }
+                let at = line_ref(diff.file(), line)?;
+                Some(PrMsg::InlineStart(InlineTarget::Line(at)).into())
+            },
+        )
+    }
+
+    /// A thread's notes in a box, with a reply button or box.
+    fn thread_view<'a>(
+        &'a self,
+        thread: &'a Entry,
+        idle: bool,
+        replies_need_line: bool,
+    ) -> Element<'a, Message> {
+        let Entry::Thread {
+            id,
+            anchor,
+            resolved,
+            notes,
+        } = thread
+        else {
+            return column![].into();
+        };
+        let mut col = column(notes.iter().map(|n| note_view(n, ""))).spacing(8);
+        if *resolved {
+            col = col.push(text("Resolved").size(11).style(text::secondary));
+        }
+        let here = InlineTarget::Thread(id.clone(), anchor.clone());
+        if self.inline.as_ref().is_some_and(|i| i.target == here) {
+            col = col.push(self.composer("Reply".into(), idle));
+        } else if anchor.line.is_some() || !replies_need_line {
+            col = col.push(
+                button(text("Reply").size(11))
+                    .style(button::text)
+                    .padding([0, 4])
+                    .on_press(PrMsg::InlineStart(here).into()),
+            );
+        }
+        container(col)
+            .padding(8)
+            .width(Fill)
+            .style(container::rounded_box)
+            .into()
+    }
+
+    /// The box for a line comment or reply.
+    fn composer<'a>(&'a self, title: String, idle: bool) -> Element<'a, Message> {
+        use crate::contrast::{self, Tone};
+        let Some(inline) = &self.inline else {
+            return column![].into();
+        };
+        // A line's number is only right for the diff it was read from.
+        let stale = self.moved() && matches!(inline.target, InlineTarget::Line(_));
+        let ready = idle && !inline.sending && !stale && !inline.content.text().trim().is_empty();
+        let mut col = column![
+            text(title).size(12).style(text::secondary),
+            text_editor(&inline.content)
+                .placeholder("Write a comment")
+                .on_action(|a| PrMsg::InlineEdit(a).into())
+                .height(Length::Fixed(70.0))
+                .padding(8),
+        ]
+        .spacing(6);
+        if stale {
+            col = col.push(
+                text("New commits were pushed: reload (in Conversation) to comment on lines.")
+                    .size(12),
+            );
+        }
+        if let Some(e) = &inline.error {
+            col = col.push(
+                text(e)
+                    .size(12)
+                    .style(contrast::style(Tone::Danger, contrast::page)),
+            );
+        }
+        col.push(
+            row![
+                button(text(if inline.sending { "Sending…" } else { "Send" }).size(12))
+                    .padding([4, 10])
+                    .on_press_maybe(ready.then(|| PrMsg::InlineSubmit.into())),
+                button(text("Cancel").size(12))
+                    .style(button::secondary)
+                    .padding([4, 10])
+                    .on_press_maybe((!inline.sending).then(|| PrMsg::InlineCancel.into())),
+            ]
+            .spacing(6),
+        )
+        .into()
     }
 
     /// One part of the conversation.
-    fn entry_view<'a>(&'a self, entry: &'a Entry) -> Element<'a, Message> {
+    fn entry_view<'a>(
+        &'a self,
+        entry: &'a Entry,
+        idle: bool,
+        replies_need_line: bool,
+    ) -> Element<'a, Message> {
         let content: Element<'a, Message> = match entry {
             Entry::Comment(note) => note_view(note, ""),
             Entry::Review { note, state } => note_view(
@@ -1072,29 +1307,21 @@ impl OpenPr {
                     ReviewState::Dismissed => "reviewed (dismissed)  ·  ",
                 },
             ),
-            Entry::Thread {
-                anchor,
-                resolved,
-                notes,
-            } => {
-                let place = match anchor.line {
-                    Some(l) => format!("{}:{l}", anchor.path),
-                    None => anchor.path.clone(),
-                };
-                let mut place = row![text(place).size(12).style(text::secondary)]
+            Entry::Thread { anchor, .. } => {
+                let mut top = row![text(place(anchor)).size(12).style(text::secondary)]
                     .spacing(8)
                     .align_y(iced::Center);
                 if let Some(Ok(files)) = &self.files
                     && let Some(i) = files.iter().position(|f| f.path == anchor.path)
                 {
-                    place = place.push(
+                    top = top.push(
                         button(text("Show in changes").size(11))
                             .style(button::text)
                             .padding([0, 4])
                             .on_press(Message::Prs(PrMsg::ShowPrFile(i))),
                     );
                 }
-                return column![place, thread_view(notes, *resolved)]
+                return column![top, self.thread_view(entry, idle, replies_need_line)]
                     .spacing(3)
                     .into();
             }

@@ -52,7 +52,16 @@ impl CommitView {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn detail(&self) -> Option<&CommitDetail> {
+        self.detail.as_ref()
+    }
+
+    /// `web` is the commit's page; `actions` go beside it.
+    pub fn view<'a>(
+        &'a self,
+        web: Option<String>,
+        actions: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
         let back = button("← Commits")
             .on_press(Message::Browse(BrowseMsg::CloseCommit))
             .padding([4, 10]);
@@ -62,18 +71,44 @@ impl CommitView {
         };
 
         let short = detail.sha.get(..7).unwrap_or(&detail.sha);
-        let mut meta = format!("{}  ·  {}  ·  {short}", detail.author, detail.date);
+        let mut meta = format!(
+            "{}  ·  {}  ·  {short}",
+            person(&detail.author, &detail.email),
+            detail.date
+        );
         if detail.parents.len() > 1 {
             meta.push_str("  ·  merge (diffed against first parent)");
         }
 
         let mut head = column![
-            row![back, text(detail.summary()).size(18).font(bold())]
-                .spacing(12)
-                .align_y(iced::Center),
+            row![
+                back,
+                text(detail.summary()).size(18).font(bold()).width(Fill)
+            ]
+            .push(actions)
+            .push(web.map(|url| {
+                button(text("Open on web").size(13))
+                    .style(button::secondary)
+                    .padding([5, 10])
+                    .on_press(Message::OpenWeb(url))
+            }))
+            .spacing(12)
+            .align_y(iced::Center),
             text(meta).size(13).style(text::secondary),
         ]
         .spacing(6);
+        let coauthors = detail.coauthors();
+        if !coauthors.is_empty() {
+            let names: Vec<_> = coauthors
+                .iter()
+                .map(|p| person(&p.name, &p.email))
+                .collect();
+            head = head.push(
+                text(format!("Co-authored by {}", names.join(", ")))
+                    .size(13)
+                    .style(text::secondary),
+            );
+        }
         if !detail.body().is_empty() {
             head = head.push(text(detail.body()).size(14));
         }
@@ -155,7 +190,7 @@ impl CommitView {
                     .get(self.selected)
                     .and_then(|c| c.as_ref())
                     .and_then(|c| c.as_deref());
-                file_diff_view(file, lines, colored, None, |_| None)
+                file_diff_view(file, lines, colored, None, |_| None, |_| None)
             }
             _ => text("").into(),
         };
@@ -163,6 +198,15 @@ impl CommitView {
         column![head, row![file_list, diff].spacing(12).height(Fill)]
             .spacing(12)
             .into()
+    }
+}
+
+/// `Name <email>`, or just the name.
+fn person(name: &str, email: &str) -> String {
+    if email.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} <{email}>")
     }
 }
 
@@ -186,7 +230,7 @@ impl PreparedDiff {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        self.view_with(None, |_| None)
+        self.view_with(None, |_| None, |_| None)
     }
 
     /// The diff, with whatever `after` gives shown below a line and `top`
@@ -195,8 +239,16 @@ impl PreparedDiff {
         &'a self,
         top: Option<Element<'a, Message>>,
         after: impl Fn(&DiffLine) -> Option<Element<'a, Message>>,
+        press: impl Fn(&DiffLine) -> Option<Message>,
     ) -> Element<'a, Message> {
-        file_diff_view(&self.file, &self.lines, self.colored.as_deref(), top, after)
+        file_diff_view(
+            &self.file,
+            &self.lines,
+            self.colored.as_deref(),
+            top,
+            after,
+            press,
+        )
     }
 
     /// Whether the shown part of the diff has this line.
@@ -205,6 +257,10 @@ impl PreparedDiff {
             .iter()
             .take(MAX_DIFF_LINES)
             .any(|l| at(l, old_side, line))
+    }
+
+    pub fn file(&self) -> &FileDiff {
+        &self.file
     }
 
     pub fn path(&self) -> &str {
@@ -223,6 +279,7 @@ fn file_diff_view<'a>(
     colored: Option<&'a [highlight::Line]>,
     top: Option<Element<'a, Message>>,
     after: impl Fn(&DiffLine) -> Option<Element<'a, Message>>,
+    press: impl Fn(&DiffLine) -> Option<Message>,
 ) -> Element<'a, Message> {
     let title = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
@@ -244,7 +301,16 @@ fn file_diff_view<'a>(
         let total = lines.len();
         let mut col = column![].spacing(0);
         for (i, line) in lines.iter().take(MAX_DIFF_LINES).enumerate() {
-            col = col.push(diff_line(line, colored.and_then(|c| c.get(i)), false));
+            let shown = diff_line(line, colored.and_then(|c| c.get(i)), false);
+            col = col.push(match press(line) {
+                Some(message) => button(shown)
+                    .style(button::text)
+                    .padding(0)
+                    .width(Fill)
+                    .on_press(message)
+                    .into(),
+                None => shown,
+            });
             col = col.push(after(line));
         }
         if total > MAX_DIFF_LINES {

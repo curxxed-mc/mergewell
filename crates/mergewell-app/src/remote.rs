@@ -6,7 +6,7 @@ use mergewell_core::{list_remote_branches, normalize_clone_url};
 use mergewell_forge::{FileContent, ForgeClient, RepoInfo, RepoRef};
 
 use crate::Message;
-use crate::browser::{Browser, Tab, tab_button, tab_strip};
+use crate::browser::{Browser, CommitLinks, CommitsExtras, Tab, tab_button, tab_strip};
 use crate::prs::PrPanel;
 use crate::{BrowseMsg, LauncherMsg};
 
@@ -256,8 +256,14 @@ impl RemoteRepo {
         } else {
             match &self.content {
                 None => text("Loading branch…").into(),
-                Some(c) if self.tab == Tab::Commits => c.browser.commits_view(),
-                Some(c) => c.browser.files_view(description),
+                Some(c) if self.tab == Tab::Commits => c.browser.commits_view(CommitsExtras {
+                    links: self.forge.as_ref().map(|forge| CommitLinks {
+                        forge,
+                        unpushed: None,
+                    }),
+                    ..CommitsExtras::default()
+                }),
+                Some(c) => c.browser.files_view(description, false),
             }
         };
         col.push(body).into()

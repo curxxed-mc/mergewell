@@ -356,6 +356,7 @@ mod tests {
         };
         let op = if rebase {
             Operation::Rebase {
+                onto_sha: String::new(),
                 branch: None,
                 onto: "origin/main".into(),
                 step: 1,

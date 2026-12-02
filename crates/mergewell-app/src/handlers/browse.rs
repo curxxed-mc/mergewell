@@ -23,6 +23,8 @@ pub enum BrowseMsg {
     OpenCommit(String),
     CommitLoaded(String, Result<mergewell_core::CommitDetail, String>),
     CloseCommit,
+    /// Open a commit from another tab.
+    ShowCommit(String),
     SelectDiffFile(usize),
 }
 
@@ -189,6 +191,11 @@ impl App {
                     }
                 }
             },
+            BrowseMsg::ShowCommit(sha) => {
+                let tab = self.update(BrowseMsg::TabSelected(Tab::Commits).into());
+                let open = self.update(BrowseMsg::OpenCommit(sha).into());
+                return Task::batch([tab, open]);
+            }
             BrowseMsg::CloseCommit => {
                 if let Some(browser) = self.browser_mut() {
                     browser.close_commit();

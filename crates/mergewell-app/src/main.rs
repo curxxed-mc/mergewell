@@ -7,6 +7,7 @@ mod conflict_view;
 mod contrast;
 mod handlers;
 mod highlight;
+mod history_view;
 mod hunk_view;
 mod local;
 mod my_repos;
@@ -253,7 +254,14 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenWeb(url) => {
-                if let Err(e) = open_external(&url) {
+                // Links can come from a forge's data: only ever web pages.
+                let web = ["https://", "http://"].iter().any(|p| {
+                    url.get(..p.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                });
+                if !web {
+                    self.error = Some(format!("Not a web address: {url}"));
+                } else if let Err(e) = open_external(&url) {
                     self.error = Some(format!("Couldn't open a browser: {e}"));
                 }
             }

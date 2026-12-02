@@ -1833,10 +1833,12 @@ mod history {
         assert!(repo.unpushed().unwrap().is_empty()); // no remote at all
         t.git(&["remote", "add", "origin", "https://example.org/x/y.git"]);
         t.git(&["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
-        assert_eq!(
-            open(&t).unpushed().unwrap(),
-            [out(&t, &["rev-parse", "HEAD"])]
-        );
+        // Every local branch's commits, not just this one's.
+        let mut unpushed = open(&t).unpushed().unwrap();
+        let mut expected = vec![out(&t, &["rev-parse", "HEAD"]), side];
+        unpushed.sort();
+        expected.sort();
+        assert_eq!(unpushed, expected);
     }
 
     #[test]

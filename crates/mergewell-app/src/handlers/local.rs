@@ -5,12 +5,14 @@ use std::path::Path;
 use iced::Task;
 use iced::widget::text_editor;
 use mergewell_core::{
-    ContinueOutcome, PullOutcome, PullStrategy, Repository, Side as GitSide, SwitchMode,
+    ApplyOutcome, ContinueOutcome, PullOutcome, PullStrategy, Repository, Side as GitSide,
+    SwitchMode,
 };
 
 use crate::conflict_view::Choice;
+use crate::history_view::{BranchChoice, HistoryRequest, PAGE, SearchKind};
 use crate::hunk_view::{HunkOp, Side};
-use crate::local::{BranchOption, BranchUi, LocalRepo, RepoAction};
+use crate::local::{Apply, BranchOption, BranchUi, LocalRepo, RepoAction, read_history};
 use crate::{App, Message, Undo, View, in_background, open_external};
 use mergewell_core::Selection;
 
@@ -80,10 +82,39 @@ pub enum LocalMsg {
     ContinueOperation,
     SkipCommit,
     /// Continuing or skipping finished: the result, what it was ("merge",
-    /// "rebase", …) and, for a rebase, how many commits it was replaying.
-    Continued(Result<ContinueOutcome, String>, &'static str, Option<usize>),
+    /// "rebase", …) and, for a rebase, how many commits it was
+    /// replaying, onto which.
+    Continued(
+        Result<ContinueOutcome, String>,
+        &'static str,
+        Option<(usize, String)>,
+    ),
     AbortStart,
     AbortOperation,
+    /// Merge a branch into this one, or rebase onto it: pick which.
+    JoinStart(PullStrategy),
+    JoinTarget(String),
+    JoinConfirm,
+    Joined(PullStrategy, Result<PullOutcome, String>),
+    /// Cherry-pick or revert this commit (its summary; it's a merge).
+    ApplyStart(Apply, String, String, bool),
+    ApplyConfirm,
+    Applied(Apply, Result<ApplyOutcome, String>),
+    HistoryText(String),
+    HistoryKind(SearchKind),
+    HistoryBranch(BranchChoice),
+    HistorySearch,
+    HistoryMore,
+    HistoryClear,
+    HistoryLoaded(
+        HistoryRequest,
+        Result<Vec<mergewell_core::CommitInfo>, String>,
+    ),
+    /// One file's history.
+    FileHistory(String),
+    Blame(String),
+    BlameLoaded(String, Result<Vec<mergewell_core::BlameLine>, String>),
+    BlameClose,
 }
 
 impl From<LocalMsg> for Message {
@@ -155,6 +186,8 @@ impl App {
                     RepoAction::NewBranch => Message::Local(LocalMsg::NewBranchStart),
                     RepoAction::RenameBranch => Message::Local(LocalMsg::RenameBranchStart),
                     RepoAction::DeleteBranch => Message::Local(LocalMsg::DeleteBranchStart),
+                    RepoAction::MergeBranch => LocalMsg::JoinStart(PullStrategy::Merge).into(),
+                    RepoAction::RebaseBranch => LocalMsg::JoinStart(PullStrategy::Rebase).into(),
                     RepoAction::UndoCommit => Message::Local(LocalMsg::UndoCommit),
                     RepoAction::Refresh => Message::Local(LocalMsg::Refresh),
                     RepoAction::OpenOnWeb(url) => Message::OpenWeb(url),
@@ -532,20 +565,20 @@ impl App {
                 };
                 let workdir = local.workdir.clone();
                 let noun = local.operation_noun();
-                let replaying = local.rebase_total();
+                let replaying = local.rebasing();
                 self.busy = Some(if skip { "Skipping…" } else { "Continuing…" });
                 self.clear_messages();
                 return Task::perform(
                     in_background(move || {
                         let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
                         if skip {
-                            repo.skip_rebase_commit()
+                            repo.skip_commit()
                         } else {
                             repo.continue_operation()
                         }
                         .map_err(|e| e.to_string())
                     }),
-                    move |r| LocalMsg::Continued(r, noun, replaying).into(),
+                    move |r| LocalMsg::Continued(r, noun, replaying.clone()).into(),
                 );
             }
             LocalMsg::Continued(result, noun, replaying) => {
@@ -565,8 +598,10 @@ impl App {
                 self.reload();
                 // git drops a replayed commit that no longer changes
                 // anything; say so rather than let it vanish.
-                if let (true, Some(total), View::Local(local)) = (done, replaying, &self.view)
-                    && let Some(kept) = local.ahead()
+                if let (true, Some((total, onto)), View::Local(local)) =
+                    (done, replaying, &self.view)
+                    && let Ok(kept) = Repository::discover(&local.workdir)
+                        .and_then(|r| r.count_commits("HEAD", &onto))
                     && kept < total
                 {
                     let n = total - kept;
@@ -576,6 +611,258 @@ impl App {
                     ));
                 }
                 self.show_first_conflict();
+            }
+            LocalMsg::JoinStart(strategy) => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let options = local.other_branches();
+                self.clear_messages();
+                self.branch_ui = BranchUi::Join {
+                    strategy,
+                    options,
+                    target: None,
+                    commits: 0,
+                    pushed: 0,
+                };
+            }
+            LocalMsg::JoinTarget(name) => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let repo = Repository::discover(&local.workdir).ok();
+                let other = repo.as_ref().and_then(|r| r.branch_ref(&name));
+                if let (
+                    Some(repo),
+                    Some(other),
+                    BranchUi::Join {
+                        strategy,
+                        target,
+                        commits,
+                        pushed,
+                        ..
+                    },
+                ) = (repo, other, &mut self.branch_ui)
+                {
+                    *commits = match strategy {
+                        PullStrategy::Merge => repo.count_commits(&other, "HEAD"),
+                        PullStrategy::Rebase => repo.count_commits("HEAD", &other),
+                    }
+                    .unwrap_or(0);
+                    *pushed = repo.pushed_since(&other).unwrap_or(0);
+                    *target = Some(name);
+                }
+            }
+            LocalMsg::JoinConfirm => {
+                let BranchUi::Join {
+                    strategy,
+                    target: Some(name),
+                    ..
+                } = self.branch_ui.clone()
+                else {
+                    return Task::none();
+                };
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let workdir = local.workdir.clone();
+                self.branch_ui = BranchUi::Idle;
+                self.busy = Some(match strategy {
+                    PullStrategy::Merge => "Merging…",
+                    PullStrategy::Rebase => "Rebasing…",
+                });
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        let other = repo
+                            .branch_ref(&name)
+                            .ok_or_else(|| format!("There's no branch {name} any more."))?;
+                        repo.join_branch(&other, strategy)
+                            .map_err(|e| e.to_string())
+                    }),
+                    move |r| LocalMsg::Joined(strategy, r).into(),
+                );
+            }
+            LocalMsg::Joined(strategy, result) => {
+                self.busy = None;
+                let stopped = matches!(result, Ok(PullOutcome::Conflicts));
+                match result {
+                    Ok(outcome) => {
+                        self.notice = Some(
+                            match (outcome, strategy) {
+                                (PullOutcome::Conflicts, _) => {
+                                    "Stopped at conflicts: resolve each file, then Continue."
+                                }
+                                (PullOutcome::UpToDate, _) => "Already up to date.",
+                                (PullOutcome::FastForwarded { .. }, _) => {
+                                    "Moved up to it: nothing needed merging."
+                                }
+                                (_, PullStrategy::Merge) => "Merged.",
+                                (_, PullStrategy::Rebase) => "Replayed your commits on top.",
+                            }
+                            .into(),
+                        )
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+                if stopped {
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::ApplyStart(apply, sha, summary, is_merge) => {
+                self.clear_messages();
+                self.branch_ui = BranchUi::ConfirmApply {
+                    apply,
+                    sha,
+                    summary,
+                    is_merge,
+                };
+            }
+            LocalMsg::ApplyConfirm => {
+                let BranchUi::ConfirmApply { apply, sha, .. } = self.branch_ui.clone() else {
+                    return Task::none();
+                };
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let workdir = local.workdir.clone();
+                self.branch_ui = BranchUi::Idle;
+                self.busy = Some(match apply {
+                    Apply::CherryPick => "Cherry-picking…",
+                    Apply::Revert => "Reverting…",
+                });
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        let repo = Repository::discover(&workdir).map_err(|e| e.to_string())?;
+                        match apply {
+                            Apply::CherryPick => repo.cherry_pick(&sha),
+                            Apply::Revert => repo.revert(&sha),
+                        }
+                        .map_err(|e| e.to_string())
+                    }),
+                    move |r| LocalMsg::Applied(apply, r).into(),
+                );
+            }
+            LocalMsg::Applied(apply, result) => {
+                self.busy = None;
+                let stopped = matches!(result, Ok(ApplyOutcome::Conflicts));
+                match result {
+                    Ok(ApplyOutcome::Conflicts) => {
+                        self.notice =
+                            Some("Stopped at conflicts: resolve each file, then Continue.".into())
+                    }
+                    Ok(ApplyOutcome::Done) => {
+                        self.notice = Some(
+                            match apply {
+                                Apply::CherryPick => "Cherry-picked.",
+                                Apply::Revert => "Reverted.",
+                            }
+                            .into(),
+                        )
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.reload();
+                if stopped {
+                    self.show_first_conflict();
+                }
+            }
+            LocalMsg::HistoryText(text) => {
+                if let View::Local(local) = &mut self.view {
+                    local.history_mut().set_text(text);
+                }
+            }
+            LocalMsg::HistoryKind(kind) => {
+                if let View::Local(local) = &mut self.view {
+                    local.history_mut().set_kind(kind);
+                }
+            }
+            LocalMsg::HistoryBranch(BranchChoice(branch)) => {
+                if let View::Local(local) = &mut self.view {
+                    local.history_mut().set_branch(branch);
+                }
+                return self.update(LocalMsg::HistorySearch.into());
+            }
+            LocalMsg::HistorySearch => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let request = local.history().request();
+                return self.read_history(request);
+            }
+            LocalMsg::HistoryMore => {
+                let View::Local(local) = &self.view else {
+                    return Task::none();
+                };
+                let request = local.history().next_page(local.browser().commits().len());
+                return self.read_history(request);
+            }
+            LocalMsg::HistoryClear => {
+                if let View::Local(local) = &mut self.view {
+                    local.history_mut().clear();
+                }
+            }
+            LocalMsg::HistoryLoaded(request, result) => {
+                let View::Local(local) = &mut self.view else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(found) => {
+                        let latest = local.browser().commits().to_vec();
+                        local.history_mut().loaded(&request, &latest, found);
+                    }
+                    Err(e) => {
+                        if local.history_mut().failed(&request) {
+                            self.error = Some(e);
+                        }
+                    }
+                }
+            }
+            LocalMsg::FileHistory(path) => {
+                let View::Local(local) = &mut self.view else {
+                    return Task::none();
+                };
+                local.history_mut().clear();
+                local.history_mut().set_file(path);
+                local.browser_mut().close_commit();
+                local.set_tab(crate::browser::Tab::Commits);
+                return self.update(LocalMsg::HistorySearch.into());
+            }
+            LocalMsg::Blame(path) => {
+                let View::Local(local) = &mut self.view else {
+                    return Task::none();
+                };
+                local.browser_mut().start_blame();
+                let workdir = local.workdir.clone();
+                return Task::perform(
+                    in_background(move || {
+                        let result = Repository::discover(&workdir)
+                            .and_then(|r| r.blame(&path))
+                            .map_err(|e| e.to_string());
+                        (path, result)
+                    }),
+                    |(path, result)| LocalMsg::BlameLoaded(path, result).into(),
+                );
+            }
+            LocalMsg::BlameLoaded(path, result) => {
+                if let View::Local(local) = &mut self.view {
+                    let browser = local.browser_mut();
+                    match result {
+                        Ok(lines) => browser.blame_loaded(&path, Some(lines)),
+                        Err(e) => {
+                            browser.blame_loaded(&path, None);
+                            self.error = Some(e);
+                        }
+                    }
+                }
+            }
+            LocalMsg::BlameClose => {
+                if let View::Local(local) = &mut self.view {
+                    local.browser_mut().close_blame();
+                }
             }
             LocalMsg::AbortStart => self.branch_ui = BranchUi::ConfirmAbort,
             LocalMsg::AbortOperation => {
@@ -620,6 +907,24 @@ impl App {
         };
         self.reload();
         ok
+    }
+
+    /// Reads commits for the Commits tab in the background.
+    fn read_history(&mut self, request: HistoryRequest) -> Task<Message> {
+        let View::Local(local) = &mut self.view else {
+            return Task::none();
+        };
+        local.history_mut().start(request.clone());
+        let workdir = local.workdir.clone();
+        Task::perform(
+            in_background(move || {
+                let result = Repository::discover(&workdir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|repo| read_history(&repo, &request, PAGE));
+                (request, result)
+            }),
+            |(request, result)| LocalMsg::HistoryLoaded(request, result).into(),
+        )
     }
 
     pub(crate) fn switch_branch(&mut self, target: String, mode: SwitchMode) {

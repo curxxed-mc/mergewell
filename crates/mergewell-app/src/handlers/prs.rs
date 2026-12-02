@@ -5,7 +5,7 @@ use iced::widget::text_editor;
 use mergewell_core::{Repository, SwitchMode};
 use mergewell_forge::{ForgeClient, RepoRef, Verdict};
 
-use crate::prs::{NewPrForm, Noun, PrAction, PrTab};
+use crate::prs::{InlineTarget, NewPrForm, Noun, PrAction, PrTab};
 use crate::{App, LocalMsg, Message, View, in_background};
 
 /// Pull/merge requests: listing, reviewing, creating, and acting on them.
@@ -20,6 +20,13 @@ pub enum PrMsg {
     ConversationLoaded(u64, Result<mergewell_forge::Conversation, String>),
     /// Show a file in the Changes tab (from a thread on it).
     ShowPrFile(usize),
+    /// Start a comment on a line, or a reply.
+    InlineStart(InlineTarget),
+    InlineEdit(text_editor::Action),
+    InlineCancel,
+    InlineSubmit,
+    /// Sending it finished; the number is the PR it was for.
+    InlineSent(u64, Result<(), String>),
     ReviewEdit(text_editor::Action),
     ReviewSubmit(Verdict),
     /// Sending finished; the number is the PR it was for.
@@ -66,6 +73,10 @@ impl App {
             }
             PrMsg::PrsRefresh => return self.load_prs(),
             PrMsg::OpenPr(number) => {
+                // Wait to hear whether what's being sent arrived.
+                if self.prs.sending_inline() {
+                    return Task::none();
+                }
                 if let Some(pr) = self.prs.find(number).cloned()
                     && let Some((client, forge)) = self.pr_context()
                 {
@@ -90,7 +101,11 @@ impl App {
                     return self.load_checks();
                 }
             }
-            PrMsg::ClosePr => self.prs.close_pr(),
+            PrMsg::ClosePr => {
+                if !self.prs.sending_inline() {
+                    self.prs.close_pr();
+                }
+            }
             PrMsg::PrTab(tab) => {
                 if let Some(open) = &mut self.prs.open {
                     open.tab = tab;
@@ -102,6 +117,64 @@ impl App {
             PrMsg::ShowPrFile(i) => {
                 self.prs.select_file(i);
                 return self.update(PrMsg::PrTab(PrTab::Changes).into());
+            }
+            PrMsg::InlineStart(target) => self.prs.start_inline(target),
+            PrMsg::InlineEdit(action) => {
+                if let Some(inline) = self.prs.open.as_mut().and_then(|o| o.inline.as_mut())
+                    && !inline.sending
+                {
+                    inline.content.perform(action);
+                }
+            }
+            PrMsg::InlineCancel => {
+                if let Some(open) = &mut self.prs.open
+                    && !open.inline.as_ref().is_some_and(|i| i.sending)
+                {
+                    open.inline = None;
+                }
+            }
+            PrMsg::InlineSubmit => {
+                let Some((client, forge)) = self.pr_context() else {
+                    return Task::none();
+                };
+                let Some(open) = &mut self.prs.open else {
+                    return Task::none();
+                };
+                let number = open.pr.number;
+                let sha = open.reviewed_sha.clone();
+                let Some(inline) = open.inline.as_mut().filter(|i| !i.sending) else {
+                    return Task::none();
+                };
+                let body = inline.content.text().trim().to_string();
+                if body.is_empty() {
+                    return Task::none();
+                }
+                inline.sending = true;
+                inline.error = None;
+                let target = inline.target.clone();
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        match target {
+                            InlineTarget::Line(line) => {
+                                client.comment_on_line(&forge, number, &sha, &line, &body)
+                            }
+                            InlineTarget::Thread(id, anchor) => {
+                                client.reply(&forge, number, &sha, &id, &anchor, &body)
+                            }
+                        }
+                        .map_err(|e| e.to_string())
+                    }),
+                    move |r| PrMsg::InlineSent(number, r).into(),
+                );
+            }
+            PrMsg::InlineSent(number, result) => {
+                if result.is_ok() {
+                    self.notice = Some(format!("Commented on {}.", self.prs.noun.number(number)));
+                }
+                if self.prs.inline_sent(number, &result) {
+                    return self.load_conversation();
+                }
             }
             PrMsg::ReviewEdit(action) => {
                 // What's being sent stays as it is until that's done.
@@ -118,6 +191,9 @@ impl App {
                 let Some(open) = &mut self.prs.open else {
                     return Task::none();
                 };
+                if open.sending {
+                    return Task::none();
+                }
                 open.sending = true;
                 open.review_error = None;
                 let number = open.pr.number;
@@ -421,7 +497,7 @@ impl App {
         };
         self.prs.noun = Noun::from_client(&client);
         self.prs.merge_methods = client.merge_methods().to_vec();
-        self.prs.verdicts = client.verdicts().to_vec();
+        self.prs.set_client(&client);
         if self
             .prs
             .merge_method

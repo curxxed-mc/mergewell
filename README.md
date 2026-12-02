@@ -51,6 +51,9 @@ Done:
 - [x] Stage / unstage files, hunks and single lines; commit
 - [x] Discard with a backup, amend, undo the last commit
 - [x] Resolve merge and rebase conflicts: pick sides, continue, skip, abort
+- [x] Merge or rebase onto another branch, cherry-pick, revert
+- [x] Search history by message, author or path; file history; blame
+- [x] Authors' emails, coauthors and links to commits on the web
 - [x] Branches: switch, create, rename, delete (locally and on the remote)
 - [x] Stash: when switching branches, manually, and a list of all stashes
 - [x] Auto-refresh when files change on disk
@@ -61,8 +64,8 @@ Done:
 - [x] Git over HTTPS using your signed-in accounts
 - [x] Pull / merge requests: list, view, create, mark ready, merge, close
 - [x] CI checks on pull requests; merging waits for them
-- [x] Review pull requests: read comments and diff threads, comment, approve,
-      request changes (GitLab: comment and approve)
+- [x] Review pull requests: read comments and diff threads, reply, comment on
+      diff lines, approve, request changes (GitLab: no request changes)
 - [x] Keyboard shortcuts (listed in Settings)
 - [x] Recently opened repos; reopens the last one on launch
 - [x] Searchable branch pickers, with site-wide search on big repos
@@ -73,9 +76,6 @@ Done:
 
 Next:
 
-- [ ] Reply to diff threads and comment on diff lines
-- [ ] Branch-to-branch merge and rebase, cherry-pick, revert
-- [ ] History search, file history and blame
 - [ ] Plugins: an embedded scripting language (Lua via `mlua`, or Rhai) for
       custom actions and integrations without recompiling
 

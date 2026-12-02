@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{
-    Space, button, checkbox, column, combo_box, container, row, scrollable, text, text_editor,
-    text_input,
+    Space, button, checkbox, column, combo_box, container, pick_list, row, scrollable, text,
+    text_editor, text_input,
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::{
@@ -14,17 +14,16 @@ use mergewell_core::{
     SwitchMode, UpstreamStatus,
 };
 use mergewell_forge::github::MAX_FILE_BYTES;
-use mergewell_forge::{CommitSummary, FileContent, RepoRef, Tree};
+use mergewell_forge::{FileContent, RepoRef, Tree};
 
 use crate::LocalMsg;
 use crate::Message;
-use crate::browser::{Browser, Tab, tab_button, tab_strip};
+use crate::browser::{Browser, CommitLinks, CommitsExtras, Tab, tab_button, tab_strip};
 use crate::commit::PreparedDiff;
 use crate::conflict_view::ConflictView;
+use crate::history_view::{self, HistoryPanel};
 use crate::hunk_view::{ChangeDiffs, Side};
 use crate::prs::{LocalContext, PrPanel};
-
-const LOG_LIMIT: usize = 50;
 
 /// Widget ids of the commit message boxes.
 pub const COMMIT_SUMMARY: &str = "commit-summary";
@@ -36,6 +35,8 @@ pub enum RepoAction {
     NewBranch,
     RenameBranch,
     DeleteBranch,
+    MergeBranch,
+    RebaseBranch,
     UndoCommit,
     Refresh,
     OpenFolder,
@@ -49,6 +50,8 @@ impl std::fmt::Display for RepoAction {
             Self::NewBranch => "New branch…",
             Self::RenameBranch => "Rename branch…",
             Self::DeleteBranch => "Delete branch…",
+            Self::MergeBranch => "Merge a branch…",
+            Self::RebaseBranch => "Rebase onto a branch…",
             Self::UndoCommit => "Undo last commit",
             Self::Refresh => "Refresh",
             Self::OpenFolder => "Open folder",
@@ -76,6 +79,9 @@ pub struct LocalRepo {
     stashes: Vec<StashEntry>,
     /// Searchable branch picker, rebuilt whenever the repo reloads.
     branch_combo: combo_box::State<BranchOption>,
+    /// Commits with no page on the forge yet.
+    unpushed: std::collections::HashSet<String>,
+    history: HistoryPanel,
     /// The change selected in the Changes tab and its staged and unstaged
     /// diffs, or its conflicts if it's conflicted.
     selected: Option<String>,
@@ -141,6 +147,60 @@ pub enum BranchUi {
     ConfirmPull,
     /// Give up on the merge/rebase in progress?
     ConfirmAbort,
+    /// Merge another branch into this one, or rebase this one onto it.
+    Join {
+        strategy: PullStrategy,
+        options: Vec<String>,
+        target: Option<String>,
+        /// Commits that would be merged in or replayed.
+        commits: usize,
+        /// Of those to be replayed, already pushed.
+        pushed: usize,
+    },
+    /// Cherry-pick or revert a commit?
+    ConfirmApply {
+        apply: Apply,
+        sha: String,
+        summary: String,
+        is_merge: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    CherryPick,
+    Revert,
+}
+
+impl Apply {
+    pub fn label(self) -> &'static str {
+        match self {
+            Apply::CherryPick => "Cherry-pick",
+            Apply::Revert => "Revert",
+        }
+    }
+}
+
+/// Reads commits for the Commits tab. Blocking.
+pub fn read_history(
+    repo: &Repository,
+    request: &history_view::HistoryRequest,
+    limit: usize,
+) -> Result<Vec<mergewell_core::CommitInfo>, String> {
+    let rev = match &request.branch {
+        Some(name) => Some(
+            repo.branch_ref(name)
+                .ok_or_else(|| format!("There's no branch {name} any more."))?,
+        ),
+        None => None,
+    };
+    repo.history(&mergewell_core::HistoryQuery {
+        rev,
+        filter: request.filter.clone(),
+        skip: request.skip,
+        limit,
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// An entry in the branch picker.
@@ -171,14 +231,9 @@ impl LocalRepo {
             (path, size)
         }));
         let commits = repo
-            .log(LOG_LIMIT)?
+            .log(history_view::PAGE)?
             .into_iter()
-            .map(|c| CommitSummary {
-                sha: c.sha,
-                summary: c.summary,
-                author: c.author,
-                date: c.date,
-            })
+            .map(history_view::summary)
             .collect();
         let readme = tree
             .readme()
@@ -202,6 +257,12 @@ impl LocalRepo {
             branches: repo.branches()?,
             stashes: repo.stashes()?,
             branch_combo: combo_box::State::default(),
+            unpushed: if has_commits {
+                repo.unpushed().unwrap_or_default().into_iter().collect()
+            } else {
+                Default::default()
+            },
+            history: HistoryPanel::default(),
             selected: None,
             selected_diffs: None,
             selected_conflict: None,
@@ -234,6 +295,16 @@ impl LocalRepo {
         let mut fresh = Self::load(&self.workdir)?;
         fresh.tab = self.tab;
         fresh.browser.keep_position(&self.browser);
+        // Search results are for the branch they were found on.
+        if fresh.branch == self.branch {
+            fresh.history = self.history.clone();
+            if let Some((request, count)) = fresh.history.plain()
+                && let Ok(repo) = Repository::discover(&fresh.workdir)
+                && let Ok(found) = read_history(&repo, &request, count)
+            {
+                fresh.history.replace(found);
+            }
+        }
         if let Some(path) = &self.selected
             && fresh.changes.iter().any(|c| &c.path == path)
         {
@@ -315,17 +386,67 @@ impl LocalRepo {
         self.selected = Some(path);
     }
 
-    /// How many commits a rebase in progress is replaying.
-    pub fn rebase_total(&self) -> Option<usize> {
+    /// How many commits a rebase in progress is replaying, and onto which.
+    pub fn rebasing(&self) -> Option<(usize, String)> {
         match &self.operation {
-            Some(Operation::Rebase { total, .. }) => Some(*total),
+            Some(Operation::Rebase {
+                total, onto_sha, ..
+            }) => Some((*total, onto_sha.clone())),
             _ => None,
         }
     }
 
-    /// Commits ahead of the upstream, if there is one.
-    pub fn ahead(&self) -> Option<usize> {
-        self.upstream.as_ref().map(|u| u.ahead)
+    pub fn history_mut(&mut self) -> &mut HistoryPanel {
+        &mut self.history
+    }
+
+    pub fn history(&self) -> &HistoryPanel {
+        &self.history
+    }
+
+    pub fn browser(&self) -> &Browser {
+        &self.browser
+    }
+
+    /// Other branches, as the branch picker names them.
+    pub fn other_branches(&self) -> Vec<String> {
+        self.branches
+            .local
+            .iter()
+            .filter(|b| !b.is_current)
+            .map(|b| b.name.clone())
+            .chain(self.branches.remote_only.iter().cloned())
+            .collect()
+    }
+
+    /// A branch is checked out with nothing half done: it can be merged
+    /// into, rebased, cherry-picked onto.
+    pub fn can_join(&self) -> bool {
+        self.branch.is_some() && self.has_commits && self.operation.is_none()
+    }
+
+    /// Cherry-pick or revert for the open commit, whichever makes sense.
+    fn commit_actions(&self, free: bool) -> Option<Element<'_, Message>> {
+        let detail = self.browser.open_commit()?;
+        let apply = match detail.on_head? {
+            true => Apply::Revert,
+            false => Apply::CherryPick,
+        };
+        Some(
+            button(text(format!("{}…", apply.label())).size(13))
+                .style(button::secondary)
+                .padding([5, 10])
+                .on_press_maybe((free && self.can_join()).then(|| {
+                    LocalMsg::ApplyStart(
+                        apply,
+                        detail.sha.clone(),
+                        detail.summary().to_string(),
+                        detail.parents.len() > 1,
+                    )
+                    .into()
+                }))
+                .into(),
+        )
     }
 
     /// "merge", "rebase", "cherry-pick" or "revert", for messages.
@@ -592,6 +713,14 @@ impl LocalRepo {
             (RepoAction::NewBranch, free && self.has_commits),
             (RepoAction::RenameBranch, free && self.branch.is_some()),
             (RepoAction::DeleteBranch, free && self.branch.is_some()),
+            (
+                RepoAction::MergeBranch,
+                free && self.can_join() && !self.other_branches().is_empty(),
+            ),
+            (
+                RepoAction::RebaseBranch,
+                free && self.can_join() && !self.other_branches().is_empty(),
+            ),
             (RepoAction::UndoCommit, free && self.can_undo_commit()),
             (RepoAction::Refresh, idle),
             (RepoAction::OpenFolder, true),
@@ -644,8 +773,19 @@ impl LocalRepo {
         let tabs = tab_strip(tabs, meta);
 
         let body = match self.tab {
-            Tab::Files => self.browser.files_view(None),
-            Tab::Commits => self.browser.commits_view(),
+            Tab::Files => self.browser.files_view(None, true),
+            Tab::Commits => self.browser.commits_view(CommitsExtras {
+                links: self.forge.as_ref().map(|forge| CommitLinks {
+                    forge,
+                    unpushed: Some(&self.unpushed),
+                }),
+                header: self
+                    .has_commits
+                    .then(|| self.history.header(self.other_branches())),
+                results: self.history.results(),
+                footer: self.history.footer(self.browser.commits().len()),
+                actions: self.commit_actions(idle && *draft.branch_ui == BranchUi::Idle),
+            }),
             Tab::Changes => self.changes_view(idle, draft),
             Tab::Stashes => self.stashes_view(idle, draft.branch_ui),
             Tab::PullRequests => draft.prs.view(
@@ -751,7 +891,7 @@ impl LocalRepo {
         ]
         .spacing(8)
         .align_y(iced::Center);
-        if matches!(op, Operation::Rebase { .. }) {
+        if !matches!(op, Operation::Merge { .. }) {
             bar = bar.push(
                 button(text("Skip this commit").size(13))
                     .style(button::secondary)
@@ -973,6 +1113,89 @@ impl LocalRepo {
                 .align_y(iced::Center)
                 .into(),
             ),
+            BranchUi::Join {
+                strategy,
+                options,
+                target,
+                commits,
+                pushed,
+            } => {
+                let here = current.unwrap_or("this branch");
+                let rebase = *strategy == PullStrategy::Rebase;
+                let n = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+                let about = match target {
+                    None if rebase => format!("Replay {here}'s commits on top of which branch?"),
+                    None => format!("Merge which branch into {here}?"),
+                    Some(t) if rebase && *commits == 0 => {
+                        format!("{here} has no commits of its own: it moves up to {t}.")
+                    }
+                    Some(t) if rebase => format!("Replay {} of {here} on top of {t}.", n(*commits)),
+                    Some(t) if *commits == 0 => format!("{here} already has everything on {t}."),
+                    Some(t) => format!("Merge {} from {t} into {here}.", n(*commits)),
+                };
+                let mut c = column![
+                    row![
+                        text(about).size(13).width(Fill),
+                        pick_list(options.as_slice(), target.clone(), |b| {
+                            LocalMsg::JoinTarget(b).into()
+                        })
+                        .placeholder("Pick a branch")
+                        .text_size(13)
+                        .padding([5, 10]),
+                        button(text(if rebase { "Rebase" } else { "Merge" }).size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(
+                                (idle && target.is_some() && (rebase || *commits > 0))
+                                    .then(|| LocalMsg::JoinConfirm.into())
+                            ),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                ]
+                .spacing(6);
+                if rebase && *pushed > 0 {
+                    c = c.push(
+                        text(format!(
+                            "{} already pushed. Rebasing rewrites them, and the remote then only takes a force push, which Mergewell doesn't do.",
+                            match pushed {
+                                1 => "1 of those is".to_string(),
+                                n => format!("{n} of those are"),
+                            }
+                        ))
+                        .size(12)
+                        .style(text::danger),
+                    );
+                }
+                Some(c.into())
+            }
+            BranchUi::ConfirmApply {
+                apply,
+                summary,
+                is_merge,
+                ..
+            } => {
+                let here = current.unwrap_or("this branch");
+                let mut question = match apply {
+                    Apply::CherryPick => format!("Copy \u{201c}{summary}\u{201d} onto {here} as a new commit?"),
+                    Apply::Revert => format!("Add a commit to {here} that undoes \u{201c}{summary}\u{201d}?"),
+                };
+                if *is_merge {
+                    question.push_str(" It's a merge: its changes are those since its first parent.");
+                }
+                Some(
+                    row![
+                        text(question).size(13).width(Fill),
+                        button(text(apply.label()).size(13))
+                            .padding([5, 10])
+                            .on_press_maybe(idle.then(|| LocalMsg::ApplyConfirm.into())),
+                        small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center)
+                    .into(),
+                )
+            }
             BranchUi::ConfirmDiscardAll => {
                 let n = self.changes.len();
                 Some(
