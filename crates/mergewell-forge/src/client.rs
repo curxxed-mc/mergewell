@@ -11,6 +11,7 @@ use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
 use crate::gitlab::GitLabBrowser;
 use crate::languages::{self, LanguageShare};
+use crate::review::{Conversation, Verdict};
 use crate::{ForgeError, ForgeKind, RepoRef};
 
 #[derive(Clone)]
@@ -150,6 +151,41 @@ impl ForgeClient {
         }
     }
 
+    /// A pull request's comments, reviews and diff threads.
+    pub fn conversation(&self, r: &RepoRef, number: u64) -> Result<Conversation, ForgeError> {
+        match self {
+            Self::GitHub(c) => c.conversation(&r.owner, &r.name, number),
+            Self::GitLab(c) => c.conversation(&r.full_name(), number),
+            Self::Forgejo(c) => c.conversation(&r.owner, &r.name, number),
+        }
+    }
+
+    /// Comments on or reviews a pull request. A review is for `sha`, the
+    /// commit that was looked at.
+    pub fn submit_review(
+        &self,
+        r: &RepoRef,
+        number: u64,
+        sha: &str,
+        verdict: Verdict,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.submit_review(&r.owner, &r.name, number, sha, verdict, body),
+            Self::GitLab(c) => c.submit_review(&r.full_name(), number, sha, verdict, body),
+            Self::Forgejo(c) => c.submit_review(&r.owner, &r.name, number, sha, verdict, body),
+        }
+    }
+
+    /// What this forge's API lets you say. GitLab has no plain way to
+    /// request changes.
+    pub fn verdicts(&self) -> &'static [Verdict] {
+        match self {
+            Self::GitLab(_) => &[Verdict::Comment, Verdict::Approve],
+            _ => &[Verdict::Comment, Verdict::Approve, Verdict::RequestChanges],
+        }
+    }
+
     pub fn create_pull_request(
         &self,
         r: &RepoRef,
@@ -256,6 +292,53 @@ mod tests {
                 }
                 Err(e) => println!("{}: error: {e}", account.host),
             }
+        }
+    }
+
+    /// Busy public conversations (read-only), with your accounts.
+    /// `cargo test -p mergewell-forge reads_conversations -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn reads_conversations() {
+        use crate::{Entry, ForgeKind, GitHubBrowser};
+        let store = AccountStore::load(AccountStore::default_path());
+        let token = |kind| {
+            let account = store.accounts().iter().find(|a| a.kind == kind)?;
+            account.token().ok()
+        };
+        let mut clients = vec![
+            (
+                ForgeClient::GitHub(GitHubBrowser::from_env()),
+                "https://github.com/rust-lang/rust",
+                166510,
+            ),
+            (
+                ForgeClient::new(ForgeKind::Forgejo, "codeberg.org", None),
+                "https://codeberg.org/forgejo/forgejo",
+                4767,
+            ),
+        ];
+        match token(ForgeKind::GitLab) {
+            Some(t) => clients.push((
+                ForgeClient::new(ForgeKind::GitLab, "gitlab.com", Some(t)),
+                "https://gitlab.com/gitlab-org/gitlab-shell",
+                1000,
+            )),
+            None => println!("no GitLab account: skipped"),
+        }
+        for (client, url, number) in clients {
+            let c = client
+                .conversation(&crate::detect(url).unwrap(), number)
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            let count = |f: fn(&Entry) -> bool| c.entries.iter().filter(|e| f(e)).count();
+            println!(
+                "{url}: {} comments, {} reviews, {} threads, truncated: {}",
+                count(|e| matches!(e, Entry::Comment(_))),
+                count(|e| matches!(e, Entry::Review { .. })),
+                count(|e| matches!(e, Entry::Thread { .. })),
+                c.truncated
+            );
+            assert!(!c.entries.is_empty(), "{url}");
         }
     }
 

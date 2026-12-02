@@ -155,7 +155,7 @@ impl CommitView {
                     .get(self.selected)
                     .and_then(|c| c.as_ref())
                     .and_then(|c| c.as_deref());
-                file_diff_view(file, lines, colored)
+                file_diff_view(file, lines, colored, None, |_| None)
             }
             _ => text("").into(),
         };
@@ -186,14 +186,43 @@ impl PreparedDiff {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        file_diff_view(&self.file, &self.lines, self.colored.as_deref())
+        self.view_with(None, |_| None)
     }
+
+    /// The diff, with whatever `after` gives shown below a line and `top`
+    /// above them all.
+    pub fn view_with<'a>(
+        &'a self,
+        top: Option<Element<'a, Message>>,
+        after: impl Fn(&DiffLine) -> Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        file_diff_view(&self.file, &self.lines, self.colored.as_deref(), top, after)
+    }
+
+    /// Whether the shown part of the diff has this line.
+    pub fn has_line(&self, old_side: bool, line: u32) -> bool {
+        self.lines
+            .iter()
+            .take(MAX_DIFF_LINES)
+            .any(|l| at(l, old_side, line))
+    }
+
+    pub fn path(&self) -> &str {
+        &self.file.path
+    }
+}
+
+/// Whether a diff line is line `line` of the old or new file.
+pub(crate) fn at(l: &DiffLine, old_side: bool, line: u32) -> bool {
+    (if old_side { l.old } else { l.new }) == Some(line)
 }
 
 fn file_diff_view<'a>(
     file: &'a FileDiff,
     lines: &'a [DiffLine],
     colored: Option<&'a [highlight::Line]>,
+    top: Option<Element<'a, Message>>,
+    after: impl Fn(&DiffLine) -> Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let title = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
@@ -216,6 +245,7 @@ fn file_diff_view<'a>(
         let mut col = column![].spacing(0);
         for (i, line) in lines.iter().take(MAX_DIFF_LINES).enumerate() {
             col = col.push(diff_line(line, colored.and_then(|c| c.get(i)), false));
+            col = col.push(after(line));
         }
         if total > MAX_DIFF_LINES {
             col = col.push(
@@ -233,7 +263,12 @@ fn file_diff_view<'a>(
         scrollable(col).height(Fill).width(Fill).into()
     };
 
-    column![header, body].spacing(8).width(Fill).into()
+    column![header]
+        .push(top)
+        .push(body)
+        .spacing(8)
+        .width(Fill)
+        .into()
 }
 
 /// One diff line: old and new line numbers, then the coloured text on a

@@ -3,9 +3,9 @@
 use iced::Task;
 use iced::widget::text_editor;
 use mergewell_core::{Repository, SwitchMode};
-use mergewell_forge::{ForgeClient, RepoRef};
+use mergewell_forge::{ForgeClient, RepoRef, Verdict};
 
-use crate::prs::{NewPrForm, Noun, PrAction};
+use crate::prs::{NewPrForm, Noun, PrAction, PrTab};
 use crate::{App, LocalMsg, Message, View, in_background};
 
 /// Pull/merge requests: listing, reviewing, creating, and acting on them.
@@ -16,6 +16,14 @@ pub enum PrMsg {
     OpenPr(u64),
     PrFilesLoaded(u64, Result<Vec<mergewell_core::FileDiff>, String>),
     ClosePr,
+    PrTab(PrTab),
+    ConversationLoaded(u64, Result<mergewell_forge::Conversation, String>),
+    /// Show a file in the Changes tab (from a thread on it).
+    ShowPrFile(usize),
+    ReviewEdit(text_editor::Action),
+    ReviewSubmit(Verdict),
+    /// Sending finished; the number is the PR it was for.
+    ReviewSent(u64, Verdict, Result<(), String>),
     SelectPrFile(usize),
     CheckoutPr(u64),
     NewPrStart,
@@ -71,7 +79,7 @@ impl App {
                         }),
                         |(n, files)| Message::Prs(PrMsg::PrFilesLoaded(n, files)),
                     );
-                    return Task::batch([files, self.load_checks()]);
+                    return Task::batch([files, self.load_checks(), self.load_conversation()]);
                 }
             }
             PrMsg::PrFilesLoaded(number, files) => self.prs.files_loaded(number, files),
@@ -82,7 +90,62 @@ impl App {
                     return self.load_checks();
                 }
             }
-            PrMsg::ClosePr => self.prs.open = None,
+            PrMsg::ClosePr => self.prs.close_pr(),
+            PrMsg::PrTab(tab) => {
+                if let Some(open) = &mut self.prs.open {
+                    open.tab = tab;
+                }
+            }
+            PrMsg::ConversationLoaded(number, result) => {
+                self.prs.conversation_loaded(number, result)
+            }
+            PrMsg::ShowPrFile(i) => {
+                self.prs.select_file(i);
+                return self.update(PrMsg::PrTab(PrTab::Changes).into());
+            }
+            PrMsg::ReviewEdit(action) => {
+                // What's being sent stays as it is until that's done.
+                if let Some(open) = &mut self.prs.open
+                    && !open.sending
+                {
+                    open.draft.perform(action);
+                }
+            }
+            PrMsg::ReviewSubmit(verdict) => {
+                let Some((client, forge)) = self.pr_context() else {
+                    return Task::none();
+                };
+                let Some(open) = &mut self.prs.open else {
+                    return Task::none();
+                };
+                open.sending = true;
+                open.review_error = None;
+                let number = open.pr.number;
+                let sha = open.reviewed_sha.clone();
+                let body = open.draft.text().trim().to_string();
+                self.clear_messages();
+                return Task::perform(
+                    in_background(move || {
+                        client
+                            .submit_review(&forge, number, &sha, verdict, &body)
+                            .map_err(|e| e.to_string())
+                    }),
+                    move |r| PrMsg::ReviewSent(number, verdict, r).into(),
+                );
+            }
+            PrMsg::ReviewSent(number, verdict, result) => {
+                let label = self.prs.noun.number(number);
+                if result.is_ok() {
+                    self.notice = Some(match verdict {
+                        Verdict::Comment => format!("Commented on {label}."),
+                        Verdict::Approve => format!("Approved {label}."),
+                        Verdict::RequestChanges => format!("Requested changes on {label}."),
+                    });
+                }
+                if self.prs.review_sent(number, &result) {
+                    return self.load_conversation();
+                }
+            }
             PrMsg::SelectPrFile(i) => self.prs.select_file(i),
             PrMsg::CheckoutPr(number) => {
                 let View::Local(local) = &self.view else {
@@ -322,6 +385,24 @@ impl App {
         )
     }
 
+    /// Loads the open PR's comments and reviews in the background.
+    fn load_conversation(&self) -> Task<Message> {
+        let (Some(number), Some((client, forge))) = (
+            self.prs.open.as_ref().map(|o| o.pr.number),
+            self.pr_context(),
+        ) else {
+            return Task::none();
+        };
+        Task::perform(
+            in_background(move || {
+                client
+                    .conversation(&forge, number)
+                    .map_err(|e| e.to_string())
+            }),
+            move |r| PrMsg::ConversationLoaded(number, r).into(),
+        )
+    }
+
     /// The forge client and repo behind the open repository's PRs.
     pub(crate) fn pr_context(&self) -> Option<(ForgeClient, RepoRef)> {
         match &self.view {
@@ -340,6 +421,7 @@ impl App {
         };
         self.prs.noun = Noun::from_client(&client);
         self.prs.merge_methods = client.merge_methods().to_vec();
+        self.prs.verdicts = client.verdicts().to_vec();
         if self
             .prs
             .merge_method

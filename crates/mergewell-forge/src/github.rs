@@ -14,11 +14,14 @@ use crate::browse::{
     AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
     PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
+use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
 const HOST: &str = "github.com";
+/// Page limit for long lists.
+const MAX_LIST_PAGES: u32 = 10;
 /// Files larger than this aren't shown inline.
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
@@ -209,6 +212,70 @@ impl GitHubBrowser {
             }
         }
         Ok(map_files(files))
+    }
+
+    /// Every page of a list (100 at a time), and whether it was cut short.
+    fn get_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<T>, bool), ForgeError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let batch: Vec<T> = self.get_json(&format!("{url}?per_page=100&page={page}"))?;
+            let full = batch.len() == 100;
+            out.extend(batch);
+            if !full {
+                return Ok((out, false));
+            }
+        }
+        Ok((out, true))
+    }
+
+    /// Comments, reviews and diff threads (three lists on GitHub).
+    pub fn conversation(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Conversation, ForgeError> {
+        let repo = format!("{API}/repos/{owner}/{name}");
+        let (comments, more1) = self.get_pages(&format!("{repo}/issues/{number}/comments"))?;
+        let (reviews, more2) = self.get_pages(&format!("{repo}/pulls/{number}/reviews"))?;
+        let (inline, more3) = self.get_pages(&format!("{repo}/pulls/{number}/comments"))?;
+        Ok(Conversation::new(
+            map_conversation(comments, reviews, inline),
+            more1 || more2 || more3,
+        ))
+    }
+
+    pub fn submit_review(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        sha: &str,
+        verdict: Verdict,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let repo = format!("{API}/repos/{owner}/{name}");
+        let event = match verdict {
+            Verdict::Comment => {
+                self.send_json(
+                    "POST",
+                    &format!("{repo}/issues/{number}/comments"),
+                    &serde_json::json!({ "body": body }),
+                )?;
+                return Ok(());
+            }
+            Verdict::Approve => "APPROVE",
+            Verdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        self.send_json(
+            "POST",
+            &format!("{repo}/pulls/{number}/reviews"),
+            &serde_json::json!({ "event": event, "body": body, "commit_id": sha }),
+        )?;
+        Ok(())
     }
 
     pub fn create_pull_request(
@@ -562,6 +629,66 @@ fn map_files(files: Vec<ApiCommitFile>) -> Vec<FileDiff> {
         .collect()
 }
 
+fn note(user: Option<ApiUser>, created: Option<String>, body: Option<String>) -> Note {
+    Note {
+        // GitHub shows deleted accounts as "ghost".
+        author: user.map_or_else(|| "ghost".into(), |u| u.login),
+        created: created.unwrap_or_default(),
+        body: body.unwrap_or_default(),
+    }
+}
+
+fn map_conversation(
+    comments: Vec<ApiComment>,
+    reviews: Vec<ApiReview>,
+    inline: Vec<ApiInline>,
+) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = comments
+        .into_iter()
+        .map(|c| Entry::Comment(note(c.user, c.created_at, c.body)))
+        .collect();
+    for r in reviews {
+        let state = match r.state.as_str() {
+            "APPROVED" => ReviewState::Approved,
+            "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+            "DISMISSED" => ReviewState::Dismissed,
+            "COMMENTED" => ReviewState::Commented,
+            _ => continue, // PENDING: your own, not submitted yet
+        };
+        let note = note(r.user, r.submitted_at, r.body);
+        // An empty "commented" review only carries diff comments.
+        if state != ReviewState::Commented || !note.body.trim().is_empty() {
+            entries.push(Entry::Review { note, state });
+        }
+    }
+    // Replies name the thread's first comment; they come after it.
+    let mut threads: Vec<(u64, Entry)> = Vec::new();
+    for c in inline {
+        let n = note(c.user, c.created_at, c.body);
+        let root = c.in_reply_to_id.unwrap_or(c.id);
+        if let Some((_, Entry::Thread { notes, .. })) =
+            threads.iter_mut().find(|(id, _)| *id == root)
+        {
+            notes.push(n);
+            continue;
+        }
+        threads.push((
+            root,
+            Entry::Thread {
+                anchor: Anchor {
+                    path: c.path,
+                    line: c.line,
+                    old_side: c.side.as_deref() == Some("LEFT"),
+                },
+                resolved: false, // only GitHub's GraphQL API says
+                notes: vec![n],
+            },
+        ));
+    }
+    entries.extend(threads.into_iter().map(|(_, e)| e));
+    entries
+}
+
 fn request_error(message: String) -> ForgeError {
     ForgeError::Request {
         host: HOST.into(),
@@ -621,6 +748,33 @@ struct ApiGitAuthor {
 #[derive(Deserialize)]
 struct ApiUser {
     login: String,
+}
+
+#[derive(Deserialize)]
+struct ApiComment {
+    user: Option<ApiUser>,
+    created_at: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiReview {
+    user: Option<ApiUser>,
+    state: String,
+    submitted_at: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiInline {
+    id: u64,
+    in_reply_to_id: Option<u64>,
+    user: Option<ApiUser>,
+    created_at: Option<String>,
+    body: Option<String>,
+    path: String,
+    line: Option<u32>,
+    side: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -729,6 +883,40 @@ mod tests {
         assert_eq!(encode_path("src/main.rs"), "src/main.rs");
         assert_eq!(encode_path("docs/my file#1.md"), "docs/my%20file%231.md");
         assert_eq!(encode_path("feature/ü"), "feature/%C3%BC");
+    }
+
+    #[test]
+    fn maps_a_conversation() {
+        let comments = serde_json::from_str(
+            r#"[{"user":{"login":"ann"},"created_at":"2026-01-02T00:00:00Z","body":"hi"}]"#,
+        )
+        .unwrap();
+        let reviews = serde_json::from_str(
+            r#"[{"user":{"login":"bob"},"state":"COMMENTED","submitted_at":"2026-01-01T00:00:00Z","body":""},
+                {"user":{"login":"bob"},"state":"PENDING","body":"draft"},
+                {"user":null,"state":"APPROVED","submitted_at":"2026-01-04T00:00:00Z","body":""}]"#,
+        )
+        .unwrap();
+        let inline = serde_json::from_str(
+            r#"[{"id":1,"user":{"login":"bob"},"created_at":"2026-01-01T00:00:00Z","body":"why?","path":"a.rs","line":4,"side":"LEFT"},
+                {"id":2,"in_reply_to_id":1,"user":{"login":"ann"},"created_at":"2026-01-03T00:00:00Z","body":"because","path":"a.rs","line":4,"side":"LEFT"},
+                {"id":3,"user":{"login":"bob"},"created_at":"2026-01-05T00:00:00Z","body":"old","path":"b.rs","line":null,"side":"RIGHT"}]"#,
+        )
+        .unwrap();
+        let c = Conversation::new(map_conversation(comments, reviews, inline), false);
+        // The empty and the pending review are left out; oldest first.
+        assert_eq!(c.entries.len(), 4, "{c:?}");
+        let Entry::Thread { anchor, notes, .. } = &c.entries[0] else {
+            panic!("{c:?}")
+        };
+        assert!(anchor.old_side && anchor.line == Some(4));
+        assert_eq!(notes.len(), 2);
+        assert!(matches!(&c.entries[1], Entry::Comment(n) if n.body == "hi"));
+        assert!(matches!(
+            &c.entries[2],
+            Entry::Review { note, state: ReviewState::Approved } if note.author == "ghost"
+        ));
+        assert_eq!(c.threads("b.rs").count(), 1);
     }
 
     /// Hits the real API (3–4 requests). `cargo test -p mergewell-forge -- --ignored`
