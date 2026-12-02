@@ -20,6 +20,13 @@ A lightweight desktop Git client written in Rust, with built-in support for
 | `crates/mergewell-core` | Local Git operations. Reads via [gitoxide](https://github.com/GitoxideLabs/gitoxide); writes shell out to `git` so your config, credentials, SSH keys and hooks just work. |
 | `crates/mergewell-forge` | The `Forge` trait and GitHub / GitLab / Forgejo backends, plus remote URL detection. |
 
+## Download
+
+Prebuilt Linux `x86_64` packages (glibc 2.35+) are available on the [Releases](https://github.com/curxxed-mc/mergewell/releases) page:
+
+- **AppImage:** `chmod +x Mergewell-*-x86_64.AppImage` and run directly
+- **Debian / Ubuntu (`.deb`):** `sudo apt install ./mergewell_*_amd64.deb`
+
 ## Building
 
 Requires Rust (stable) and `git` on your `PATH`.
