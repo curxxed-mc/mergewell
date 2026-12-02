@@ -26,7 +26,7 @@ pub use client::ForgeClient;
 pub use github::GitHubBrowser;
 pub use languages::LanguageShare;
 pub use remote::{RepoRef, detect, detect_with};
-pub use review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
+pub use review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 
 use std::fmt;
 

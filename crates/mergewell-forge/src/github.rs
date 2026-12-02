@@ -14,8 +14,8 @@ use crate::browse::{
     AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
     PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
-use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
+use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
@@ -293,6 +293,48 @@ impl GitHubBrowser {
         Ok(())
     }
 
+    pub fn reply(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        thread: &str,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let api = &self.api;
+        self.send_json(
+            "POST",
+            &format!("{api}/repos/{owner}/{name}/pulls/{number}/comments/{thread}/replies"),
+            &serde_json::json!({ "body": body }),
+        )?;
+        Ok(())
+    }
+
+    pub fn comment_on_line(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        sha: &str,
+        line: &LineRef,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let api = &self.api;
+        let at = line.anchor();
+        self.send_json(
+            "POST",
+            &format!("{api}/repos/{owner}/{name}/pulls/{number}/comments"),
+            &serde_json::json!({
+                "body": body,
+                "commit_id": sha,
+                "path": at.path,
+                "line": at.line,
+                "side": if at.old_side { "LEFT" } else { "RIGHT" },
+            }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         owner: &str,
@@ -427,6 +469,8 @@ impl GitHubBrowser {
                     .unwrap_or_default()
                     .to_string(),
                 author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+                email: c.commit.author.email,
+                coauthors: coauthors(&c.commit.message),
                 date: c
                     .commit
                     .author
@@ -453,6 +497,8 @@ impl GitHubBrowser {
             files,
             message: c.commit.message.trim_end().to_string(),
             author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+            email: c.commit.author.email,
+            on_head: None,
             date: c
                 .commit
                 .author
@@ -697,6 +743,7 @@ fn map_conversation(
         threads.push((
             root,
             Entry::Thread {
+                id: root.to_string(),
                 anchor: Anchor {
                     path: c.path,
                     line: c.line,
@@ -764,6 +811,8 @@ struct ApiCommitDetail {
 #[derive(Deserialize)]
 struct ApiGitAuthor {
     name: String,
+    #[serde(default)]
+    email: String,
     date: String,
 }
 
@@ -974,6 +1023,34 @@ mod tests {
         assert_eq!(
             sent[2].body,
             serde_json::json!({ "event": "REQUEST_CHANGES", "body": "fix", "commit_id": "abc" })
+        );
+    }
+
+    #[test]
+    fn replies_and_comments_on_lines() {
+        let server = Server::start(&[(201, "{}"), (201, "{}"), (201, "{}")]);
+        let gh = local(&server.url);
+        gh.reply("o", "r", 7, "99", "yes").unwrap();
+        for (old, new) in [(Some(4), Some(5)), (Some(4), None)] {
+            let line = LineRef {
+                path: "a.rs".into(),
+                old_path: None,
+                old,
+                new,
+            };
+            gh.comment_on_line("o", "r", 7, "abc", &line, "hm").unwrap();
+        }
+        let sent = server.finish();
+        assert_eq!(sent[0].what, "POST /repos/o/r/pulls/7/comments/99/replies");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "yes" }));
+        assert_eq!(sent[1].what, "POST /repos/o/r/pulls/7/comments");
+        assert_eq!(
+            sent[1].body,
+            serde_json::json!({ "body": "hm", "commit_id": "abc", "path": "a.rs", "line": 5, "side": "RIGHT" })
+        );
+        assert_eq!(
+            sent[2].body,
+            serde_json::json!({ "body": "hm", "commit_id": "abc", "path": "a.rs", "line": 4, "side": "LEFT" })
         );
     }
 

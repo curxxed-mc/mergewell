@@ -1,5 +1,7 @@
 //! Forge-neutral types for browsing a repository without cloning it.
 
+use mergewell_core::Person;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoInfo {
     pub full_name: String,
@@ -32,6 +34,10 @@ pub struct CommitSummary {
     pub summary: String,
     /// Forge username if linked, otherwise the Git author name.
     pub author: String,
+    /// As recorded in the commit; may be a noreply address.
+    pub email: String,
+    /// From the message's `Co-authored-by:` lines.
+    pub coauthors: Vec<Person>,
     /// `YYYY-MM-DD`.
     pub date: String,
 }

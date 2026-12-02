@@ -9,9 +9,9 @@ use crate::browse::{
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
-use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
+use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, FileDiff, diff};
+use mergewell_core::{CommitDetail, FileDiff, coauthors, diff};
 
 const MAX_TREE_PAGES: u32 = 20; // 1,000 entries per page
 /// Diffs bigger than this are cut off.
@@ -229,6 +229,8 @@ impl ForgejoBrowser {
                     .unwrap_or_default()
                     .to_string(),
                 author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
+                email: c.commit.author.email,
+                coauthors: coauthors(&c.commit.message),
                 date: c
                     .commit
                     .author
@@ -274,6 +276,8 @@ impl ForgejoBrowser {
                 .author
                 .map(|a| a.login)
                 .unwrap_or(c.base.commit.author.name),
+            email: c.base.commit.author.email,
+            on_head: None,
             date: c
                 .base
                 .commit
@@ -456,6 +460,43 @@ impl ForgejoBrowser {
             "POST",
             &format!("{repo}/pulls/{number}/reviews"),
             &serde_json::json!({ "event": event, "body": body, "commit_id": sha }),
+        )?;
+        Ok(())
+    }
+
+    /// A comment on a line is a review with just that; one on a line that
+    /// already has some joins their thread.
+    pub fn comment_on_line(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        sha: &str,
+        line: &LineRef,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let at = line.anchor();
+        let number_on = |old_side| {
+            if at.old_side == old_side {
+                at.line.unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        self.http.send_json(
+            "POST",
+            &format!("{}/pulls/{number}/reviews", self.repo_url(owner, name)),
+            &serde_json::json!({
+                "event": "COMMENT",
+                "body": "",
+                "commit_id": sha,
+                "comments": [{
+                    "path": at.path,
+                    "body": body,
+                    "old_position": number_on(true),
+                    "new_position": number_on(false),
+                }],
+            }),
         )?;
         Ok(())
     }
@@ -657,6 +698,7 @@ fn map_conversation(
             notes.push(n);
         } else {
             threads.push(Entry::Thread {
+                id: String::new(),
                 anchor: here,
                 resolved: c.resolver.is_some(),
                 notes: vec![n],
@@ -683,6 +725,8 @@ struct ApiCommitDetail {
 #[derive(Deserialize)]
 struct ApiGitAuthor {
     name: String,
+    #[serde(default)]
+    email: String,
     date: String,
 }
 
@@ -740,6 +784,36 @@ mod tests {
     }
 
     #[test]
+    fn comments_on_lines() {
+        let server = Server::start(&[(200, "{}"), (200, "{}")]);
+        let fj = ForgejoBrowser {
+            api: server.url.clone(),
+            ..ForgejoBrowser::new("forgejo.test", Some("secret".into()))
+        };
+        for (old, new) in [(Some(4), Some(5)), (Some(4), None)] {
+            let line = LineRef {
+                path: "a.rs".into(),
+                old_path: None,
+                old,
+                new,
+            };
+            fj.comment_on_line("o", "r", 7, "abc", &line, "hm").unwrap();
+        }
+        let sent = server.finish();
+        assert_eq!(sent[0].what, "POST /repos/o/r/pulls/7/reviews");
+        assert_eq!(
+            sent[0].body,
+            serde_json::json!({ "event": "COMMENT", "body": "", "commit_id": "abc", "comments": [
+                { "path": "a.rs", "body": "hm", "old_position": 0, "new_position": 5 }
+            ]})
+        );
+        assert_eq!(
+            sent[1].body["comments"][0],
+            serde_json::json!({ "path": "a.rs", "body": "hm", "old_position": 4, "new_position": 0 })
+        );
+    }
+
+    #[test]
     fn maps_a_conversation() {
         let comments = serde_json::from_str(
             r#"[{"user":{"login":"ann"},"created_at":"2026-01-01T00:00:00Z","body":"hi"}]"#,
@@ -767,6 +841,7 @@ mod tests {
             }
         ));
         let Entry::Thread {
+            id: _,
             anchor,
             resolved,
             notes,

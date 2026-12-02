@@ -20,6 +20,15 @@ impl RepoRef {
     pub fn web_url(&self) -> String {
         format!("https://{}/{}", self.host, self.full_name())
     }
+
+    /// A commit's page.
+    pub fn commit_url(&self, sha: &str) -> String {
+        let dash = match self.kind {
+            ForgeKind::GitLab => "/-",
+            _ => "",
+        };
+        format!("{}{dash}/commit/{sha}", self.web_url())
+    }
 }
 
 /// Identifies the forge and repository from a remote URL.
@@ -101,6 +110,23 @@ mod tests {
         assert_eq!(
             (r.kind, r.host.as_str(), r.owner.as_str(), r.name.as_str()),
             (kind, host, owner, name)
+        );
+    }
+
+    #[test]
+    fn commit_pages() {
+        let url = |u: &str| super::detect(u).unwrap().commit_url("abc");
+        assert_eq!(
+            url("https://github.com/o/r"),
+            "https://github.com/o/r/commit/abc"
+        );
+        assert_eq!(
+            url("git@codeberg.org:o/r.git"),
+            "https://codeberg.org/o/r/commit/abc"
+        );
+        assert_eq!(
+            url("https://gitlab.com/g/s/r"),
+            "https://gitlab.com/g/s/r/-/commit/abc"
         );
     }
 

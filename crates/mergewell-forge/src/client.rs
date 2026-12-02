@@ -11,7 +11,7 @@ use crate::forgejo::ForgejoBrowser;
 use crate::github::GitHubBrowser;
 use crate::gitlab::GitLabBrowser;
 use crate::languages::{self, LanguageShare};
-use crate::review::{Conversation, Verdict};
+use crate::review::{Anchor, Conversation, LineRef, Verdict};
 use crate::{ForgeError, ForgeKind, RepoRef};
 
 #[derive(Clone)]
@@ -174,6 +174,63 @@ impl ForgeClient {
             Self::GitHub(c) => c.submit_review(&r.owner, &r.name, number, sha, verdict, body),
             Self::GitLab(c) => c.submit_review(&r.full_name(), number, sha, verdict, body),
             Self::Forgejo(c) => c.submit_review(&r.owner, &r.name, number, sha, verdict, body),
+        }
+    }
+
+    /// Adds to a diff thread. `sha` is the commit that was looked at.
+    pub fn reply(
+        &self,
+        r: &RepoRef,
+        number: u64,
+        sha: &str,
+        thread: &str,
+        anchor: &Anchor,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.reply(&r.owner, &r.name, number, thread, body),
+            Self::GitLab(c) => c.reply(&r.full_name(), number, thread, body),
+            // Forgejo has no threads to reply to, only comments on a line.
+            Self::Forgejo(c) => {
+                let line = anchor.line.ok_or_else(|| ForgeError::Request {
+                    host: r.host.clone(),
+                    message: "this thread's line is gone, so it can't be replied to here".into(),
+                })?;
+                let (old, new) = if anchor.old_side {
+                    (Some(line), None)
+                } else {
+                    (None, Some(line))
+                };
+                let line = LineRef {
+                    path: anchor.path.clone(),
+                    old_path: None,
+                    old,
+                    new,
+                };
+                c.comment_on_line(&r.owner, &r.name, number, sha, &line, body)
+            }
+        }
+    }
+
+    /// Whether [`ForgeClient::reply`] can work on a thread there.
+    pub fn can_reply(&self, anchor: &Anchor) -> bool {
+        !matches!(self, Self::Forgejo(_)) || anchor.line.is_some()
+    }
+
+    /// Starts a thread on a line of the diff at `sha`, the commit that was
+    /// looked at.
+    pub fn comment_on_line(
+        &self,
+        r: &RepoRef,
+        number: u64,
+        sha: &str,
+        line: &LineRef,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        match self {
+            Self::GitHub(c) => c.comment_on_line(&r.owner, &r.name, number, sha, line, body),
+            Self::GitLab(c) => c.comment_on_line(&r.full_name(), number, sha, line, body),
+            Self::Forgejo(c) => c.comment_on_line(&r.owner, &r.name, number, sha, line, body),
         }
     }
 

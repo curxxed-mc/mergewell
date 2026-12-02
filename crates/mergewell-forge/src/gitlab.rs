@@ -10,9 +10,9 @@ use crate::browse::{
 use crate::github::MAX_FILE_BYTES;
 use crate::http::{Http, encode_component};
 use crate::languages::{self, LanguageShare};
-use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
+use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors};
 
 /// Page limits, so a huge project can't hang the app.
 const MAX_TREE_PAGES: u32 = 50; // 5,000 entries
@@ -211,7 +211,11 @@ impl GitLabBrowser {
         struct Commit {
             id: String,
             title: String,
+            #[serde(default)]
+            message: String,
             author_name: String,
+            #[serde(default)]
+            author_email: String,
             committed_date: String,
         }
         let url = format!(
@@ -226,6 +230,8 @@ impl GitLabBrowser {
                 sha: c.id,
                 summary: c.title,
                 author: c.author_name,
+                email: c.author_email,
+                coauthors: coauthors(&c.message),
                 date: c.committed_date.get(..10).unwrap_or_default().to_string(),
             })
             .collect())
@@ -237,6 +243,8 @@ impl GitLabBrowser {
             id: String,
             message: String,
             author_name: String,
+            #[serde(default)]
+            author_email: String,
             committed_date: String,
             #[serde(default)]
             parent_ids: Vec<String>,
@@ -261,6 +269,8 @@ impl GitLabBrowser {
             sha: c.id,
             message: c.message.trim_end().to_string(),
             author: c.author_name,
+            email: c.author_email,
+            on_head: None,
             date: c.committed_date.get(..10).unwrap_or_default().to_string(),
             parents: c.parent_ids,
             files,
@@ -461,6 +471,77 @@ impl GitLabBrowser {
             })
     }
 
+    pub fn reply(
+        &self,
+        full_name: &str,
+        iid: u64,
+        thread: &str,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        self.http.send_json(
+            "POST",
+            &format!(
+                "{}/merge_requests/{iid}/discussions/{}/notes",
+                self.project(full_name),
+                encode_component(thread)
+            ),
+            &serde_json::json!({ "body": body }),
+        )?;
+        Ok(())
+    }
+
+    /// GitLab places a comment by the three commits its diff is between,
+    /// so those are read first; they must still be what was looked at.
+    pub fn comment_on_line(
+        &self,
+        full_name: &str,
+        iid: u64,
+        sha: &str,
+        line: &LineRef,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        #[derive(Deserialize)]
+        struct Mr {
+            diff_refs: Option<DiffRefs>,
+        }
+        #[derive(Deserialize)]
+        struct DiffRefs {
+            base_sha: String,
+            start_sha: String,
+            head_sha: String,
+        }
+        let mr = format!("{}/merge_requests/{iid}", self.project(full_name));
+        let refs = self.http.get_json::<Mr>(&mr)?.diff_refs.ok_or_else(|| {
+            self.http
+                .error("GitLab hasn't prepared this diff yet; try again")
+        })?;
+        if refs.head_sha != sha {
+            return Err(self
+                .http
+                .error("the branch has new commits; reload and look at them first"));
+        }
+        let mut position = serde_json::json!({
+            "position_type": "text",
+            "base_sha": refs.base_sha,
+            "start_sha": refs.start_sha,
+            "head_sha": refs.head_sha,
+            "new_path": line.path,
+            "old_path": line.old_path.as_ref().unwrap_or(&line.path),
+        });
+        if let Some(n) = line.old {
+            position["old_line"] = n.into();
+        }
+        if let Some(n) = line.new {
+            position["new_line"] = n.into();
+        }
+        self.http.send_json(
+            "POST",
+            &format!("{mr}/discussions"),
+            &serde_json::json!({ "body": body, "position": position }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         full_name: &str,
@@ -567,6 +648,8 @@ impl Diff {
 #[derive(Deserialize)]
 struct Discussion {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     notes: Vec<ApiNote>,
 }
 
@@ -632,6 +715,7 @@ fn map_discussions(discussions: Vec<Discussion>) -> Vec<Entry> {
             }
         } else if let Some(anchor) = anchor {
             entries.push(Entry::Thread {
+                id: d.id,
                 anchor,
                 resolved,
                 notes,
@@ -850,7 +934,7 @@ mod tests {
                       {"author":{"username":"bob"},"created_at":"2026-01-02T00:00:00Z","body":"hey","system":false}]},
             {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-03T00:00:00Z","body":"approved this merge request","system":true}]},
             {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-03T00:00:00Z","body":"added 1 commit","system":true}]},
-            {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-04T00:00:00Z","body":"why?","system":false,"resolved":true,
+            {"id":"d4","notes":[{"author":{"username":"bob"},"created_at":"2026-01-04T00:00:00Z","body":"why?","system":false,"resolved":true,
                        "position":{"old_path":"a.rs","new_path":"a.rs","old_line":7,"new_line":null}},
                       {"author":{"username":"bob"},"created_at":"2026-01-05T00:00:00Z","body":"changed this line","system":true}]}
             ]"#,
@@ -864,6 +948,7 @@ mod tests {
             Entry::Review { note, state: ReviewState::Approved } if note.body.is_empty()
         ));
         let Entry::Thread {
+            id,
             anchor,
             resolved,
             notes,
@@ -871,8 +956,50 @@ mod tests {
         else {
             panic!("{entries:?}")
         };
+        assert_eq!(id, "d4");
         assert!(*resolved && anchor.old_side && anchor.line == Some(7));
         assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn replies_and_comments_on_lines() {
+        let refs = r#"{"diff_refs":{"base_sha":"b","start_sha":"s","head_sha":"abc"}}"#;
+        let server = Server::start(&[(201, "{}"), (200, refs), (201, "{}"), (200, refs)]);
+        let gl = GitLabBrowser {
+            api: server.url.clone(),
+            ..GitLabBrowser::new("gitlab.test", Some("secret".into()))
+        };
+        gl.reply("g/p", 7, "d/1", "yes").unwrap();
+        let line = LineRef {
+            path: "new.rs".into(),
+            old_path: Some("old.rs".into()),
+            old: Some(4),
+            new: Some(5),
+        };
+        gl.comment_on_line("g/p", 7, "abc", &line, "hm").unwrap();
+        // Pushed since: says so, and sends nothing.
+        let e = gl
+            .comment_on_line("g/p", 7, "older", &line, "hm")
+            .unwrap_err();
+        assert!(e.to_string().contains("new commits"), "{e}");
+        let sent = server.finish();
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert_eq!(
+            sent[0].what,
+            "POST /projects/g%2Fp/merge_requests/7/discussions/d%2F1/notes"
+        );
+        assert_eq!(sent[1].what, "GET /projects/g%2Fp/merge_requests/7");
+        assert_eq!(
+            sent[2].what,
+            "POST /projects/g%2Fp/merge_requests/7/discussions"
+        );
+        assert_eq!(
+            sent[2].body,
+            serde_json::json!({ "body": "hm", "position": {
+                "position_type": "text", "base_sha": "b", "start_sha": "s", "head_sha": "abc",
+                "new_path": "new.rs", "old_path": "old.rs", "old_line": 4, "new_line": 5,
+            }})
+        );
     }
 
     #[test]

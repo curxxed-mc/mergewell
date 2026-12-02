@@ -47,6 +47,8 @@ pub enum Entry {
     },
     /// Comments on a line of the diff: the first, then its replies.
     Thread {
+        /// What the forge calls it, to reply to.
+        id: String,
         anchor: Anchor,
         resolved: bool,
         notes: Vec<Note>,
@@ -81,6 +83,28 @@ impl Conversation {
         self.entries
             .iter()
             .filter(move |e| matches!(e, Entry::Thread { anchor, .. } if anchor.path == path))
+    }
+}
+
+/// A line of a pull request's diff to comment on. A removed line only has
+/// an old number, an added one only a new number, a context line both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineRef {
+    pub path: String,
+    /// Its path before, if it was renamed.
+    pub old_path: Option<String>,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+}
+
+impl LineRef {
+    /// The same line as a thread's anchor.
+    pub fn anchor(&self) -> Anchor {
+        Anchor {
+            path: self.path.clone(),
+            line: self.new.or(self.old),
+            old_side: self.new.is_none(),
+        }
     }
 }
 

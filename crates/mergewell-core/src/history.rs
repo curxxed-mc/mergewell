@@ -200,7 +200,9 @@ fn parse_log(out: &str) -> Vec<CommitInfo> {
     // -z ends every commit with a NUL too, so it's all five-field records.
     let fields: Vec<&str> = out.split('\0').collect();
     fields
-        .chunks_exact(5)
+        .as_chunks::<5>()
+        .0
+        .iter()
         .map(|f| CommitInfo {
             sha: f[0].trim().to_string(),
             author: f[1].to_string(),
