@@ -26,6 +26,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # A tag can only read caches saved on main (by running this by hand
+      # there); one saved on a tag would be no use to the next.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Configure Git for tests
         run: |
           git config --global user.name "Mergewell CI"
