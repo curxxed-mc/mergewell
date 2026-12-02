@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "mergewell-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iced",
  "iced_test",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "mergewell-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gix",
  "thiserror 2.0.21",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "mergewell-forge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "keyring",
  "mergewell-core",
