@@ -1,14 +1,13 @@
 name: Release
 
 # Pushing a tag like v0.1.0 builds the packages and puts them on a draft
-# release; publishing it is a manual step. Run by hand (or from a pull
-# request, for now), it only builds them, as a workflow artifact.
+# release; publishing it is a manual step. Run by hand, it only builds
+# them, as a workflow artifact.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-  pull_request: # TEMPORARY: dry run before this is on main
 
 permissions:
   contents: read
