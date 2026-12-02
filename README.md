@@ -73,7 +73,6 @@ Done:
 
 Next:
 
-- [ ] Flatpak packaging
 - [ ] Reply to diff threads and comment on diff lines
 - [ ] Branch-to-branch merge and rebase, cherry-pick, revert
 - [ ] History search, file history and blame
