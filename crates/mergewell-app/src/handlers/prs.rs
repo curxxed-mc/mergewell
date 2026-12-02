@@ -74,7 +74,7 @@ impl App {
             PrMsg::PrsRefresh => return self.load_prs(),
             PrMsg::OpenPr(number) => {
                 // Wait to hear whether what's being sent arrived.
-                if self.prs.sending_inline() {
+                if self.prs.sending() {
                     return Task::none();
                 }
                 if let Some(pr) = self.prs.find(number).cloned()
@@ -102,7 +102,7 @@ impl App {
                 }
             }
             PrMsg::ClosePr => {
-                if !self.prs.sending_inline() {
+                if !self.prs.sending() {
                     self.prs.close_pr();
                 }
             }
@@ -142,7 +142,10 @@ impl App {
                 };
                 let number = open.pr.number;
                 let sha = open.reviewed_sha.clone();
-                let Some(inline) = open.inline.as_mut().filter(|i| !i.sending) else {
+                let moved = open.moved();
+                let Some(inline) = open.inline.as_mut().filter(|i| {
+                    !i.sending && !(moved && matches!(i.target, InlineTarget::Line(_)))
+                }) else {
                     return Task::none();
                 };
                 let body = inline.content.text().trim().to_string();
@@ -191,14 +194,17 @@ impl App {
                 let Some(open) = &mut self.prs.open else {
                     return Task::none();
                 };
-                if open.sending {
+                let body = open.draft.text().trim().to_string();
+                if open.sending
+                    || (verdict.needs_body() && body.is_empty())
+                    || (verdict != Verdict::Comment && open.moved())
+                {
                     return Task::none();
                 }
                 open.sending = true;
                 open.review_error = None;
                 let number = open.pr.number;
                 let sha = open.reviewed_sha.clone();
-                let body = open.draft.text().trim().to_string();
                 self.clear_messages();
                 return Task::perform(
                     in_background(move || {

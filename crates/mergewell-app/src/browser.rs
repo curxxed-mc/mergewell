@@ -34,8 +34,9 @@ pub struct Browser {
     file: Option<(String, Option<FileContent>)>,
     /// Syntax-coloured lines of the open file, if its language is known.
     file_lines: Option<Vec<highlight::Line>>,
-    /// The open file blamed, if asked for; `None` inside while loading.
-    blame: Option<Option<BlameView>>,
+    /// The open file blamed, if asked for: the read's number, and `None`
+    /// while loading.
+    blame: Option<(u64, Option<BlameView>)>,
     readme_lines: Option<Vec<highlight::Line>>,
     languages: Vec<LanguageShare>,
     /// The commit opened from the Commits tab.
@@ -144,20 +145,34 @@ impl Browser {
         self.commit.as_ref()?.detail()
     }
 
-    /// Starts blaming the open file.
-    pub fn start_blame(&mut self) {
-        self.blame = Some(None);
+    pub fn set_on_head(&mut self, on_head: bool) {
+        if let Some(commit) = &mut self.commit {
+            commit.set_on_head(on_head);
+        }
+    }
+
+    /// Starts blaming the open file; `id` is the read's number.
+    pub fn start_blame(&mut self, id: u64) {
+        self.blame = Some((id, None));
+    }
+
+    #[cfg(test)]
+    pub fn blame_id(&self) -> Option<u64> {
+        self.blame.as_ref().map(|(id, _)| *id)
     }
 
     pub fn close_blame(&mut self) {
         self.blame = None;
     }
 
-    /// Takes a finished blame, if that file is still the one open.
-    pub fn blame_loaded(&mut self, path: &str, lines: Option<Vec<BlameLine>>) {
-        if self.file.as_ref().is_some_and(|(open, _)| open == path) && self.blame.is_some() {
-            self.blame = lines.map(|l| Some(BlameView::new(path, l)));
+    /// Takes a finished blame (`None`: it failed), unless it isn't the one
+    /// being waited for any more. Returns whether it was.
+    pub fn blame_loaded(&mut self, id: u64, path: &str, lines: Option<Vec<BlameLine>>) -> bool {
+        let ours = matches!(self.blame, Some((waiting, None)) if waiting == id);
+        if ours {
+            self.blame = lines.map(|l| (id, Some(BlameView::new(path, l))));
         }
+        ours
     }
 
     /// Keeps the folder and open file from `old` when they still exist,
@@ -220,10 +235,10 @@ impl Browser {
 
         if let Some((path, file)) = &self.file {
             let body: Element<'_, Message> = match file {
-                _ if matches!(self.blame, Some(None)) => text("Reading blame…").into(),
-                Some(FileContent::Text(_)) if matches!(self.blame, Some(Some(_))) => {
+                _ if matches!(self.blame, Some((_, None))) => text("Reading blame…").into(),
+                Some(FileContent::Text(_)) if matches!(self.blame, Some((_, Some(_)))) => {
                     match &self.blame {
-                        Some(Some(blame)) => blame.view(),
+                        Some((_, Some(blame))) => blame.view(),
                         _ => text("").into(),
                     }
                 }
@@ -367,11 +382,13 @@ impl Browser {
         }
         let commits = extras.results.unwrap_or(&self.commits);
         let list: Element<'a, Message> = if commits.is_empty() {
-            text(if extras.results.is_some() {
+            column![text(if extras.results.is_some() {
                 "No commits match."
             } else {
                 "No commits yet."
-            })
+            })]
+            .push(extras.footer)
+            .spacing(8)
             .into()
         } else {
             let rows = commits.iter().map(|c| {
@@ -413,13 +430,14 @@ impl Browser {
                 .on_press(Message::Browse(BrowseMsg::OpenCommit(c.sha.clone())));
                 let mut line = row![open].align_y(iced::Center);
                 if extras.links.is_some() {
-                    // Kept in place, so columns line up, when there's no page.
-                    line = line.push(
+                    // Room is kept when there's no page, so columns line up.
+                    let link = web(&c.sha).map(|url| {
                         button(text("Web").size(12))
                             .style(button::text)
                             .padding([4, 8])
-                            .on_press_maybe(web(&c.sha).map(Message::OpenWeb)),
-                    );
+                            .on_press(Message::OpenWeb(url))
+                    });
+                    line = line.push(container(column![].push(link)).width(Length::Fixed(46.0)));
                 }
                 line.into()
             });

@@ -1159,7 +1159,7 @@ mod pr_review {
             .as_mut()
             .unwrap()
             .sending = true;
-        assert!(panel.sending_inline());
+        assert!(panel.sending());
         assert!(!panel.inline_sent(7, &Err("HTTP 500".into())));
         assert!(shows(&panel, "HTTP 500"));
         // Going back keeps it, in the review box.
@@ -1189,6 +1189,24 @@ mod pr_review {
         assert!(click(&panel, "Send").is_empty());
         assert!(click(&panel, "+TWO").is_empty());
         assert!(!shows(&panel, "Click a line to comment on it."));
+        assert!(matches!(
+            click(&panel, "Reload").as_slice(),
+            [Message::Prs(PrMsg::OpenPr(7))]
+        ));
+    }
+
+    #[test]
+    fn leaving_waits_for_whats_being_sent() {
+        let scratch = Scratch::new("ui-pr-leave");
+        let mut app = app(&scratch);
+        app.prs = panel();
+        app.prs.open.as_mut().unwrap().sending = true;
+        assert!(click(&app.prs, "← Pull requests").is_empty());
+        let _ = app.update(PrMsg::ClosePr.into());
+        assert!(app.prs.open.is_some());
+        app.prs.review_sent(7, &Ok(()));
+        let _ = app.update(PrMsg::ClosePr.into());
+        assert!(app.prs.open.is_none());
     }
 
     #[test]
@@ -1292,6 +1310,7 @@ mod conflicts {
                             repo.continue_operation().map_err(|e| e.to_string()),
                             noun,
                             total,
+                            false,
                         )
                         .into(),
                     )
@@ -1439,7 +1458,7 @@ mod history {
     use super::*;
     use crate::LocalMsg;
     use crate::history_view::{BranchChoice, HistoryRequest, PAGE, SearchKind};
-    use crate::local::{Apply, BranchUi, read_history};
+    use crate::local::{Apply, BranchUi, JoinPreview, read_history};
     use mergewell_core::{ApplyOutcome, PullOutcome, PullStrategy, Repository};
 
     /// A clone of a GitHub-looking remote on `main`, with a `side` branch.
@@ -1508,6 +1527,13 @@ mod history {
         let _ = app.update(LocalMsg::HistoryLoaded(request, found).into());
     }
 
+    /// Picks the branch to join, and answers what that would do.
+    fn pick(app: &mut App, name: &str, strategy: PullStrategy) {
+        let _ = app.update(LocalMsg::JoinTarget(name.into()).into());
+        let read = JoinPreview::read(&local(app).workdir, name, strategy);
+        let _ = app.update(LocalMsg::JoinPreviewed(name.into(), read).into());
+    }
+
     fn open_commit(app: &mut App, rev: &str) {
         let repo = Repository::discover(&local(app).workdir).unwrap();
         let detail = repo.commit_detail(rev).unwrap();
@@ -1535,7 +1561,10 @@ mod history {
         // Not pushed: there's no page for it.
         open_commit(&mut app, "side");
         assert!(!shows(&app, "Open on web"));
-        let _ = dir;
+        let _ = app.update(BrowseMsg::CloseCommit.into());
+        git(&dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert!(!shows(&app, "Web"));
     }
 
     #[test]
@@ -1545,7 +1574,7 @@ mod history {
         assert!(!shows(&app, "Side work"));
         let _ = app.update(LocalMsg::HistoryBranch(BranchChoice(Some("side".into()))).into());
         assert!(shows(&app, "Reading history…"));
-        let request = local(&app).history().request();
+        let request = local(&app).history().pending().unwrap().clone();
         answer(&mut app, request);
         assert!(shows(&app, "Side work") && shows(&app, "Base work"));
 
@@ -1555,7 +1584,7 @@ mod history {
         // An answer to something else is ignored.
         answer(&mut app, HistoryRequest::default());
         assert!(shows(&app, "Side work"));
-        let request = local(&app).history().request();
+        let request = local(&app).history().pending().unwrap().clone();
         answer(&mut app, request);
         assert!(shows(&app, "No commits match."));
         let _ = app.update(LocalMsg::HistoryClear.into());
@@ -1574,11 +1603,14 @@ mod history {
             [Message::Local(LocalMsg::Blame(p))] if p == "f.txt"
         ));
         let _ = app.update(LocalMsg::Blame("f.txt".into()).into());
-        assert!(shows(&app, "Reading blame…"));
+        // A late answer to an earlier read is ignored, error and all.
+        let _ = app.update(LocalMsg::BlameLoaded(0, "f.txt".into(), Err("old".into())).into());
+        assert!(shows(&app, "Reading blame…") && app.error.is_none());
+        let id = local(&app).browser().blame_id().unwrap();
         let lines = Repository::discover(&dir).unwrap().blame("f.txt").unwrap();
         let sha = lines[0].sha.clone();
         let date = lines[0].date.clone();
-        let _ = app.update(LocalMsg::BlameLoaded("f.txt".into(), Ok(lines)).into());
+        let _ = app.update(LocalMsg::BlameLoaded(id, "f.txt".into(), Ok(lines)).into());
         let messages = click(&app, &format!("{}  {date}  Ann Author", &sha[..7]));
         assert!(matches!(
             messages.as_slice(),
@@ -1589,7 +1621,7 @@ mod history {
             [Message::Local(LocalMsg::FileHistory(p))] if p == "f.txt"
         ));
         let _ = app.update(LocalMsg::FileHistory("f.txt".into()).into());
-        let request = local(&app).history().request();
+        let request = local(&app).history().pending().unwrap().clone();
         answer(&mut app, request);
         assert!(shows(&app, "History of f.txt") && shows(&app, "Base work"));
     }
@@ -1631,7 +1663,7 @@ mod history {
         let _ = app.update(LocalMsg::JoinStart(PullStrategy::Merge).into());
         assert!(shows(&app, "Merge which branch into main?"));
         assert!(click(&app, "Merge").is_empty());
-        let _ = app.update(LocalMsg::JoinTarget("side".into()).into());
+        pick(&mut app, "side", PullStrategy::Merge);
         assert!(shows(&app, "Merge 1 commit from side into main."));
         assert!(matches!(
             click(&app, "Merge").as_slice(),
@@ -1656,12 +1688,177 @@ mod history {
         git(&dir, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
         let _ = app.update(LocalMsg::Refresh.into());
         let _ = app.update(LocalMsg::JoinStart(PullStrategy::Rebase).into());
-        let _ = app.update(LocalMsg::JoinTarget("main".into()).into());
+        pick(&mut app, "main", PullStrategy::Rebase);
         assert!(shows(&app, "Replay 1 commit of other on top of main."));
         assert!(shows(
             &app,
             "1 of those is already pushed. Rebasing rewrites them, and the remote then only takes a force push, which Mergewell doesn't do."
         ));
+    }
+
+    #[test]
+    fn rebasing_onto_what_this_branch_already_has_does_nothing() {
+        let scratch = Scratch::new("ui-rebase-noop");
+        let (mut app, dir) = open(&scratch);
+        git(&dir, &["switch", "-q", "side"]);
+        git(&dir, &["update-ref", "refs/remotes/origin/side", "HEAD"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        let _ = app.update(LocalMsg::JoinStart(PullStrategy::Rebase).into());
+        pick(&mut app, "main", PullStrategy::Rebase);
+        assert!(shows(&app, "side already has everything on main."));
+        assert!(click(&app, "Rebase").is_empty());
+        // A late answer about a branch no longer picked is ignored.
+        let late = JoinPreview {
+            incoming: 9,
+            replayed: 9,
+            pushed: 9,
+        };
+        let _ = app.update(LocalMsg::JoinPreviewed("other".into(), Ok(late)).into());
+        assert!(shows(&app, "side already has everything on main."));
+    }
+
+    #[test]
+    fn an_open_commit_follows_the_branch() {
+        let scratch = Scratch::new("ui-on-head");
+        let (mut app, dir) = open(&scratch);
+        open_commit(&mut app, "side");
+        assert!(shows(&app, "Cherry-pick…"));
+        git(&dir, &["switch", "-q", "side"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert!(shows(&app, "Revert…") && !shows(&app, "Cherry-pick…"));
+    }
+
+    #[test]
+    fn show_more_pages_and_a_refresh_keeps_up() {
+        let scratch = Scratch::new("ui-history-more");
+        let (mut app, dir) = open(&scratch);
+        for i in 0..60 {
+            let message = format!("Commit {i}");
+            git(&dir, &["commit", "-q", "--allow-empty", "-m", &message]);
+        }
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert!(!shows(&app, "Commit 5"));
+        let _ = app.update(LocalMsg::HistoryMore.into());
+        let request = local(&app).history().pending().unwrap().clone();
+        assert_eq!(request.skip, PAGE);
+        answer(&mut app, request.clone());
+        assert_eq!(local(&app).history().results().unwrap().len(), 61);
+        assert!(!shows(&app, "Show more"));
+        // The same answer twice doesn't add twice.
+        answer(&mut app, request);
+        assert_eq!(local(&app).history().results().unwrap().len(), 61);
+        // A new commit shows, and the one pushed off the end can be had.
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "Newest"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert_eq!(
+            local(&app).history().results().unwrap()[0].summary,
+            "Newest"
+        );
+        assert!(shows(&app, "Show more"));
+        // Another branch starts over.
+        git(&dir, &["switch", "-q", "side"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert!(local(&app).history().results().is_none());
+    }
+
+    #[test]
+    fn a_deleted_branchs_commits_go() {
+        let scratch = Scratch::new("ui-history-gone");
+        let (mut app, dir) = open(&scratch);
+        let _ = app.update(LocalMsg::HistoryBranch(BranchChoice(Some("side".into()))).into());
+        let request = local(&app).history().pending().unwrap().clone();
+        answer(&mut app, request);
+        git(&dir, &["branch", "-q", "-D", "side"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        assert!(!shows(&app, "Side work") && shows(&app, "Base work"));
+    }
+
+    #[test]
+    fn answers_for_another_repo_are_dropped() {
+        let scratch = Scratch::new("ui-other-repo");
+        let (mut app, dir) = open(&scratch);
+        let before = app.repo;
+        let other = scratch.0.join("other");
+        git(&scratch.0, &["clone", "-q", "work", "other"]);
+        app.open(other, true);
+        assert_ne!(app.repo, before);
+        let stale = |m: Message| Message::ForRepo(before, Box::new(m));
+        let _ = app.update(stale(LocalMsg::CommitSummaryChanged("old".into()).into()));
+        assert_eq!(app.commit_summary, "");
+        // …except that something didn't get sent.
+        let failed = crate::PrMsg::InlineSent(3, Err("HTTP 500".into()));
+        let _ = app.update(stale(failed.into()));
+        assert!(app.error.as_deref().unwrap_or("").contains("HTTP 500"));
+        // Opening another waits for what's running on this one.
+        app.busy = Some("Merging…");
+        let now = app.repo;
+        let _ = app.update(LauncherMsg::OpenRecent(dir).into());
+        assert_eq!(app.repo, now);
+    }
+
+    #[test]
+    fn conflicts_go_to_the_resolver() {
+        let scratch = Scratch::new("ui-join-conflict");
+        let (mut app, dir) = open(&scratch);
+        git(&dir, &["switch", "-q", "side"]);
+        std::fs::write(dir.join("f.txt"), "one\nSIDE\n").unwrap();
+        git(&dir, &["commit", "-qam", "f on side"]);
+        let pick = {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("f.txt"), "one\nMAIN\n").unwrap();
+        git(&dir, &["commit", "-qam", "f on main"]);
+        let _ = app.update(LocalMsg::Refresh.into());
+        let repo = Repository::discover(&dir).unwrap();
+        let done = repo.cherry_pick(&pick).map_err(|e| e.to_string());
+        let _ = app.update(LocalMsg::Applied(Apply::CherryPick, done).into());
+        assert!(shows(&app, "Cherry-picking a commit") && shows(&app, "Use yours"));
+        let done = repo.skip_commit().map_err(|e| e.to_string());
+        let _ = app.update(LocalMsg::Continued(done, "cherry-pick", None, true).into());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Cherry-pick skipped: nothing was applied.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_show_where_they_go_not_whats_there() {
+        let scratch = Scratch::new("ui-link");
+        let (mut app, dir) = open(&scratch);
+        std::fs::write(scratch.0.join("secret"), "TOP SECRET").unwrap();
+        std::os::unix::fs::symlink(scratch.0.join("secret"), dir.join("link.zzz")).unwrap();
+        let _ = app.update(LocalMsg::Refresh.into());
+        let _ = app.update(BrowseMsg::TabSelected(Tab::Files).into());
+        let _ = app.update(BrowseMsg::OpenFile("link.zzz".into()).into());
+        assert!(!shows(&app, "TOP SECRET"));
+        let target = scratch.0.join("secret");
+        assert!(shows(&app, &format!("Link to {}", target.display())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_arent_opened_as_if_for_editing() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("ui-editable");
+        let (mut app, dir) = open(&scratch);
+        std::fs::write(dir.join("x.desktop"), "[Desktop Entry]\n").unwrap();
+        std::fs::write(dir.join("x.jar"), b"PK\0\x03").unwrap();
+        std::fs::write(dir.join("run"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.join("sh")).unwrap();
+        for path in ["x.desktop", "x.jar", "run", "sh"] {
+            app.error = None;
+            let _ = app.update(LocalMsg::OpenInEditor(path.into()).into());
+            assert!(app.error.is_some(), "{path}");
+        }
     }
 
     #[test]

@@ -42,6 +42,14 @@ impl std::fmt::Display for BranchChoice {
     }
 }
 
+/// A number for each background read, so a late answer to an earlier one
+/// is told apart.
+pub fn next_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Which commits to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryRequest {
@@ -49,6 +57,7 @@ pub struct HistoryRequest {
     pub branch: Option<String>,
     pub filter: Option<HistoryFilter>,
     pub skip: usize,
+    pub id: u64,
 }
 
 /// The Commits tab's search and what it found.
@@ -121,6 +130,7 @@ impl HistoryPanel {
                 (_, _, SearchKind::Path) => Some(HistoryFilter::Path(text)),
             },
             skip: 0,
+            id: 0,
         }
     }
 
@@ -132,8 +142,19 @@ impl HistoryPanel {
         }
     }
 
-    pub fn start(&mut self, request: HistoryRequest) {
-        self.pending = Some(request);
+    /// Remembers that `request` is being read; returns it with its number.
+    pub fn start(&mut self, request: HistoryRequest) -> HistoryRequest {
+        let request = HistoryRequest {
+            id: next_id(),
+            ..request
+        };
+        self.pending = Some(request.clone());
+        request
+    }
+
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<&HistoryRequest> {
+        self.pending.as_ref()
     }
 
     /// Takes what was read, unless something else was asked for since.
@@ -182,7 +203,10 @@ impl HistoryPanel {
             .then(|| (self.shown.clone(), results.len()))
     }
 
-    pub fn replace(&mut self, found: Vec<CommitInfo>) {
+    /// Takes `count` commits read again, plus one if there are more.
+    pub fn replace(&mut self, mut found: Vec<CommitInfo>, count: usize) {
+        self.more = found.len() > count;
+        found.truncate(count);
         self.results = Some(found.into_iter().map(summary).collect());
     }
 
@@ -221,13 +245,20 @@ impl HistoryPanel {
             )
             .text_size(13)
             .padding([5, 10]),
-            button(text("Search").size(13))
-                .padding([5, 10])
-                .on_press_maybe(
-                    self.pending
-                        .is_none()
-                        .then(|| LocalMsg::HistorySearch.into())
-                ),
+            button(
+                text(if self.pending.is_some() {
+                    "Searching…"
+                } else {
+                    "Search"
+                })
+                .size(13)
+            )
+            .padding([5, 10])
+            .on_press_maybe(
+                self.pending
+                    .is_none()
+                    .then(|| LocalMsg::HistorySearch.into())
+            ),
         ]
         .spacing(8)
         .align_y(iced::Center);

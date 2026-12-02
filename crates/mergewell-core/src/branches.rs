@@ -184,6 +184,13 @@ impl Repository {
     /// files) are stashed on the current branch first; if the switch then
     /// fails they're restored, so nothing is lost.
     pub fn switch_branch(&self, name: &str, mode: SwitchMode) -> Result<()> {
+        // A remote can have branches named like options ("--orphan=x").
+        if name.starts_with('-') {
+            return Err(Error::GitCommand {
+                command: "switch".into(),
+                stderr: format!("{name:?} looks like an option, not a branch"),
+            });
+        }
         let stashed = match mode {
             SwitchMode::StashChanges if !self.status()?.is_empty() => {
                 let from = self.current_branch().unwrap_or_else(|| "HEAD".into());
@@ -257,13 +264,16 @@ impl Repository {
     /// Commits on `name` that are neither on `into` nor pushed to its
     /// upstream; deleting the branch would lose these.
     pub fn unmerged_commits(&self, name: &str, into: &str) -> Result<usize> {
-        let mut args = vec!["rev-list", "--count", name, "--not", into];
-        let upstream = format!("{name}@{{upstream}}");
-        let has_upstream = self
-            .git(&["rev-parse", "--verify", "--quiet", &upstream])
-            .is_ok();
-        if has_upstream {
-            args.push(&upstream);
+        let (name, into) = (format!("refs/heads/{name}"), format!("refs/heads/{into}"));
+        let upstream = self.git(&["for-each-ref", "--format=%(upstream)", &name])?;
+        let upstream = upstream.trim();
+        let mut args = vec!["rev-list", "--count", &name, "--not", &into];
+        let exists = !upstream.is_empty()
+            && self
+                .git(&["show-ref", "--verify", "--quiet", "--", upstream])
+                .is_ok();
+        if exists {
+            args.push(upstream);
         }
         args.push("--");
         Ok(self.git(&args)?.trim().parse().unwrap_or(0))
@@ -273,7 +283,14 @@ impl Repository {
     /// is what would be lost if the branch were deleted on the remote too.
     pub fn commits_not_on(&self, name: &str, into: &str) -> Result<usize> {
         Ok(self
-            .git(&["rev-list", "--count", name, "--not", into, "--"])?
+            .git(&[
+                "rev-list",
+                "--count",
+                &format!("refs/heads/{name}"),
+                "--not",
+                &format!("refs/heads/{into}"),
+                "--",
+            ])?
             .trim()
             .parse()
             .unwrap_or(0))
@@ -300,7 +317,14 @@ impl Repository {
             command: "push --delete".into(),
             stderr: format!("{name} doesn't track a branch on a remote"),
         })?;
-        self.git(&["push", "--quiet", &remote, "--delete", &branch])?;
+        self.git(&[
+            "push",
+            "--quiet",
+            "--delete",
+            "--",
+            &remote,
+            &format!("refs/heads/{branch}"),
+        ])?;
         Ok(())
     }
 

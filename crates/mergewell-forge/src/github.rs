@@ -15,7 +15,7 @@ use crate::browse::{
     PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
@@ -468,8 +468,8 @@ impl GitHubBrowser {
                     .next()
                     .unwrap_or_default()
                     .to_string(),
-                author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
-                email: c.commit.author.email,
+                author: plain_line(&c.author.map(|a| a.login).unwrap_or(c.commit.author.name)),
+                email: plain_line(&c.commit.author.email),
                 coauthors: coauthors(&c.commit.message),
                 date: c
                     .commit
@@ -496,8 +496,8 @@ impl GitHubBrowser {
             truncated: files.len() >= 300,
             files,
             message: c.commit.message.trim_end().to_string(),
-            author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
-            email: c.commit.author.email,
+            author: plain_line(&c.author.map(|a| a.login).unwrap_or(c.commit.author.name)),
+            email: plain_line(&c.commit.author.email),
             on_head: None,
             date: c
                 .commit

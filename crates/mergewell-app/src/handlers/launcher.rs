@@ -49,6 +49,7 @@ impl App {
                 match result {
                     Ok(repo) => {
                         self.prs = PrPanel::default();
+                        self.repo += 1;
                         self.view = View::Remote(repo);
                         self.launcher_open = false;
                         self.url_input.clear();
@@ -89,7 +90,12 @@ impl App {
                 return iced::widget::operation::focus(LAUNCHER_INPUT);
             }
             LauncherMsg::HideLauncher => self.launcher_open = false,
-            LauncherMsg::OpenRecent(path) => self.open(path, true),
+            // Not underneath something running on the open one.
+            LauncherMsg::OpenRecent(path) => {
+                if self.busy.is_none() {
+                    self.open(path, true);
+                }
+            }
             LauncherMsg::ClearRecent => self.state.clear_recent(),
             LauncherMsg::BrowseUrl(url) => {
                 self.my_repos.visible = false;
@@ -168,7 +174,9 @@ impl App {
                 .style(button::text)
                 .width(Fill)
                 .padding([6, 10])
-                .on_press(Message::Launcher(LauncherMsg::OpenRecent(path.clone())))
+                .on_press_maybe(
+                    idle.then(|| Message::Launcher(LauncherMsg::OpenRecent(path.clone()))),
+                )
                 .into()
             }))
             .spacing(2);
@@ -294,6 +302,7 @@ impl App {
                 // A different repo gets a fresh commit message.
                 if !matches!(&self.view, View::Local(old) if old.workdir == repo.workdir) {
                     self.prs = PrPanel::default();
+                    self.repo += 1;
                     self.branch_ui = BranchUi::Idle;
                     self.commit_summary.clear();
                     self.commit_body = text_editor::Content::new();

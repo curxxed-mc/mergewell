@@ -11,7 +11,7 @@ use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, FileDiff, coauthors, diff};
+use mergewell_core::{CommitDetail, FileDiff, coauthors, diff, plain_line};
 
 const MAX_TREE_PAGES: u32 = 20; // 1,000 entries per page
 /// Diffs bigger than this are cut off.
@@ -228,8 +228,8 @@ impl ForgejoBrowser {
                     .next()
                     .unwrap_or_default()
                     .to_string(),
-                author: c.author.map(|a| a.login).unwrap_or(c.commit.author.name),
-                email: c.commit.author.email,
+                author: plain_line(&c.author.map(|a| a.login).unwrap_or(c.commit.author.name)),
+                email: plain_line(&c.commit.author.email),
                 coauthors: coauthors(&c.commit.message),
                 date: c
                     .commit
@@ -271,12 +271,13 @@ impl ForgejoBrowser {
         Ok(CommitDetail {
             files: diff::parse_git_diff(&diff_text),
             message: c.base.commit.message.trim_end().to_string(),
-            author: c
-                .base
-                .author
-                .map(|a| a.login)
-                .unwrap_or(c.base.commit.author.name),
-            email: c.base.commit.author.email,
+            author: plain_line(
+                &c.base
+                    .author
+                    .map(|a| a.login)
+                    .unwrap_or(c.base.commit.author.name),
+            ),
+            email: plain_line(&c.base.commit.author.email),
             on_head: None,
             date: c
                 .base

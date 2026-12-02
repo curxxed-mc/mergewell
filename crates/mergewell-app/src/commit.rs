@@ -52,6 +52,12 @@ impl CommitView {
         }
     }
 
+    pub fn set_on_head(&mut self, on_head: bool) {
+        if let Some(detail) = &mut self.detail {
+            detail.on_head = Some(on_head);
+        }
+    }
+
     pub fn detail(&self) -> Option<&CommitDetail> {
         self.detail.as_ref()
     }

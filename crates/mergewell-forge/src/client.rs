@@ -227,6 +227,12 @@ impl ForgeClient {
         line: &LineRef,
         body: &str,
     ) -> Result<(), ForgeError> {
+        if line.anchor().line.is_none() {
+            return Err(ForgeError::Request {
+                host: r.host.clone(),
+                message: "that isn't a line of the diff".into(),
+            });
+        }
         match self {
             Self::GitHub(c) => c.comment_on_line(&r.owner, &r.name, number, sha, line, body),
             Self::GitLab(c) => c.comment_on_line(&r.full_name(), number, sha, line, body),

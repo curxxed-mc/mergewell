@@ -57,6 +57,17 @@ pub fn detect_with(
     if owner.is_empty() || name.is_empty() {
         return None;
     }
+    // They go into API and web addresses: nothing that would change what
+    // those point at.
+    let safe = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && !part
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '%' | '\\'))
+    };
+    if !owner.split('/').all(safe) || !safe(name) {
+        return None;
+    }
     // Only GitLab supports nested groups.
     if kind != ForgeKind::GitLab && owner.contains('/') {
         return None;
@@ -111,6 +122,20 @@ mod tests {
             (r.kind, r.host.as_str(), r.owner.as_str(), r.name.as_str()),
             (kind, host, owner, name)
         );
+    }
+
+    #[test]
+    fn names_that_would_change_an_address_arent_recognised() {
+        for bad in [
+            "o/r?x", "o/r#x", "../r", "o/..", "o%2f/r", "a b/r", "o\\x/r",
+        ] {
+            assert_eq!(
+                super::detect(&format!("https://github.com/{bad}")),
+                None,
+                "{bad}"
+            );
+        }
+        assert!(super::detect("https://github.com/o.x-y/r_1.js").is_some());
     }
 
     #[test]

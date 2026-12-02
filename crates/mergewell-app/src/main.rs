@@ -134,6 +134,8 @@ struct App {
     undo: Option<Undo>,
     /// Pull requests of the open repository.
     prs: PrPanel,
+    /// Changes whenever a different repo is opened.
+    repo: u64,
     /// Recently opened repos, kept between runs.
     state: state::AppState,
     /// The "Your repositories" screen and its cached list.
@@ -172,6 +174,9 @@ enum Message {
     /// The same key press, once we know whether a text box has focus.
     Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers, bool),
     Escape,
+    /// What a background task for the open repo reports. Dropped if another
+    /// repo is open by then; see [`App::repo`].
+    ForRepo(u64, Box<Message>),
     ClearMessages,
     ToggleMenu,
     CloseMenu,
@@ -210,6 +215,7 @@ impl App {
             amend: false,
             undo: None,
             prs: PrPanel::default(),
+            repo: 0,
             state,
             my_repos: my_repos::MyRepos::default(),
             busy: None,
@@ -298,13 +304,42 @@ impl App {
             Message::ToggleMenu => self.menu_open = !self.menu_open,
             Message::CloseMenu => self.menu_open = false,
             Message::Launcher(msg) => return self.update_launcher(msg),
-            Message::Browse(msg) => return self.update_browse(msg),
-            Message::Local(msg) => return self.update_local(msg),
-            Message::Prs(msg) => return self.update_prs(msg),
+            Message::ForRepo(repo, message) => {
+                if repo == self.repo {
+                    return self.update(*message);
+                }
+                // Something sent from the other repo: don't hide a failure.
+                if let Message::Prs(
+                    PrMsg::ReviewSent(n, _, Err(e)) | PrMsg::InlineSent(n, Err(e)),
+                ) = *message
+                {
+                    self.error = Some(format!(
+                        "Your comment on {n} in the repository you left wasn't sent: {e}"
+                    ));
+                }
+            }
+            Message::Browse(msg) => {
+                let task = self.update_browse(msg);
+                return self.for_repo(task);
+            }
+            Message::Local(msg) => {
+                let task = self.update_local(msg);
+                return self.for_repo(task);
+            }
+            Message::Prs(msg) => {
+                let task = self.update_prs(msg);
+                return self.for_repo(task);
+            }
             Message::Settings(msg) => return self.update_settings(msg),
             Message::MyRepos(msg) => return self.update_my_repos(msg),
         }
         Task::none()
+    }
+
+    /// Marks what `task` reports as being about the repo open now.
+    fn for_repo(&self, task: Task<Message>) -> Task<Message> {
+        let repo = self.repo;
+        task.map(move |m| Message::ForRepo(repo, Box::new(m)))
     }
 
     fn clear_messages(&mut self) {

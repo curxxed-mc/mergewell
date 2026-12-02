@@ -18,14 +18,16 @@ use std::process::Command;
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
 pub use conflicts::{
     ApplyOutcome, ConflictFile, ConflictSides, ContinueOutcome, Operation, Pick, PullOutcome,
-    PullStrategy, Region, Side, parse_conflict_markers, resolve_regions,
+    PullStrategy, Region, Side, is_regular, parse_conflict_markers, resolve_regions,
 };
 pub use credentials::{HttpsCredential, set_https_credentials};
 pub use diff::{
     CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
     Selection, build_patch, parse_file_patch,
 };
-pub use history::{BlameLine, CommitInfo, HistoryFilter, HistoryQuery, Person, coauthors};
+pub use history::{
+    BlameLine, CommitInfo, HistoryFilter, HistoryQuery, Person, coauthors, plain_line,
+};
 pub use hunks::WorkingDiff;
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
@@ -219,8 +221,8 @@ impl Repository {
             .split_whitespace()
             .map(str::to_string)
             .collect();
-        let author = f.next().unwrap_or_default().to_string();
-        let email = f.next().unwrap_or_default().to_string();
+        let author = plain_line(f.next().unwrap_or_default());
+        let email = plain_line(f.next().unwrap_or_default());
         let date = f.next().unwrap_or_default().to_string();
         let message = f.next().unwrap_or_default().trim_end().to_string();
 
@@ -425,7 +427,11 @@ impl Repository {
     /// Which of `paths` (relative to the working tree) Git ignores.
     fn ignored(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
         use std::io::Write;
-        let mut child = Command::new("git")
+        let mut cmd = Command::new("git");
+        for var in INHERITED {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
             .arg("-C")
             .arg(&self.workdir)
             .args(["check-ignore", "-z", "--stdin"])
@@ -611,6 +617,17 @@ pub fn repo_name_from_url(url: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// Set when started from a Git hook or alias: they'd point git at that
+/// repository instead of the one that's open.
+const INHERITED: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+];
+
 /// Runs `git`, optionally in `dir`, and returns stdout.
 ///
 /// Prompts are disabled so a missing credential fails fast with an error
@@ -642,6 +659,9 @@ fn run_git_raw(
     use std::process::Stdio;
 
     let mut cmd = Command::new("git");
+    for var in INHERITED {
+        cmd.env_remove(var);
+    }
     cmd.envs(env.iter().copied());
     credentials::apply(&mut cmd);
     if let Some(dir) = dir {

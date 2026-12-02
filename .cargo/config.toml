@@ -1,0 +1,4 @@
+# UI tests draw in software: many GPU devices opened at once can crash the
+# system's Vulkan loader.
+[env]
+ICED_TEST_BACKEND = "tiny-skia"

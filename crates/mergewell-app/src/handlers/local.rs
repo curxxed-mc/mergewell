@@ -10,9 +10,11 @@ use mergewell_core::{
 };
 
 use crate::conflict_view::Choice;
-use crate::history_view::{BranchChoice, HistoryRequest, PAGE, SearchKind};
+use crate::history_view::{BranchChoice, HistoryRequest, PAGE, SearchKind, next_id};
 use crate::hunk_view::{HunkOp, Side};
-use crate::local::{Apply, BranchOption, BranchUi, LocalRepo, RepoAction, read_history};
+use crate::local::{
+    Apply, BranchOption, BranchUi, JoinPreview, LocalRepo, RepoAction, read_history,
+};
 use crate::{App, Message, Undo, View, in_background, open_external};
 use mergewell_core::Selection;
 
@@ -88,12 +90,16 @@ pub enum LocalMsg {
         Result<ContinueOutcome, String>,
         &'static str,
         Option<(usize, String)>,
+        /// It was skipped, not continued.
+        bool,
     ),
     AbortStart,
     AbortOperation,
     /// Merge a branch into this one, or rebase onto it: pick which.
     JoinStart(PullStrategy),
     JoinTarget(String),
+    /// What joining that branch would do.
+    JoinPreviewed(String, Result<JoinPreview, String>),
     JoinConfirm,
     Joined(PullStrategy, Result<PullOutcome, String>),
     /// Cherry-pick or revert this commit (its summary; it's a merge).
@@ -113,7 +119,8 @@ pub enum LocalMsg {
     /// One file's history.
     FileHistory(String),
     Blame(String),
-    BlameLoaded(String, Result<Vec<mergewell_core::BlameLine>, String>),
+    /// The number of the read it answers, and the file.
+    BlameLoaded(u64, String, Result<Vec<mergewell_core::BlameLine>, String>),
     BlameClose,
 }
 
@@ -122,6 +129,9 @@ impl From<LocalMsg> for Message {
         Message::Local(msg)
     }
 }
+
+/// A merge or rebase is done, but putting uncommitted changes back clashed.
+const STASH_CONFLICTS: &str = "Done, but your uncommitted changes clash with it: resolve the conflicted files. They're also kept in Stashes.";
 
 impl App {
     pub(crate) fn update_local(&mut self, msg: LocalMsg) -> Task<Message> {
@@ -237,6 +247,7 @@ impl App {
                         PullOutcome::Merged => "Pulled and merged.".into(),
                         PullOutcome::Rebased => "Pulled and rebased your commits.".into(),
                         PullOutcome::Conflicts => "Pulling stopped at conflicts.".into(),
+                        PullOutcome::StashConflicts => STASH_CONFLICTS.into(),
                     })
                 });
             }
@@ -505,6 +516,7 @@ impl App {
                             PullOutcome::Rebased => {
                                 "Pulled and replayed your commits on top.".into()
                             }
+                            PullOutcome::StashConflicts => STASH_CONFLICTS.into(),
                             PullOutcome::Conflicts => {
                                 "Stopped at conflicts: resolve each file, then Continue.".into()
                             }
@@ -553,7 +565,8 @@ impl App {
             }
             LocalMsg::OpenInEditor(path) => {
                 if let View::Local(local) = &self.view
-                    && let Err(e) = open_external(local.workdir.join(&path))
+                    && let Err(e) = editable(&local.workdir.join(&path))
+                        .and_then(|()| open_external(local.workdir.join(&path)))
                 {
                     self.error = Some(format!("Couldn't open {path}: {e}"));
                 }
@@ -578,17 +591,21 @@ impl App {
                         }
                         .map_err(|e| e.to_string())
                     }),
-                    move |r| LocalMsg::Continued(r, noun, replaying.clone()).into(),
+                    move |r| LocalMsg::Continued(r, noun, replaying.clone(), skip).into(),
                 );
             }
-            LocalMsg::Continued(result, noun, replaying) => {
+            LocalMsg::Continued(result, noun, replaying, skipped) => {
                 self.busy = None;
                 let done = matches!(result, Ok(ContinueOutcome::Done));
                 match result {
                     Ok(ContinueOutcome::Done) => {
                         let mut what = noun.to_string();
                         what[..1].make_ascii_uppercase();
-                        self.notice = Some(format!("{what} finished."));
+                        self.notice = Some(if skipped && replaying.is_none() {
+                            format!("{what} skipped: nothing was applied.")
+                        } else {
+                            format!("{what} finished.")
+                        });
                     }
                     Ok(ContinueOutcome::MoreConflicts) => {
                         self.notice = Some("The next commit has conflicts too.".into())
@@ -622,35 +639,43 @@ impl App {
                     strategy,
                     options,
                     target: None,
-                    commits: 0,
-                    pushed: 0,
+                    preview: None,
                 };
             }
             LocalMsg::JoinTarget(name) => {
                 let View::Local(local) = &self.view else {
                     return Task::none();
                 };
-                let repo = Repository::discover(&local.workdir).ok();
-                let other = repo.as_ref().and_then(|r| r.branch_ref(&name));
-                if let (
-                    Some(repo),
-                    Some(other),
-                    BranchUi::Join {
-                        strategy,
-                        target,
-                        commits,
-                        pushed,
-                        ..
-                    },
-                ) = (repo, other, &mut self.branch_ui)
+                let BranchUi::Join {
+                    strategy,
+                    target,
+                    preview,
+                    ..
+                } = &mut self.branch_ui
+                else {
+                    return Task::none();
+                };
+                *target = Some(name.clone());
+                *preview = None;
+                let (workdir, strategy) = (local.workdir.clone(), *strategy);
+                return Task::perform(
+                    in_background(move || {
+                        let read = JoinPreview::read(&workdir, &name, strategy);
+                        (name, read)
+                    }),
+                    |(name, read)| LocalMsg::JoinPreviewed(name, read).into(),
+                );
+            }
+            LocalMsg::JoinPreviewed(name, read) => {
+                if let BranchUi::Join {
+                    target, preview, ..
+                } = &mut self.branch_ui
+                    && target.as_deref() == Some(name.as_str())
                 {
-                    *commits = match strategy {
-                        PullStrategy::Merge => repo.count_commits(&other, "HEAD"),
-                        PullStrategy::Rebase => repo.count_commits("HEAD", &other),
+                    match read {
+                        Ok(p) => *preview = Some(p),
+                        Err(e) => self.error = Some(e),
                     }
-                    .unwrap_or(0);
-                    *pushed = repo.pushed_since(&other).unwrap_or(0);
-                    *target = Some(name);
                 }
             }
             LocalMsg::JoinConfirm => {
@@ -694,6 +719,7 @@ impl App {
                                 (PullOutcome::Conflicts, _) => {
                                     "Stopped at conflicts: resolve each file, then Continue."
                                 }
+                                (PullOutcome::StashConflicts, _) => STASH_CONFLICTS,
                                 (PullOutcome::UpToDate, _) => "Already up to date.",
                                 (PullOutcome::FastForwarded { .. }, _) => {
                                     "Moved up to it: nothing needed merging."
@@ -835,7 +861,8 @@ impl App {
                 let View::Local(local) = &mut self.view else {
                     return Task::none();
                 };
-                local.browser_mut().start_blame();
+                let id = next_id();
+                local.browser_mut().start_blame(id);
                 let workdir = local.workdir.clone();
                 return Task::perform(
                     in_background(move || {
@@ -844,17 +871,20 @@ impl App {
                             .map_err(|e| e.to_string());
                         (path, result)
                     }),
-                    |(path, result)| LocalMsg::BlameLoaded(path, result).into(),
+                    move |(path, result)| LocalMsg::BlameLoaded(id, path, result).into(),
                 );
             }
-            LocalMsg::BlameLoaded(path, result) => {
+            LocalMsg::BlameLoaded(id, path, result) => {
                 if let View::Local(local) = &mut self.view {
                     let browser = local.browser_mut();
                     match result {
-                        Ok(lines) => browser.blame_loaded(&path, Some(lines)),
+                        Ok(lines) => {
+                            browser.blame_loaded(id, &path, Some(lines));
+                        }
                         Err(e) => {
-                            browser.blame_loaded(&path, None);
-                            self.error = Some(e);
+                            if browser.blame_loaded(id, &path, None) {
+                                self.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -914,7 +944,7 @@ impl App {
         let View::Local(local) = &mut self.view else {
             return Task::none();
         };
-        local.history_mut().start(request.clone());
+        let request = local.history_mut().start(request);
         let workdir = local.workdir.clone();
         Task::perform(
             in_background(move || {
@@ -1130,6 +1160,33 @@ impl App {
         repo.set_forge(forge);
         repo
     }
+}
+
+/// Whether a file is safe to hand to the desktop to open for editing. It
+/// picks an app by the file's type, and for a program that can mean running
+/// it, so only plain text that isn't one.
+fn editable(path: &Path) -> std::io::Result<()> {
+    let refuse = |why: &str| Err(std::io::Error::other(why.to_string()));
+    if !mergewell_core::is_regular(path) {
+        return refuse("it isn't a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)?.permissions().mode() & 0o111 != 0 {
+            return refuse("it's marked as a program; open it in your editor yourself");
+        }
+    }
+    let launcher = path.extension().is_some_and(|e| {
+        ["desktop", "jnlp", "url", "appimage"]
+            .iter()
+            .any(|l| e.eq_ignore_ascii_case(l))
+    });
+    let bytes = std::fs::read(path)?;
+    if launcher || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        return refuse("it isn't plain text; open it in your editor yourself");
+    }
+    Ok(())
 }
 
 /// Opens a terminal in `dir`: `$TERMINAL` if set, else the first common

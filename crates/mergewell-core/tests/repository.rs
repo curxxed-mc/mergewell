@@ -2002,4 +2002,110 @@ mod history {
         );
         assert!(t.path().join("g").exists());
     }
+
+    #[test]
+    fn reverting_twice_says_why_and_leaves_nothing_behind() {
+        let (t, repo) = two_branches("revert-twice", "", "a\nS\nc\n");
+        let head = out(&t, &["rev-parse", "HEAD"]);
+        assert_eq!(repo.revert(&head).unwrap(), ApplyOutcome::Done);
+        let e = repo.revert(&head).unwrap_err().to_string();
+        assert!(e.contains("nothing to undo"), "{e}");
+        assert_eq!(repo.operation(), None);
+        assert!(!t.path().join(".git/MERGE_MSG").exists());
+        assert_eq!(repo.status().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_revert_resolved_to_nothing_says_to_skip() {
+        let (t, repo) = two_branches("revert-empty", "a\nM\nc\n", "a\nS\nc\n");
+        let first = out(&t, &["rev-parse", "HEAD"]);
+        commit(&t, "f", "a\nM2\nc\n", "more");
+        assert_eq!(repo.revert(&first).unwrap(), ApplyOutcome::Conflicts);
+        repo.resolve_with("f", Side::Ours).unwrap();
+        let e = repo.continue_operation().unwrap_err().to_string();
+        assert!(e.contains("skip this commit"), "{e}");
+        assert_eq!(repo.skip_commit().unwrap(), ContinueOutcome::Done);
+        assert_eq!(repo.operation(), None);
+    }
+
+    #[test]
+    fn a_merge_cant_be_skipped_and_a_pull_waits_for_it() {
+        let (_t, repo) = two_branches("merge-skip", "a\nM\nc\n", "a\nS\nc\n");
+        repo.join_branch("refs/heads/side", PullStrategy::Merge)
+            .unwrap();
+        let e = repo.skip_commit().unwrap_err().to_string();
+        assert!(e.contains("can't be skipped"), "{e}");
+        assert!(repo.has_unmerged().unwrap());
+        let e = repo.pull_with(PullStrategy::Merge).unwrap_err().to_string();
+        assert!(e.contains("finish or abort the merge"), "{e}");
+    }
+
+    #[test]
+    fn says_when_uncommitted_changes_clash_with_the_result() {
+        for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+            let (t, repo) = two_branches(&format!("autostash-{strategy:?}"), "", "a\nS\nc\n");
+            t.write("f", "a\nDIRTY\nc\n");
+            assert_eq!(
+                repo.join_branch("refs/heads/side", strategy).unwrap(),
+                PullOutcome::StashConflicts
+            );
+            assert_eq!(repo.operation(), None);
+            assert_eq!(repo.stashes().unwrap().len(), 1, "still stashed");
+        }
+    }
+
+    #[test]
+    fn pushed_merges_count_and_tags_dont_rename_the_banner() {
+        let (t, repo) = two_branches("pushed-merge", "a\nM\nc\n", "a\nS\nc\n");
+        t.git(&["tag", "main", "HEAD"]);
+        t.git(&["switch", "-q", "side"]);
+        assert_eq!(
+            repo.join_branch("refs/heads/main", PullStrategy::Rebase)
+                .unwrap(),
+            PullOutcome::Conflicts
+        );
+        assert!(matches!(repo.operation(), Some(Operation::Rebase { onto, .. }) if onto == "main"));
+        repo.abort_operation().unwrap();
+        t.git(&["switch", "-q", "-c", "m", "refs/heads/main~1"]);
+        commit(&t, "h", "h\n", "on m");
+        t.git(&["merge", "-q", "--no-ff", "-m", "join", "side"]);
+        t.git(&["update-ref", "refs/remotes/origin/m", "HEAD"]);
+        assert_eq!(repo.pushed_since("refs/heads/side").unwrap(), 2);
+    }
+
+    #[test]
+    fn branches_named_like_options_do_nothing() {
+        let (t, repo) = two_branches("option-branch", "", "a\nS\nc\n");
+        let main = out(&t, &["rev-parse", "main"]);
+        for name in ["--force-create=main", "--orphan=evil", "-d"] {
+            assert!(
+                repo.switch_branch(name, mergewell_core::SwitchMode::BringChanges)
+                    .is_err()
+            );
+        }
+        assert_eq!(out(&t, &["rev-parse", "main"]), main);
+        assert_eq!(repo.current_branch().as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn unpushed_in_a_repo_without_commits() {
+        let t = TempRepo::new("unpushed-empty");
+        t.git(&["remote", "add", "origin", "https://example.org/x/y.git"]);
+        assert!(open(&t).unpushed().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolving_never_writes_through_a_link() {
+        let (t, repo) = two_branches("link", "a\nM\nc\n", "a\nS\nc\n");
+        repo.join_branch("refs/heads/side", PullStrategy::Merge)
+            .unwrap();
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(t.path().join("f")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.path().join("f")).unwrap();
+        assert!(repo.write_resolution("f", "changed").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(repo.conflict_file("f").unwrap().regions.is_none());
+    }
 }

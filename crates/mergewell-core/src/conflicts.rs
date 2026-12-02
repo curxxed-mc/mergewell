@@ -27,6 +27,9 @@ pub enum PullOutcome {
     Rebased,
     /// It stopped at conflicts: see [`Repository::operation`].
     Conflicts,
+    /// It's done, but the uncommitted changes it put aside clash with the
+    /// result: those files are conflicted, and the changes are still stashed.
+    StashConflicts,
 }
 
 /// A merge, rebase, cherry-pick or revert waiting to be finished.
@@ -312,9 +315,7 @@ impl Repository {
                 .or_else(|| {
                     // "Merge branch 'x' into y": just the x.
                     let message = read("MERGE_MSG")?;
-                    let first = message.lines().next()?;
-                    let quoted = first.split('\'').nth(1);
-                    Some(quoted.unwrap_or(first).to_string())
+                    Some(merged_name(message.lines().next()?).to_string())
                 })
                 .unwrap_or_else(|| "another branch".into());
             return Some(Operation::Merge { incoming });
@@ -343,6 +344,7 @@ impl Repository {
     /// with [`PullOutcome::Conflicts`] if they clash; conflict markers show
     /// the common ancestor too (diff3).
     pub fn pull_with(&self, strategy: PullStrategy) -> Result<PullOutcome> {
+        self.no_operation("pull")?;
         let how = match strategy {
             PullStrategy::Merge => ["--no-rebase", "--ff", "--no-edit"].as_slice(),
             PullStrategy::Rebase => ["--rebase"].as_slice(),
@@ -363,14 +365,15 @@ impl Repository {
     /// it. Uncommitted changes are stashed and put back; conflicts stop it
     /// like a pull's.
     pub fn join_branch(&self, other: &str, strategy: PullStrategy) -> Result<PullOutcome> {
-        self.no_operation(match strategy {
+        let verb = match strategy {
             PullStrategy::Merge => "merge",
             PullStrategy::Rebase => "rebase",
-        })?;
+        };
+        self.no_operation(verb)?;
         let message = self.merge_message(other);
         if !other.starts_with("refs/") {
             return Err(Error::GitCommand {
-                command: "merge".into(),
+                command: verb.into(),
                 stderr: format!("{other:?} isn't a branch"),
             });
         }
@@ -439,7 +442,7 @@ impl Repository {
     pub fn pushed_since(&self, other: &str) -> Result<usize> {
         let count = |extra: &[&str]| -> Result<usize> {
             let not = format!("^{other}");
-            let mut args = vec!["rev-list", "--count", "--no-merges", "HEAD", &not];
+            let mut args = vec!["rev-list", "--count", "HEAD", &not];
             args.extend(extra);
             args.push("--");
             Ok(self.git(&args)?.trim().parse().unwrap_or(0))
@@ -477,22 +480,31 @@ impl Repository {
         let Err(e) = self.git_env(&args, &[("GIT_EDITOR", "true")]) else {
             return Ok(ApplyOutcome::Done);
         };
-        if self.operation().is_none() {
-            return Err(e);
-        }
-        if self.has_unmerged()? {
+        if self.has_unmerged()? && self.operation().is_some() {
             return Ok(ApplyOutcome::Conflicts);
         }
-        // Nothing left to commit: git stops and waits. Put things back.
-        let empty = self.git(&["diff", "--cached", "--quiet"]).is_ok();
-        self.abort_operation()?;
-        Err(if empty {
-            Error::GitCommand {
-                command: verb.into(),
-                stderr: "this branch already has those changes; there's nothing to do".into(),
+        // With nothing to commit, a cherry-pick stops and waits (put things
+        // back), and a revert just fails, saying nothing on stderr.
+        let stopped = self.operation().is_some();
+        let nothing = self.git(&["diff", "--cached", "--quiet"]).is_ok();
+        if stopped {
+            self.abort_operation()?;
+        }
+        let silent = matches!(&e, Error::GitCommand { stderr, .. } if stderr.is_empty());
+        if !nothing || !(stopped || silent) {
+            return Err(e);
+        }
+        if !stopped {
+            // The revert's message would turn up in the next commit.
+            let _ = std::fs::remove_file(self.git_dir().join("MERGE_MSG"));
+        }
+        Err(Error::GitCommand {
+            command: verb.into(),
+            stderr: match verb {
+                "revert" => "those changes aren't on this branch any more; there's nothing to undo",
+                _ => "this branch already has those changes; there's nothing to do",
             }
-        } else {
-            e
+            .into(),
         })
     }
 
@@ -517,7 +529,8 @@ impl Repository {
                 "for-each-ref",
                 "--points-at",
                 sha,
-                "--format=%(refname:short)%00%(symref)",
+                // Not :short, which turns main into heads/main next to a tag.
+                "--format=%(refname)%00%(symref)",
                 "refs/heads",
                 "refs/remotes",
             ])
@@ -525,6 +538,10 @@ impl Repository {
         let names: Vec<&str> = names
             .lines()
             .filter_map(|l| l.strip_suffix('\0'))
+            .filter_map(|r| {
+                r.strip_prefix("refs/heads/")
+                    .or_else(|| r.strip_prefix("refs/remotes/"))
+            })
             .filter(|n| Some(*n) != branch)
             .collect();
         let upstream = branch.and_then(|b| {
@@ -548,6 +565,9 @@ impl Repository {
             } else {
                 Err(e)
             };
+        }
+        if self.has_unmerged()? {
+            return Ok(PullOutcome::StashConflicts);
         }
         let after = self.git(&["rev-parse", "HEAD"])?;
         if before == after {
@@ -593,8 +613,9 @@ impl Repository {
     /// A conflicted file: which sides exist, and its conflicts if it's text.
     pub fn conflict_file(&self, path: &str) -> Result<ConflictFile> {
         let sides = self.conflict_sides(path)?;
-        let regions = std::fs::read(self.workdir().join(path))
-            .ok()
+        let regions = is_regular(&self.workdir().join(path))
+            .then(|| std::fs::read(self.workdir().join(path)).ok())
+            .flatten()
             .filter(|b| !b.contains(&0))
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|text| parse_conflict_markers(&text));
@@ -624,7 +645,15 @@ impl Repository {
 
     /// Writes `text` as the resolved file and stages it.
     pub fn write_resolution(&self, path: &str, text: &str) -> Result<()> {
-        std::fs::write(self.workdir().join(path), text)?;
+        let file = self.workdir().join(path);
+        // Writing to a link would change whatever it points at.
+        if file.symlink_metadata().is_ok() && !is_regular(&file) {
+            return Err(Error::GitCommand {
+                command: "resolve".into(),
+                stderr: format!("{path} isn't a regular file"),
+            });
+        }
+        std::fs::write(file, text)?;
         self.git(&["add", "--", path])?;
         Ok(())
     }
@@ -633,7 +662,8 @@ impl Repository {
     /// still has conflict markers.
     pub fn mark_resolved(&self, path: &str) -> Result<()> {
         let file = self.workdir().join(path);
-        if let Ok(text) = std::fs::read_to_string(&file)
+        if is_regular(&file)
+            && let Ok(text) = std::fs::read_to_string(&file)
             && parse_conflict_markers(&text).is_some()
         {
             return Err(Error::GitCommand {
@@ -641,7 +671,7 @@ impl Repository {
                 stderr: format!("{path} still has conflict markers"),
             });
         }
-        if file.exists() {
+        if file.symlink_metadata().is_ok() {
             self.git(&["add", "--", path])?;
         } else {
             self.git(&["rm", "--quiet", "--cached", "--", path])?;
@@ -667,6 +697,12 @@ impl Repository {
             (Err(_), Some(Operation::Rebase { .. })) if self.has_unmerged()? => {
                 Ok(ContinueOutcome::MoreConflicts)
             }
+            (Err(Error::GitCommand { command, stderr }), Some(_)) if stderr.is_empty() => {
+                Err(Error::GitCommand {
+                    command,
+                    stderr: "there's nothing left to commit: skip this commit, or abort".into(),
+                })
+            }
             (Err(e), Some(_)) => Err(e),
         }
     }
@@ -685,6 +721,18 @@ impl Repository {
         let Some(op) = self.operation() else {
             return Ok(ContinueOutcome::Done);
         };
+        if matches!(op, Operation::Merge { .. }) {
+            return Err(Error::GitCommand {
+                command: "skip".into(),
+                stderr: "a merge can't be skipped, only finished or aborted".into(),
+            });
+        }
+        // Which commit it's at, to tell moving on from failing to.
+        let at = || {
+            ["CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
+                .map(|f| std::fs::read(self.git_dir().join(f)).ok())
+        };
+        let before = (self.operation(), at());
         let result = self.git_env(
             &["-c", "merge.conflictStyle=diff3", op.verb(), "--skip"],
             &[("GIT_EDITOR", "true")],
@@ -692,7 +740,11 @@ impl Repository {
         match (result, self.operation()) {
             (_, None) => Ok(ContinueOutcome::Done),
             (Ok(_), Some(_)) => Ok(ContinueOutcome::MoreConflicts),
-            (Err(_), Some(_)) if self.has_unmerged()? => Ok(ContinueOutcome::MoreConflicts),
+            (Err(_), ref now)
+                if (now, &at()) != (&before.0, &before.1) && self.has_unmerged()? =>
+            {
+                Ok(ContinueOutcome::MoreConflicts)
+            }
             (Err(e), Some(_)) => Err(e),
         }
     }
@@ -701,6 +753,30 @@ impl Repository {
     pub fn has_unmerged(&self) -> Result<bool> {
         Ok(!self.git(&["ls-files", "-u"])?.trim().is_empty())
     }
+}
+
+/// A file, not a link to one (which may be anywhere), a pipe or a device.
+pub fn is_regular(path: &std::path::Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+/// The branch in "Merge branch 'x' into y", else the whole line.
+fn merged_name(line: &str) -> &str {
+    let Some(rest) = [
+        "Merge branch '",
+        "Merge remote-tracking branch '",
+        "Merge tag '",
+        "Merge commit '",
+    ]
+    .iter()
+    .find_map(|p| line.strip_prefix(p)) else {
+        return line;
+    };
+    ["' into ", "' of "]
+        .iter()
+        .find_map(|end| rest.find(end))
+        .or_else(|| rest.rfind('\''))
+        .map_or(line, |end| &rest[..end])
 }
 
 #[cfg(test)]
@@ -736,6 +812,19 @@ mod tests {
         assert!(parse_conflict_markers("<<<<<<< a\nhalf\n=======\n").is_none());
         // Look-alikes inside a line aren't markers.
         assert!(parse_conflict_markers("x <<<<<<< y\n=======\n").is_none());
+    }
+
+    #[test]
+    fn reads_merge_messages() {
+        for (line, name) in [
+            ("Merge branch 'x'", "x"),
+            ("Merge branch 'ann's-fix' into main", "ann's-fix"),
+            ("Merge remote-tracking branch 'origin/x' into y", "origin/x"),
+            ("Merge branch 'x' of https://e/r", "x"),
+            ("Don't lose this", "Don't lose this"),
+        ] {
+            assert_eq!(merged_name(line), name);
+        }
     }
 
     #[test]

@@ -11,14 +11,28 @@ pub struct Person {
     pub email: String,
 }
 
+/// Text to show on one line, without the characters that could make it
+/// look like something else: control characters, and marks that change the
+/// direction text runs in.
+pub fn plain_line(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
 /// The people in a message's `Co-authored-by:` trailers (its last
 /// paragraph), each once.
 pub fn coauthors(message: &str) -> Vec<Person> {
     let mut found: Vec<Person> = Vec::new();
-    let Some((_, last)) = message.trim_end().rsplit_once("\n\n") else {
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let Some(blank) = lines.iter().rposition(|l| l.trim().is_empty()) else {
         return found; // only a summary
     };
-    for line in last.lines() {
+    for line in &lines[blank + 1..] {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -39,8 +53,8 @@ pub fn coauthors(message: &str) -> Vec<Person> {
         };
         if !(name.is_empty() && email.is_empty()) && !found.iter().any(same) {
             found.push(Person {
-                name: if name.is_empty() { email } else { name }.to_string(),
-                email: email.to_string(),
+                name: plain_line(if name.is_empty() { email } else { name }),
+                email: plain_line(email),
             });
         }
     }
@@ -148,7 +162,14 @@ impl Repository {
                 literal = true;
             }
         }
-        args.push(query.rev.clone().unwrap_or_else(|| "HEAD".into()));
+        let rev = query.rev.as_deref().unwrap_or("HEAD");
+        if rev != "HEAD" && !rev.starts_with("refs/") {
+            return Err(Error::GitCommand {
+                command: "log".into(),
+                stderr: format!("{rev:?} isn't a branch"),
+            });
+        }
+        args.push(rev.into());
         args.push("--".into());
         args.extend(paths);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -163,7 +184,7 @@ impl Repository {
     /// The commits of local branches that the primary remote doesn't have yet (as of
     /// the last fetch): they have no page on the forge.
     pub fn unpushed(&self) -> Result<Vec<String>> {
-        let Some(remote) = self.primary_remote() else {
+        let Some(remote) = self.primary_remote().filter(|_| self.has_commits()) else {
             return Ok(Vec::new());
         };
         let out = self.git(&[
@@ -206,10 +227,10 @@ fn parse_log(out: &str) -> Vec<CommitInfo> {
         .iter()
         .map(|f| CommitInfo {
             sha: f[0].trim().to_string(),
-            author: f[1].to_string(),
-            email: f[2].to_string(),
+            author: plain_line(f[1]),
+            email: plain_line(f[2]),
             date: f[3].to_string(),
-            summary: f[4].lines().next().unwrap_or_default().to_string(),
+            summary: plain_line(f[4].lines().next().unwrap_or_default()),
             coauthors: coauthors(f[4]),
         })
         .collect()
@@ -236,7 +257,7 @@ fn parse_blame(out: &str) -> Option<Vec<BlameLine>> {
                 sha: sha.clone(),
                 author: d.author.clone(),
                 email: d.email.clone(),
-                date: date(d.time + d.zone),
+                date: date(d.time.saturating_add(d.zone)),
                 summary: d.summary.clone(),
                 text: text.strip_suffix('\r').unwrap_or(text).to_string(),
             });
@@ -250,11 +271,11 @@ fn parse_blame(out: &str) -> Option<Vec<BlameLine>> {
         }
         let d = seen.get_mut(&sha)?;
         match key {
-            "author" => d.author = value.into(),
-            "author-mail" => d.email = value.trim_matches(['<', '>']).into(),
+            "author" => d.author = plain_line(value),
+            "author-mail" => d.email = plain_line(value.trim_matches(['<', '>'])),
             "author-time" => d.time = value.parse().unwrap_or(0),
             "author-tz" => d.zone = zone_seconds(value),
-            "summary" => d.summary = value.into(),
+            "summary" => d.summary = plain_line(value),
             _ => {}
         }
     }
@@ -263,12 +284,14 @@ fn parse_blame(out: &str) -> Option<Vec<BlameLine>> {
 
 /// "+0530" in seconds.
 fn zone_seconds(zone: &str) -> i64 {
-    let n: i64 = zone.parse().unwrap_or(0);
+    // A crafted commit can claim any zone, and any time (see `date`).
+    let n: i64 = zone.parse::<i64>().unwrap_or(0).clamp(-2400, 2400);
     (n / 100) * 3600 + (n % 100) * 60
 }
 
 /// `YYYY-MM-DD` for seconds since 1970 (days-to-civil, Gregorian).
 fn date(seconds: i64) -> String {
+    let seconds = seconds.clamp(-62_135_596_800, 253_402_300_799); // years 1–9999
     let z = seconds.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -309,7 +332,31 @@ mod tests {
     }
 
     #[test]
+    fn coauthors_survive_windows_line_endings() {
+        let people = coauthors("Fix\r\n\r\nBody\r\n  \r\nCo-authored-by: Ann <a@b>\r\n");
+        assert_eq!(people.len(), 1);
+        assert_eq!(
+            (people[0].name.as_str(), people[0].email.as_str()),
+            ("Ann", "a@b")
+        );
+    }
+
+    #[test]
+    fn names_cant_play_tricks() {
+        assert_eq!(plain_line("a\u{202e}b\u{2066}c\n\u{7}d\u{200f}"), "abcd");
+        assert_eq!(plain_line("Zoë 日本 👩‍💻"), "Zoë 日本 👩‍💻");
+        assert_eq!(
+            coauthors("x\n\nCo-authored-by: A\u{202e}B <e>")[0].name,
+            "AB"
+        );
+    }
+
+    #[test]
     fn dates() {
+        // Nonsense from a crafted commit doesn't overflow.
+        assert_eq!(zone_seconds("+9223372036854775807"), 86_400);
+        assert_eq!(date(i64::MAX), "9999-12-31");
+        assert_eq!(date(i64::MIN), "0001-01-01");
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(951_782_400), "2000-02-29");
         assert_eq!(date(-1), "1969-12-31");

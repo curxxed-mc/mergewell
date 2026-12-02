@@ -297,11 +297,11 @@ impl PrPanel {
         }
     }
 
-    pub fn sending_inline(&self) -> bool {
+    /// Something is being sent: leaving now could mean sending it twice.
+    pub fn sending(&self) -> bool {
         self.open
             .as_ref()
-            .and_then(|o| o.inline.as_ref())
-            .is_some_and(|i| i.sending)
+            .is_some_and(|o| o.sending || o.inline.as_ref().is_some_and(|i| i.sending))
     }
 
     pub fn set_client(&mut self, client: &ForgeClient) {
@@ -642,7 +642,7 @@ impl PrPanel {
             button(text(format!("← {}", noun.plural_title())).size(13))
                 .style(button::secondary)
                 .padding([5, 10])
-                .on_press(Message::Prs(PrMsg::ClosePr)),
+                .on_press_maybe((!self.sending()).then_some(Message::Prs(PrMsg::ClosePr))),
             text(format!("{} {}", noun.number(p.number), p.title))
                 .size(18)
                 .font(bold())
@@ -730,7 +730,7 @@ impl PrPanel {
                 .width(Length::Fixed(260.0))
                 .height(Fill);
                 let diff: Element<'a, Message> = match &open.diff {
-                    Some(d) => open.diff_view(d, idle, self.replies_need_line),
+                    Some(d) => open.diff_view(d, idle, self.replies_need_line, self.sending()),
                     None => text("").into(),
                 };
                 column![
@@ -845,7 +845,8 @@ impl PrPanel {
                         .style(button::secondary)
                         .padding([3, 8])
                         .on_press_maybe(
-                            (!open.sending).then_some(Message::Prs(PrMsg::OpenPr(open.pr.number))),
+                            (!self.sending())
+                                .then_some(Message::Prs(PrMsg::OpenPr(open.pr.number))),
                         ),
                 ]
                 .spacing(8)
@@ -1107,7 +1108,7 @@ impl OpenPr {
     }
 
     /// The branch has commits that weren't there when this was opened.
-    fn moved(&self) -> bool {
+    pub fn moved(&self) -> bool {
         self.pr.head_sha != self.reviewed_sha
     }
 
@@ -1119,6 +1120,7 @@ impl OpenPr {
         diff: &'a PreparedDiff,
         idle: bool,
         replies_need_line: bool,
+        sending: bool,
     ) -> Element<'a, Message> {
         let threads: Vec<_> = match &self.conversation {
             Some(Ok(c)) => c
@@ -1138,7 +1140,22 @@ impl OpenPr {
         };
         let show = |e: &'a Entry| self.thread_view(e, idle, replies_need_line);
         let mut top = column![].spacing(6);
-        if !self.moved() {
+        if self.moved() {
+            top = top.push(
+                row![
+                    text(
+                        "New commits were pushed since you opened this: reload to comment on lines."
+                    )
+                    .size(12),
+                    button(text("Reload").size(12))
+                        .style(button::secondary)
+                        .padding([3, 8])
+                        .on_press_maybe((!sending).then(|| PrMsg::OpenPr(self.pr.number).into()),),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            );
+        } else {
             top = top.push(
                 text("Click a line to comment on it.")
                     .size(12)
@@ -1261,12 +1278,6 @@ impl OpenPr {
                 .padding(8),
         ]
         .spacing(6);
-        if stale {
-            col = col.push(
-                text("New commits were pushed: reload (in Conversation) to comment on lines.")
-                    .size(12),
-            );
-        }
         if let Some(e) = &inline.error {
             col = col.push(
                 text(e)

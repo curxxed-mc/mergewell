@@ -12,7 +12,7 @@ use crate::http::{Http, encode_component};
 use crate::languages::{self, LanguageShare};
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors};
+use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
 
 /// Page limits, so a huge project can't hang the app.
 const MAX_TREE_PAGES: u32 = 50; // 5,000 entries
@@ -229,8 +229,8 @@ impl GitLabBrowser {
             .map(|c| CommitSummary {
                 sha: c.id,
                 summary: c.title,
-                author: c.author_name,
-                email: c.author_email,
+                author: plain_line(&c.author_name),
+                email: plain_line(&c.author_email),
                 coauthors: coauthors(&c.message),
                 date: c.committed_date.get(..10).unwrap_or_default().to_string(),
             })
@@ -268,8 +268,8 @@ impl GitLabBrowser {
         Ok(CommitDetail {
             sha: c.id,
             message: c.message.trim_end().to_string(),
-            author: c.author_name,
-            email: c.author_email,
+            author: plain_line(&c.author_name),
+            email: plain_line(&c.author_email),
             on_head: None,
             date: c.committed_date.get(..10).unwrap_or_default().to_string(),
             parents: c.parent_ids,
@@ -506,16 +506,22 @@ impl GitLabBrowser {
         }
         #[derive(Deserialize)]
         struct DiffRefs {
-            base_sha: String,
-            start_sha: String,
-            head_sha: String,
+            // Null when the branches share no history.
+            base_sha: Option<String>,
+            start_sha: Option<String>,
+            head_sha: Option<String>,
         }
         let mr = format!("{}/merge_requests/{iid}", self.project(full_name));
-        let refs = self.http.get_json::<Mr>(&mr)?.diff_refs.ok_or_else(|| {
-            self.http
-                .error("GitLab hasn't prepared this diff yet; try again")
-        })?;
-        if refs.head_sha != sha {
+        let refs = self
+            .http
+            .get_json::<Mr>(&mr)?
+            .diff_refs
+            .filter(|r| r.start_sha.is_some() && r.head_sha.is_some())
+            .ok_or_else(|| {
+                self.http
+                    .error("GitLab hasn't prepared this diff yet; try again")
+            })?;
+        if refs.head_sha.as_deref() != Some(sha) {
             return Err(self
                 .http
                 .error("the branch has new commits; reload and look at them first"));
@@ -1000,6 +1006,31 @@ mod tests {
                 "new_path": "new.rs", "old_path": "old.rs", "old_line": 4, "new_line": 5,
             }})
         );
+    }
+
+    #[test]
+    fn line_comments_without_shared_history_or_before_the_diff_is_ready() {
+        let orphan = r#"{"diff_refs":{"base_sha":null,"start_sha":"s","head_sha":"abc"}}"#;
+        let early = r#"{"diff_refs":{"base_sha":null,"start_sha":null,"head_sha":null}}"#;
+        let server = Server::start(&[(200, orphan), (201, "{}"), (200, early)]);
+        let gl = GitLabBrowser {
+            api: server.url.clone(),
+            ..GitLabBrowser::new("gitlab.test", Some("secret".into()))
+        };
+        let line = LineRef {
+            path: "a.rs".into(),
+            old_path: None,
+            old: None,
+            new: Some(1),
+        };
+        gl.comment_on_line("g/p", 7, "abc", &line, "hm").unwrap();
+        let e = gl
+            .comment_on_line("g/p", 7, "abc", &line, "hm")
+            .unwrap_err();
+        assert!(e.to_string().contains("hasn't prepared"), "{e}");
+        let sent = server.finish();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1].body["position"]["base_sha"].is_null());
     }
 
     #[test]

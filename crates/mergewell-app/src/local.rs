@@ -152,10 +152,8 @@ pub enum BranchUi {
         strategy: PullStrategy,
         options: Vec<String>,
         target: Option<String>,
-        /// Commits that would be merged in or replayed.
-        commits: usize,
-        /// Of those to be replayed, already pushed.
-        pushed: usize,
+        /// What it would do, once worked out.
+        preview: Option<JoinPreview>,
     },
     /// Cherry-pick or revert a commit?
     ConfirmApply {
@@ -164,6 +162,47 @@ pub enum BranchUi {
         summary: String,
         is_merge: bool,
     },
+}
+
+/// What merging or rebasing onto a branch would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinPreview {
+    /// Commits on the other branch that aren't on this one.
+    pub incoming: usize,
+    /// Commits of this one that a rebase would replay.
+    pub replayed: usize,
+    /// Of those, already pushed.
+    pub pushed: usize,
+}
+
+impl JoinPreview {
+    /// Blocking.
+    pub fn read(workdir: &Path, name: &str, strategy: PullStrategy) -> Result<Self, String> {
+        let repo = Repository::discover(workdir).map_err(|e| e.to_string())?;
+        let other = repo
+            .branch_ref(name)
+            .ok_or_else(|| format!("There's no branch {name} any more."))?;
+        let rebase = strategy == PullStrategy::Rebase;
+        let read = || -> mergewell_core::Result<Self> {
+            let incoming = repo.count_commits(&other, "HEAD")?;
+            // With nothing to move up to, nothing gets replayed.
+            let replays = rebase && incoming > 0;
+            Ok(Self {
+                incoming,
+                replayed: if replays {
+                    repo.count_commits("HEAD", &other)?
+                } else {
+                    0
+                },
+                pushed: if replays {
+                    repo.pushed_since(&other)?
+                } else {
+                    0
+                },
+            })
+        };
+        read().map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,10 +339,19 @@ impl LocalRepo {
             fresh.history = self.history.clone();
             if let Some((request, count)) = fresh.history.plain()
                 && let Ok(repo) = Repository::discover(&fresh.workdir)
-                && let Ok(found) = read_history(&repo, &request, count)
             {
-                fresh.history.replace(found);
+                match read_history(&repo, &request, count + 1) {
+                    Ok(found) => fresh.history.replace(found, count),
+                    // Its branch is gone, say.
+                    Err(_) => fresh.history.clear(),
+                }
             }
+        }
+        // Switching or merging can bring the open commit onto this branch.
+        if let Some(sha) = fresh.browser.open_commit().map(|c| c.sha.clone())
+            && let Ok(repo) = Repository::discover(&fresh.workdir)
+        {
+            fresh.browser.set_on_head(repo.is_on_head(&sha));
         }
         if let Some(path) = &self.selected
             && fresh.changes.iter().any(|c| &c.path == path)
@@ -1117,22 +1165,31 @@ impl LocalRepo {
                 strategy,
                 options,
                 target,
-                commits,
-                pushed,
+                preview,
             } => {
                 let here = current.unwrap_or("this branch");
                 let rebase = *strategy == PullStrategy::Rebase;
                 let n = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
-                let about = match target {
-                    None if rebase => format!("Replay {here}'s commits on top of which branch?"),
-                    None => format!("Merge which branch into {here}?"),
-                    Some(t) if rebase && *commits == 0 => {
+                let about = match (target, preview) {
+                    (None, _) if rebase => {
+                        format!("Replay {here}'s commits on top of which branch?")
+                    }
+                    (None, _) => format!("Merge which branch into {here}?"),
+                    (Some(t), None) => format!("Comparing with {t}…"),
+                    (Some(t), Some(p)) if p.incoming == 0 => {
+                        format!("{here} already has everything on {t}.")
+                    }
+                    (Some(t), Some(p)) if rebase && p.replayed == 0 => {
                         format!("{here} has no commits of its own: it moves up to {t}.")
                     }
-                    Some(t) if rebase => format!("Replay {} of {here} on top of {t}.", n(*commits)),
-                    Some(t) if *commits == 0 => format!("{here} already has everything on {t}."),
-                    Some(t) => format!("Merge {} from {t} into {here}.", n(*commits)),
+                    (Some(t), Some(p)) if rebase => {
+                        format!("Replay {} of {here} on top of {t}.", n(p.replayed))
+                    }
+                    (Some(t), Some(p)) => {
+                        format!("Merge {} from {t} into {here}.", n(p.incoming))
+                    }
                 };
+                let pushed = preview.map_or(0, |p| p.pushed);
                 let mut c = column![
                     row![
                         text(about).size(13).width(Fill),
@@ -1145,7 +1202,7 @@ impl LocalRepo {
                         button(text(if rebase { "Rebase" } else { "Merge" }).size(13))
                             .padding([5, 10])
                             .on_press_maybe(
-                                (idle && target.is_some() && (rebase || *commits > 0))
+                                (idle && preview.is_some_and(|p| p.incoming > 0))
                                     .then(|| LocalMsg::JoinConfirm.into())
                             ),
                         small("Cancel", Some(Message::Local(LocalMsg::BranchUiCancel))),
@@ -1154,7 +1211,7 @@ impl LocalRepo {
                     .align_y(iced::Center)
                 ]
                 .spacing(6);
-                if rebase && *pushed > 0 {
+                if pushed > 0 {
                     c = c.push(
                         text(format!(
                             "{} already pushed. Rebasing rewrites them, and the remote then only takes a force push, which Mergewell doesn't do.",
@@ -1607,7 +1664,16 @@ impl LocalRepo {
 
 /// Reads a working-tree file for preview, capped at [`MAX_FILE_BYTES`].
 fn read_file(workdir: &Path, path: &str) -> FileContent {
-    if let Ok(meta) = std::fs::metadata(workdir.join(path))
+    let file = workdir.join(path);
+    // Only files themselves: a link can point anywhere (a private key), and
+    // a pipe would hang. Show where a link goes instead.
+    if !mergewell_core::is_regular(&file) && file.symlink_metadata().is_ok() {
+        return match std::fs::read_link(&file) {
+            Ok(target) => FileContent::Text(format!("Link to {}", target.display())),
+            Err(_) => FileContent::Binary,
+        };
+    }
+    if let Ok(meta) = std::fs::metadata(&file)
         && meta.len() > MAX_FILE_BYTES
     {
         return FileContent::TooLarge(meta.len());
