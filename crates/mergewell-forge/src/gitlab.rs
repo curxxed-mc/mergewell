@@ -754,6 +754,79 @@ fn count_changes(diff: &str) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{Sent, Server};
+
+    /// Submits a review to a local server giving `replies`.
+    fn submit(
+        replies: &[(u16, &str)],
+        verdict: Verdict,
+        body: &str,
+    ) -> (Result<(), String>, Vec<Sent>) {
+        let server = Server::start(replies);
+        let gl = GitLabBrowser {
+            api: server.url.clone(),
+            ..GitLabBrowser::new("gitlab.test", Some("secret".into()))
+        };
+        let result = gl.submit_review("g/p", 7, "abc", verdict, body);
+        (result.map_err(|e| e.to_string()), server.finish())
+    }
+
+    #[test]
+    fn sends_comments_and_approvals() {
+        let (result, sent) = submit(&[(201, "{}")], Verdict::Comment, "hi");
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].what, "POST /projects/g%2Fp/merge_requests/7/notes");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "hi" }));
+        assert_eq!(sent[0].auth, "Bearer secret");
+
+        // Without text, an approval is one request; with, two.
+        let (result, sent) = submit(&[(201, "{}")], Verdict::Approve, "");
+        result.unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].what,
+            "POST /projects/g%2Fp/merge_requests/7/approve"
+        );
+        assert_eq!(sent[0].body, serde_json::json!({ "sha": "abc" }));
+        let (result, sent) = submit(&[(201, "{}"), (201, "{}")], Verdict::Approve, "nice");
+        result.unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].what.ends_with("/approve") && sent[1].what.ends_with("/notes"));
+
+        // Not offered; must not send anything.
+        let (result, sent) = submit(&[], Verdict::RequestChanges, "no");
+        assert!(result.is_err() && sent.is_empty());
+    }
+
+    #[test]
+    fn refused_approvals_say_what_happened() {
+        // Moved on: nothing approved, and the comment isn't posted.
+        let moved = r#"{"message":"SHA does not match HEAD of source branch"}"#;
+        let (result, sent) = submit(&[(409, moved)], Verdict::Approve, "nice");
+        let e = result.unwrap_err();
+        assert!(e.contains("the branch has new commits"), "{e}");
+        assert_eq!(sent.len(), 1);
+
+        // Approved, but the comment failed: says which half worked.
+        let (result, sent) = submit(
+            &[(201, "{}"), (403, r#"{"message":"403 Forbidden"}"#)],
+            Verdict::Approve,
+            "nice",
+        );
+        let e = result.unwrap_err();
+        assert!(e.contains("approved, but the comment wasn't posted"), "{e}");
+        assert!(e.contains("403 Forbidden"), "{e}");
+        assert_eq!(sent.len(), 2);
+
+        let (result, _) = submit(
+            &[(422, r#"{"message":"can't do that"}"#)],
+            Verdict::Comment,
+            "hi",
+        );
+        let e = result.unwrap_err();
+        assert!(e.contains("can't do that"), "{e}");
+    }
 
     #[test]
     fn parallel_pages_keep_order_and_report_errors() {

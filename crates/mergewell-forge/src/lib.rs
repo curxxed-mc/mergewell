@@ -14,6 +14,8 @@ pub mod languages;
 pub mod oauth;
 mod remote;
 pub mod review;
+#[cfg(test)]
+mod test_server;
 
 pub use accounts::{Account, AccountStore};
 pub use browse::{

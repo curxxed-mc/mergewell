@@ -694,6 +694,50 @@ struct ApiUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::Server;
+
+    #[test]
+    fn sends_comments_and_reviews() {
+        let server = Server::start(&[
+            (201, "{}"),
+            (200, "{}"),
+            (200, "{}"),
+            (422, r#"{"message":"approve your own pull is not allowed"}"#),
+        ]);
+        let fj = ForgejoBrowser {
+            api: server.url.clone(),
+            ..ForgejoBrowser::new("forgejo.test", Some("secret".into()))
+        };
+        for (verdict, body) in [
+            (Verdict::Comment, "hi"),
+            (Verdict::Approve, ""),
+            (Verdict::RequestChanges, "fix"),
+        ] {
+            fj.submit_review("o", "r", 7, "abc", verdict, body).unwrap();
+        }
+        let e = fj
+            .submit_review("o", "r", 7, "abc", Verdict::Approve, "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("HTTP 422: approve your own pull is not allowed"),
+            "{e}"
+        );
+        let sent = server.finish();
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(sent.iter().all(|s| s.auth == "token secret"));
+        assert_eq!(sent[0].what, "POST /repos/o/r/issues/7/comments");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "hi" }));
+        assert_eq!(sent[1].what, "POST /repos/o/r/pulls/7/reviews");
+        assert_eq!(
+            sent[1].body,
+            serde_json::json!({ "event": "APPROVED", "body": "", "commit_id": "abc" })
+        );
+        assert_eq!(
+            sent[2].body,
+            serde_json::json!({ "event": "REQUEST_CHANGES", "body": "fix", "commit_id": "abc" })
+        );
+    }
 
     #[test]
     fn maps_a_conversation() {

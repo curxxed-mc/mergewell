@@ -172,12 +172,12 @@ pub(crate) fn api_message(body: &str) -> String {
     for key in ["message", "error", "error_description"] {
         flatten_message(&v[key], None, &mut parts);
     }
-    // GitHub puts details in errors[].message.
+    // GitHub puts details in errors[].message, or errors[] as plain text.
     if let Some(errors) = v["errors"].as_array() {
         parts.extend(
             errors
                 .iter()
-                .filter_map(|e| e["message"].as_str().map(str::to_string)),
+                .filter_map(|e| e["message"].as_str().or(e.as_str()).map(str::to_string)),
         );
     }
     if parts.is_empty() {
