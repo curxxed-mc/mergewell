@@ -7,11 +7,6 @@ A lightweight desktop Git client written in Rust, with built-in support for
 
 ![Staging changes in Mergewell](docs/changes.png)
 
-> Early development. Works today: browse GitHub, GitLab and Codeberg repos
-> without cloning, sign in, clone, stage (files, hunks or lines), commit, push,
-> pull, resolve conflicts, branches, stash, history with diffs, and reviewing
-> and merging pull/merge requests.
-
 ## Layout
 
 | Crate | Purpose |
@@ -74,11 +69,11 @@ Done:
 - [x] Clone from your forge accounts: list every repo you can reach, filter, browse or clone
 - [x] Themes: 22 built-in themes or follow the system's light/dark mode
 - [x] Code colours: 29 schemes on any theme, with automatic contrast fixing
+- [x] Linux packaging: `.deb` and AppImage releases (built with `scripts/package.sh`)
 
 Next:
 
-- [ ] First release (`.deb` and AppImage build with `scripts/package.sh`; pushing
-      a `v*` tag builds them on a draft release), then Flatpak
+- [ ] Flatpak packaging
 - [ ] Reply to diff threads and comment on diff lines
 - [ ] Branch-to-branch merge and rebase, cherry-pick, revert
 - [ ] History search, file history and blame
