@@ -14,11 +14,14 @@ use crate::browse::{
     AccountRepo, Check, Checks, CommitSummary, EntryKind, FileContent, MergeMethod, NewPullRequest,
     PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
+use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
 const HOST: &str = "github.com";
+/// Page limit for long lists.
+const MAX_LIST_PAGES: u32 = 10;
 /// Files larger than this aren't shown inline.
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
@@ -27,6 +30,8 @@ pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub struct GitHubBrowser {
     agent: Agent,
     token: Option<String>,
+    /// The API's base URL; tests point it at a local server.
+    api: String,
 }
 
 impl GitHubBrowser {
@@ -39,7 +44,11 @@ impl GitHubBrowser {
             .user_agent(concat!("mergewell/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Self { agent, token }
+        Self {
+            agent,
+            token,
+            api: API.into(),
+        }
     }
 
     /// Finds a token without a sign-in flow: `GITHUB_TOKEN`, then the
@@ -58,7 +67,8 @@ impl GitHubBrowser {
     }
 
     pub fn repo(&self, owner: &str, name: &str) -> Result<RepoInfo, ForgeError> {
-        let r: ApiRepo = self.get_json(&format!("{API}/repos/{owner}/{name}"))?;
+        let api = &self.api;
+        let r: ApiRepo = self.get_json(&format!("{api}/repos/{owner}/{name}"))?;
         Ok(RepoInfo {
             full_name: r.full_name,
             description: r.description.filter(|d| !d.trim().is_empty()),
@@ -72,6 +82,7 @@ impl GitHubBrowser {
     /// Repositories the signed-in user owns, collaborates on, or can reach
     /// through an organization; most recently updated first (up to 1,000).
     pub fn my_repositories(&self) -> Result<Vec<AccountRepo>, ForgeError> {
+        let api = &self.api;
         if self.token.is_none() {
             return Err(ForgeError::NotSignedIn(HOST.into()));
         }
@@ -79,7 +90,7 @@ impl GitHubBrowser {
         let mut out = Vec::new();
         for page in 1..=10 {
             let batch: Vec<ApiRepo> = self.get_json(&format!(
-                "{API}/user/repos?affiliation=owner,collaborator,organization_member\
+                "{api}/user/repos?affiliation=owner,collaborator,organization_member\
                  &sort=updated&per_page={PER_PAGE}&page={page}"
             ))?;
             let full = batch.len() == PER_PAGE;
@@ -100,12 +111,13 @@ impl GitHubBrowser {
 
     /// Up to 100 branches, and whether there are more.
     pub fn branches(&self, owner: &str, name: &str) -> Result<(Vec<String>, bool), ForgeError> {
+        let api = &self.api;
         #[derive(Deserialize)]
         struct Branch {
             name: String,
         }
         let batch: Vec<Branch> =
-            self.get_json(&format!("{API}/repos/{owner}/{name}/branches?per_page=100"))?;
+            self.get_json(&format!("{api}/repos/{owner}/{name}/branches?per_page=100"))?;
         let more = batch.len() == 100;
         Ok((batch.into_iter().map(|b| b.name).collect(), more))
     }
@@ -117,13 +129,14 @@ impl GitHubBrowser {
         name: &str,
         query: &str,
     ) -> Result<Vec<String>, ForgeError> {
+        let api = &self.api;
         #[derive(Deserialize)]
         struct Ref {
             #[serde(rename = "ref")]
             name: String,
         }
         let refs: Vec<Ref> = self.get_json(&format!(
-            "{API}/repos/{owner}/{name}/git/matching-refs/heads/{}",
+            "{api}/repos/{owner}/{name}/git/matching-refs/heads/{}",
             encode_path(query)
         ))?;
         Ok(refs
@@ -136,6 +149,7 @@ impl GitHubBrowser {
     /// The CI checks on a commit: check runs (GitHub Actions and other
     /// apps) plus commit statuses (older integrations).
     pub fn checks(&self, owner: &str, name: &str, sha: &str) -> Result<Checks, ForgeError> {
+        let api = &self.api;
         #[derive(Deserialize)]
         struct Runs {
             check_runs: Vec<Run>,
@@ -161,10 +175,10 @@ impl GitHubBrowser {
             return Ok(Checks::default());
         }
         let runs: Runs = self.get_json(&format!(
-            "{API}/repos/{owner}/{name}/commits/{sha}/check-runs?per_page=100"
+            "{api}/repos/{owner}/{name}/commits/{sha}/check-runs?per_page=100"
         ))?;
         let combined: Combined =
-            self.get_json(&format!("{API}/repos/{owner}/{name}/commits/{sha}/status"))?;
+            self.get_json(&format!("{api}/repos/{owner}/{name}/commits/{sha}/status"))?;
         let mut checks: Vec<Check> = runs
             .check_runs
             .into_iter()
@@ -184,8 +198,9 @@ impl GitHubBrowser {
 
     /// Open pull requests, most recently updated first.
     pub fn pull_requests(&self, owner: &str, name: &str) -> Result<Vec<PullRequest>, ForgeError> {
+        let api = &self.api;
         let prs: Vec<ApiPull> = self.get_json(&format!(
-            "{API}/repos/{owner}/{name}/pulls?state=open&sort=updated&direction=desc&per_page=50"
+            "{api}/repos/{owner}/{name}/pulls?state=open&sort=updated&direction=desc&per_page=50"
         ))?;
         Ok(prs.into_iter().map(|p| p.into_pull(owner, name)).collect())
     }
@@ -197,10 +212,11 @@ impl GitHubBrowser {
         name: &str,
         number: u64,
     ) -> Result<Vec<FileDiff>, ForgeError> {
+        let api = &self.api;
         let mut files = Vec::new();
         for page in 1..=3 {
             let batch: Vec<ApiCommitFile> = self.get_json(&format!(
-                "{API}/repos/{owner}/{name}/pulls/{number}/files?per_page=100&page={page}"
+                "{api}/repos/{owner}/{name}/pulls/{number}/files?per_page=100&page={page}"
             ))?;
             let done = batch.len() < 100;
             files.extend(batch);
@@ -211,12 +227,79 @@ impl GitHubBrowser {
         Ok(map_files(files))
     }
 
+    /// Every page of a list (100 at a time), and whether it was cut short.
+    fn get_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<T>, bool), ForgeError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let batch: Vec<T> = self.get_json(&format!("{url}?per_page=100&page={page}"))?;
+            let full = batch.len() == 100;
+            out.extend(batch);
+            if !full {
+                return Ok((out, false));
+            }
+        }
+        Ok((out, true))
+    }
+
+    /// Comments, reviews and diff threads (three lists on GitHub).
+    pub fn conversation(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Conversation, ForgeError> {
+        let api = &self.api;
+        let repo = format!("{api}/repos/{owner}/{name}");
+        let (comments, more1) = self.get_pages(&format!("{repo}/issues/{number}/comments"))?;
+        let (reviews, more2) = self.get_pages(&format!("{repo}/pulls/{number}/reviews"))?;
+        let (inline, more3) = self.get_pages(&format!("{repo}/pulls/{number}/comments"))?;
+        Ok(Conversation::new(
+            map_conversation(comments, reviews, inline),
+            more1 || more2 || more3,
+        ))
+    }
+
+    pub fn submit_review(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        sha: &str,
+        verdict: Verdict,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let api = &self.api;
+        let repo = format!("{api}/repos/{owner}/{name}");
+        let event = match verdict {
+            Verdict::Comment => {
+                self.send_json(
+                    "POST",
+                    &format!("{repo}/issues/{number}/comments"),
+                    &serde_json::json!({ "body": body }),
+                )?;
+                return Ok(());
+            }
+            Verdict::Approve => "APPROVE",
+            Verdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        self.send_json(
+            "POST",
+            &format!("{repo}/pulls/{number}/reviews"),
+            &serde_json::json!({ "event": event, "body": body, "commit_id": sha }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         owner: &str,
         name: &str,
         new: &NewPullRequest,
     ) -> Result<PullRequest, ForgeError> {
+        let api = &self.api;
         let body = serde_json::json!({
             "title": new.title,
             "body": new.body,
@@ -224,12 +307,13 @@ impl GitHubBrowser {
             "base": new.target_branch,
             "draft": new.draft,
         });
-        let p: ApiPull = self.post_json(&format!("{API}/repos/{owner}/{name}/pulls"), &body)?;
+        let p: ApiPull = self.post_json(&format!("{api}/repos/{owner}/{name}/pulls"), &body)?;
         Ok(p.into_pull(owner, name))
     }
 
     /// Marks a draft pull request ready for review (GraphQL-only on GitHub).
     pub fn mark_ready(&self, pr: &PullRequest) -> Result<(), ForgeError> {
+        let api = &self.api;
         if pr.api_id.is_empty() {
             return Err(request_error(
                 "missing pull request id; refresh and try again".into(),
@@ -237,7 +321,7 @@ impl GitHubBrowser {
         }
         let reply = self.send_json(
             "POST",
-            &format!("{API}/graphql"),
+            &format!("{api}/graphql"),
             &serde_json::json!({
                 "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
                 "variables": { "id": pr.api_id },
@@ -262,6 +346,7 @@ impl GitHubBrowser {
         method: MergeMethod,
         delete_branch: bool,
     ) -> Result<(), ForgeError> {
+        let api = &self.api;
         let method = match method {
             MergeMethod::Merge => "merge",
             MergeMethod::Squash => "squash",
@@ -269,12 +354,12 @@ impl GitHubBrowser {
         };
         self.send_json(
             "PUT",
-            &format!("{API}/repos/{owner}/{name}/pulls/{}/merge", pr.number),
+            &format!("{api}/repos/{owner}/{name}/pulls/{}/merge", pr.number),
             &serde_json::json!({ "merge_method": method }),
         )?;
         if delete_branch && !pr.from_fork {
             self.delete(&format!(
-                "{API}/repos/{owner}/{name}/git/refs/heads/{}",
+                "{api}/repos/{owner}/{name}/git/refs/heads/{}",
                 encode_path(&pr.source_branch)
             ))?;
         }
@@ -287,9 +372,10 @@ impl GitHubBrowser {
         name: &str,
         number: u64,
     ) -> Result<(), ForgeError> {
+        let api = &self.api;
         self.send_json(
             "PATCH",
-            &format!("{API}/repos/{owner}/{name}/pulls/{number}"),
+            &format!("{api}/repos/{owner}/{name}/pulls/{number}"),
             &serde_json::json!({ "state": "closed" }),
         )?;
         Ok(())
@@ -324,8 +410,9 @@ impl GitHubBrowser {
         name: &str,
         branch: &str,
     ) -> Result<Vec<CommitSummary>, ForgeError> {
+        let api = &self.api;
         let url = format!(
-            "{API}/repos/{owner}/{name}/commits?sha={}&per_page=50",
+            "{api}/repos/{owner}/{name}/commits?sha={}&per_page=50",
             encode_path(branch)
         );
         let commits: Vec<ApiCommit> = self.get_json(&url)?;
@@ -355,8 +442,9 @@ impl GitHubBrowser {
     /// One commit with its message and per-file patches (one request).
     /// GitHub lists at most 300 files and omits patches for huge files.
     pub fn commit(&self, owner: &str, name: &str, sha: &str) -> Result<CommitDetail, ForgeError> {
+        let api = &self.api;
         let c: ApiCommitFull = self.get_json(&format!(
-            "{API}/repos/{owner}/{name}/commits/{}",
+            "{api}/repos/{owner}/{name}/commits/{}",
             encode_path(sha)
         ))?;
         let files = map_files(c.files);
@@ -379,8 +467,9 @@ impl GitHubBrowser {
 
     /// Every file and folder on `branch`, in one request.
     pub fn tree(&self, owner: &str, name: &str, branch: &str) -> Result<Tree, ForgeError> {
+        let api = &self.api;
         let url = format!(
-            "{API}/repos/{owner}/{name}/git/trees/{}?recursive=1",
+            "{api}/repos/{owner}/{name}/git/trees/{}?recursive=1",
             encode_path(branch)
         );
         let t: ApiTree = self.get_json(&url)?;
@@ -562,6 +651,66 @@ fn map_files(files: Vec<ApiCommitFile>) -> Vec<FileDiff> {
         .collect()
 }
 
+fn note(user: Option<ApiUser>, created: Option<String>, body: Option<String>) -> Note {
+    Note {
+        // GitHub shows deleted accounts as "ghost".
+        author: user.map_or_else(|| "ghost".into(), |u| u.login),
+        created: created.unwrap_or_default(),
+        body: body.unwrap_or_default(),
+    }
+}
+
+fn map_conversation(
+    comments: Vec<ApiComment>,
+    reviews: Vec<ApiReview>,
+    inline: Vec<ApiInline>,
+) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = comments
+        .into_iter()
+        .map(|c| Entry::Comment(note(c.user, c.created_at, c.body)))
+        .collect();
+    for r in reviews {
+        let state = match r.state.as_str() {
+            "APPROVED" => ReviewState::Approved,
+            "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+            "DISMISSED" => ReviewState::Dismissed,
+            "COMMENTED" => ReviewState::Commented,
+            _ => continue, // PENDING: your own, not submitted yet
+        };
+        let note = note(r.user, r.submitted_at, r.body);
+        // An empty "commented" review only carries diff comments.
+        if state != ReviewState::Commented || !note.body.trim().is_empty() {
+            entries.push(Entry::Review { note, state });
+        }
+    }
+    // Replies name the thread's first comment; they come after it.
+    let mut threads: Vec<(u64, Entry)> = Vec::new();
+    for c in inline {
+        let n = note(c.user, c.created_at, c.body);
+        let root = c.in_reply_to_id.unwrap_or(c.id);
+        if let Some((_, Entry::Thread { notes, .. })) =
+            threads.iter_mut().find(|(id, _)| *id == root)
+        {
+            notes.push(n);
+            continue;
+        }
+        threads.push((
+            root,
+            Entry::Thread {
+                anchor: Anchor {
+                    path: c.path,
+                    line: c.line,
+                    old_side: c.side.as_deref() == Some("LEFT"),
+                },
+                resolved: false, // only GitHub's GraphQL API says
+                notes: vec![n],
+            },
+        ));
+    }
+    entries.extend(threads.into_iter().map(|(_, e)| e));
+    entries
+}
+
 fn request_error(message: String) -> ForgeError {
     ForgeError::Request {
         host: HOST.into(),
@@ -621,6 +770,33 @@ struct ApiGitAuthor {
 #[derive(Deserialize)]
 struct ApiUser {
     login: String,
+}
+
+#[derive(Deserialize)]
+struct ApiComment {
+    user: Option<ApiUser>,
+    created_at: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiReview {
+    user: Option<ApiUser>,
+    state: String,
+    submitted_at: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiInline {
+    id: u64,
+    in_reply_to_id: Option<u64>,
+    user: Option<ApiUser>,
+    created_at: Option<String>,
+    body: Option<String>,
+    path: String,
+    line: Option<u32>,
+    side: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -723,12 +899,98 @@ struct ApiTreeEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::Server;
 
     #[test]
     fn encodes_paths() {
         assert_eq!(encode_path("src/main.rs"), "src/main.rs");
         assert_eq!(encode_path("docs/my file#1.md"), "docs/my%20file%231.md");
         assert_eq!(encode_path("feature/ü"), "feature/%C3%BC");
+    }
+
+    #[test]
+    fn maps_a_conversation() {
+        let comments = serde_json::from_str(
+            r#"[{"user":{"login":"ann"},"created_at":"2026-01-02T00:00:00Z","body":"hi"}]"#,
+        )
+        .unwrap();
+        let reviews = serde_json::from_str(
+            r#"[{"user":{"login":"bob"},"state":"COMMENTED","submitted_at":"2026-01-01T00:00:00Z","body":""},
+                {"user":{"login":"bob"},"state":"PENDING","body":"draft"},
+                {"user":null,"state":"APPROVED","submitted_at":"2026-01-04T00:00:00Z","body":""}]"#,
+        )
+        .unwrap();
+        let inline = serde_json::from_str(
+            r#"[{"id":1,"user":{"login":"bob"},"created_at":"2026-01-01T00:00:00Z","body":"why?","path":"a.rs","line":4,"side":"LEFT"},
+                {"id":2,"in_reply_to_id":1,"user":{"login":"ann"},"created_at":"2026-01-03T00:00:00Z","body":"because","path":"a.rs","line":4,"side":"LEFT"},
+                {"id":3,"user":{"login":"bob"},"created_at":"2026-01-05T00:00:00Z","body":"old","path":"b.rs","line":null,"side":"RIGHT"}]"#,
+        )
+        .unwrap();
+        let c = Conversation::new(map_conversation(comments, reviews, inline), false);
+        // The empty and the pending review are left out; oldest first.
+        assert_eq!(c.entries.len(), 4, "{c:?}");
+        let Entry::Thread { anchor, notes, .. } = &c.entries[0] else {
+            panic!("{c:?}")
+        };
+        assert!(anchor.old_side && anchor.line == Some(4));
+        assert_eq!(notes.len(), 2);
+        assert!(matches!(&c.entries[1], Entry::Comment(n) if n.body == "hi"));
+        assert!(matches!(
+            &c.entries[2],
+            Entry::Review { note, state: ReviewState::Approved } if note.author == "ghost"
+        ));
+        assert_eq!(c.threads("b.rs").count(), 1);
+    }
+
+    fn local(url: &str) -> GitHubBrowser {
+        GitHubBrowser {
+            api: url.into(),
+            ..GitHubBrowser::new(Some("secret".into()))
+        }
+    }
+
+    #[test]
+    fn sends_comments_and_reviews() {
+        let server = Server::start(&[(201, "{}"), (200, "{}"), (200, "{}")]);
+        let gh = local(&server.url);
+        for (verdict, body) in [
+            (Verdict::Comment, "hi"),
+            (Verdict::Approve, ""),
+            (Verdict::RequestChanges, "fix"),
+        ] {
+            gh.submit_review("o", "r", 7, "abc", verdict, body).unwrap();
+        }
+        let sent = server.finish();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|s| s.auth == "Bearer secret"));
+        assert_eq!(sent[0].what, "POST /repos/o/r/issues/7/comments");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "hi" }));
+        assert_eq!(sent[1].what, "POST /repos/o/r/pulls/7/reviews");
+        assert_eq!(
+            sent[1].body,
+            serde_json::json!({ "event": "APPROVE", "body": "", "commit_id": "abc" })
+        );
+        assert_eq!(sent[2].what, "POST /repos/o/r/pulls/7/reviews");
+        assert_eq!(
+            sent[2].body,
+            serde_json::json!({ "event": "REQUEST_CHANGES", "body": "fix", "commit_id": "abc" })
+        );
+    }
+
+    #[test]
+    fn a_refused_review_says_why() {
+        // GitHub sends these errors as plain strings.
+        let server = Server::start(&[(
+            422,
+            r#"{"message":"Unprocessable Entity","errors":["Can not approve your own pull request"]}"#,
+        )]);
+        let e = local(&server.url)
+            .submit_review("o", "r", 7, "abc", Verdict::Approve, "")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(server.finish().len(), 1);
+        assert!(e.contains("HTTP 422"), "{e}");
+        assert!(e.contains("Can not approve your own pull request"), "{e}");
     }
 
     /// Hits the real API (3–4 requests). `cargo test -p mergewell-forge -- --ignored`

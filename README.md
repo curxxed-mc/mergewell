@@ -5,9 +5,12 @@
 A lightweight desktop Git client written in Rust, with built-in support for
 **GitHub**, **GitLab** and **Codeberg** (plus Forgejo and Gitea).
 
+![Staging changes in Mergewell](docs/changes.png)
+
 > Early development. Works today: browse GitHub, GitLab and Codeberg repos
-> without cloning, sign in, clone, stage/commit/push, fetch/pull, branches,
-> stash, commit history with diffs, and pull/merge requests.
+> without cloning, sign in, clone, stage (files, hunks or lines), commit, push,
+> pull, resolve conflicts, branches, stash, history with diffs, and reviewing
+> and merging pull/merge requests.
 
 ## Layout
 
@@ -41,9 +44,11 @@ Mergewell then shows up in your application menu (KDE, GNOME, etc.).
 Done:
 
 - [x] Browse GitHub repos without cloning: files, README, commits, diffs
-- [x] Clone, fetch, pull (fast-forward only), push
+- [x] Clone, fetch, pull (fast-forward, merge or rebase), push
 - [x] Commit history with per-file diffs, syntax highlighting, language breakdown
-- [x] Stage / unstage, commit
+- [x] Stage / unstage files, hunks and single lines; commit
+- [x] Discard with a backup, amend, undo the last commit
+- [x] Resolve merge and rebase conflicts: pick sides, continue, skip, abort
 - [x] Branches: switch, create, rename, delete (locally and on the remote)
 - [x] Stash: when switching branches, manually, and a list of all stashes
 - [x] Auto-refresh when files change on disk
@@ -53,6 +58,10 @@ Done:
 - [x] Browse GitLab and Codeberg/Forgejo repos (files, commits, diffs)
 - [x] Git over HTTPS using your signed-in accounts
 - [x] Pull / merge requests: list, view, create, mark ready, merge, close
+- [x] CI checks on pull requests; merging waits for them
+- [x] Review pull requests: read comments and diff threads, comment, approve,
+      request changes (GitLab: comment and approve)
+- [x] Keyboard shortcuts (listed in Settings)
 - [x] Recently opened repos; reopens the last one on launch
 - [x] Searchable branch pickers, with site-wide search on big repos
 - [x] Clone from your forge accounts: list every repo you can reach, filter, browse or clone
@@ -61,8 +70,11 @@ Done:
 
 Next:
 
-- [ ] Resolve merge conflicts
-- [ ] Packaging: `.deb`, AppImage, Flatpak; CI builds
+- [ ] First release (`.deb` and AppImage build with `scripts/package.sh`; pushing
+      a `v*` tag builds them on a draft release), then Flatpak
+- [ ] Reply to diff threads and comment on diff lines
+- [ ] Branch-to-branch merge and rebase, cherry-pick, revert
+- [ ] History search, file history and blame
 - [ ] Plugins: an embedded scripting language (Lua via `mlua`, or Rhai) for
       custom actions and integrations without recompiling
 

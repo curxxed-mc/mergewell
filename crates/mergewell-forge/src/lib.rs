@@ -13,6 +13,9 @@ mod http;
 pub mod languages;
 pub mod oauth;
 mod remote;
+pub mod review;
+#[cfg(test)]
+mod test_server;
 
 pub use accounts::{Account, AccountStore};
 pub use browse::{
@@ -23,6 +26,7 @@ pub use client::ForgeClient;
 pub use github::GitHubBrowser;
 pub use languages::LanguageShare;
 pub use remote::{RepoRef, detect, detect_with};
+pub use review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
 
 use std::fmt;
 

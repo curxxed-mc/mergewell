@@ -10,6 +10,7 @@ use crate::browse::{
 use crate::github::MAX_FILE_BYTES;
 use crate::http::{Http, encode_component};
 use crate::languages::{self, LanguageShare};
+use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
 use mergewell_core::{CommitDetail, DiffStatus, FileDiff};
 
@@ -382,6 +383,84 @@ impl GitLabBrowser {
         Ok(())
     }
 
+    /// Comments, approvals and diff threads: GitLab's "discussions". Needs
+    /// an account, even on public projects.
+    pub fn conversation(&self, full_name: &str, iid: u64) -> Result<Conversation, ForgeError> {
+        if !self.http.signed_in() {
+            return Err(ForgeError::NotSignedIn(self.http.host().to_string()));
+        }
+        let base = format!(
+            "{}/merge_requests/{iid}/discussions?per_page=100",
+            self.project(full_name)
+        );
+        let mut discussions: Vec<Discussion> = Vec::new();
+        let mut truncated = false;
+        for page in 1..=MAX_LIST_PAGES {
+            let (batch, headers): (Vec<Discussion>, _) = self
+                .http
+                .get_json_with_headers(&format!("{base}&page={page}"))?;
+            discussions.extend(batch);
+            if !has_next_page(&headers) {
+                break;
+            }
+            truncated = page == MAX_LIST_PAGES;
+        }
+        Ok(Conversation::new(map_discussions(discussions), truncated))
+    }
+
+    /// Comments on or approves a merge request. GitLab refuses an approval
+    /// if the source branch has moved past `sha`.
+    pub fn submit_review(
+        &self,
+        full_name: &str,
+        iid: u64,
+        sha: &str,
+        verdict: Verdict,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let mr = format!("{}/merge_requests/{iid}", self.project(full_name));
+        match verdict {
+            Verdict::Comment => {}
+            Verdict::Approve => {
+                let result = self.http.send_json(
+                    "POST",
+                    &format!("{mr}/approve"),
+                    &serde_json::json!({ "sha": sha }),
+                );
+                if let Err(ForgeError::Request { message, .. }) = &result
+                    && message.starts_with("HTTP 409")
+                {
+                    return Err(self
+                        .http
+                        .error("the branch has new commits; reload and look at them first"));
+                }
+                result?;
+            }
+            Verdict::RequestChanges => {
+                return Err(self
+                    .http
+                    .error("requesting changes isn't available through GitLab's API"));
+            }
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        // The comment is a separate request: say so if only it failed.
+        self.http
+            .send_json(
+                "POST",
+                &format!("{mr}/notes"),
+                &serde_json::json!({ "body": body }),
+            )
+            .map(|_| ())
+            .map_err(|e| match verdict {
+                Verdict::Approve => self
+                    .http
+                    .error(format!("approved, but the comment wasn't posted: {e}")),
+                _ => e,
+            })
+    }
+
     pub fn create_pull_request(
         &self,
         full_name: &str,
@@ -483,6 +562,85 @@ impl Diff {
             too_large: omitted,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Discussion {
+    #[serde(default)]
+    notes: Vec<ApiNote>,
+}
+
+#[derive(Deserialize)]
+struct ApiNote {
+    author: Option<ApiUser>,
+    created_at: String,
+    #[serde(default)]
+    body: String,
+    /// Written by GitLab itself ("approved this merge request", …).
+    #[serde(default)]
+    system: bool,
+    #[serde(default)]
+    resolved: bool,
+    position: Option<Position>,
+}
+
+#[derive(Deserialize)]
+struct Position {
+    old_path: Option<String>,
+    new_path: Option<String>,
+    old_line: Option<u32>,
+    new_line: Option<u32>,
+}
+
+/// Discussions as entries. Of GitLab's own notes only approvals and change
+/// requests count; label changes, pushes and so on are left out.
+fn map_discussions(discussions: Vec<Discussion>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for d in discussions {
+        let Some(first) = d.notes.first() else {
+            continue;
+        };
+        let system = first.system;
+        let resolved = first.resolved;
+        let anchor = first.position.as_ref().and_then(|p| {
+            Some(Anchor {
+                path: p.new_path.clone().or_else(|| p.old_path.clone())?,
+                line: p.new_line.or(p.old_line),
+                old_side: p.new_line.is_none() && p.old_line.is_some(),
+            })
+        });
+        let state = match first.body.as_str() {
+            "approved this merge request" => Some(ReviewState::Approved),
+            "requested changes" => Some(ReviewState::ChangesRequested),
+            _ => None,
+        };
+        let mut notes: Vec<Note> = d
+            .notes
+            .into_iter()
+            .filter(|n| system || !n.system)
+            .map(|n| Note {
+                author: n.author.map(|a| a.username).unwrap_or_default(),
+                created: n.created_at,
+                body: n.body,
+            })
+            .collect();
+        if system {
+            if let Some(state) = state {
+                let mut note = notes.remove(0);
+                note.body.clear();
+                entries.push(Entry::Review { note, state });
+            }
+        } else if let Some(anchor) = anchor {
+            entries.push(Entry::Thread {
+                anchor,
+                resolved,
+                notes,
+            });
+        } else {
+            entries.extend(notes.into_iter().map(Entry::Comment));
+        }
+    }
+    entries
 }
 
 #[derive(Deserialize)]
@@ -596,6 +754,79 @@ fn count_changes(diff: &str) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{Sent, Server};
+
+    /// Submits a review to a local server giving `replies`.
+    fn submit(
+        replies: &[(u16, &str)],
+        verdict: Verdict,
+        body: &str,
+    ) -> (Result<(), String>, Vec<Sent>) {
+        let server = Server::start(replies);
+        let gl = GitLabBrowser {
+            api: server.url.clone(),
+            ..GitLabBrowser::new("gitlab.test", Some("secret".into()))
+        };
+        let result = gl.submit_review("g/p", 7, "abc", verdict, body);
+        (result.map_err(|e| e.to_string()), server.finish())
+    }
+
+    #[test]
+    fn sends_comments_and_approvals() {
+        let (result, sent) = submit(&[(201, "{}")], Verdict::Comment, "hi");
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].what, "POST /projects/g%2Fp/merge_requests/7/notes");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "hi" }));
+        assert_eq!(sent[0].auth, "Bearer secret");
+
+        // Without text, an approval is one request; with, two.
+        let (result, sent) = submit(&[(201, "{}")], Verdict::Approve, "");
+        result.unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].what,
+            "POST /projects/g%2Fp/merge_requests/7/approve"
+        );
+        assert_eq!(sent[0].body, serde_json::json!({ "sha": "abc" }));
+        let (result, sent) = submit(&[(201, "{}"), (201, "{}")], Verdict::Approve, "nice");
+        result.unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].what.ends_with("/approve") && sent[1].what.ends_with("/notes"));
+
+        // Not offered; must not send anything.
+        let (result, sent) = submit(&[], Verdict::RequestChanges, "no");
+        assert!(result.is_err() && sent.is_empty());
+    }
+
+    #[test]
+    fn refused_approvals_say_what_happened() {
+        // Moved on: nothing approved, and the comment isn't posted.
+        let moved = r#"{"message":"SHA does not match HEAD of source branch"}"#;
+        let (result, sent) = submit(&[(409, moved)], Verdict::Approve, "nice");
+        let e = result.unwrap_err();
+        assert!(e.contains("the branch has new commits"), "{e}");
+        assert_eq!(sent.len(), 1);
+
+        // Approved, but the comment failed: says which half worked.
+        let (result, sent) = submit(
+            &[(201, "{}"), (403, r#"{"message":"403 Forbidden"}"#)],
+            Verdict::Approve,
+            "nice",
+        );
+        let e = result.unwrap_err();
+        assert!(e.contains("approved, but the comment wasn't posted"), "{e}");
+        assert!(e.contains("403 Forbidden"), "{e}");
+        assert_eq!(sent.len(), 2);
+
+        let (result, _) = submit(
+            &[(422, r#"{"message":"can't do that"}"#)],
+            Verdict::Comment,
+            "hi",
+        );
+        let e = result.unwrap_err();
+        assert!(e.contains("can't do that"), "{e}");
+    }
 
     #[test]
     fn parallel_pages_keep_order_and_report_errors() {
@@ -609,6 +840,39 @@ mod tests {
             }
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn maps_discussions() {
+        let discussions = serde_json::from_str(
+            r#"[
+            {"notes":[{"author":{"username":"ann"},"created_at":"2026-01-01T00:00:00Z","body":"hi","system":false},
+                      {"author":{"username":"bob"},"created_at":"2026-01-02T00:00:00Z","body":"hey","system":false}]},
+            {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-03T00:00:00Z","body":"approved this merge request","system":true}]},
+            {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-03T00:00:00Z","body":"added 1 commit","system":true}]},
+            {"notes":[{"author":{"username":"bob"},"created_at":"2026-01-04T00:00:00Z","body":"why?","system":false,"resolved":true,
+                       "position":{"old_path":"a.rs","new_path":"a.rs","old_line":7,"new_line":null}},
+                      {"author":{"username":"bob"},"created_at":"2026-01-05T00:00:00Z","body":"changed this line","system":true}]}
+            ]"#,
+        )
+        .unwrap();
+        let entries = map_discussions(discussions);
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(matches!(&entries[1], Entry::Comment(n) if n.author == "bob"));
+        assert!(matches!(
+            &entries[2],
+            Entry::Review { note, state: ReviewState::Approved } if note.body.is_empty()
+        ));
+        let Entry::Thread {
+            anchor,
+            resolved,
+            notes,
+        } = &entries[3]
+        else {
+            panic!("{entries:?}")
+        };
+        assert!(*resolved && anchor.old_side && anchor.line == Some(7));
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]
@@ -646,6 +910,10 @@ mod tests {
         if let Some(mr) = mrs.first() {
             assert!(!mr.title.is_empty() && !mr.source_branch.is_empty());
             assert!(mr.web_url.contains("/merge_requests/"));
+            assert!(matches!(
+                gl.conversation(name, mr.number),
+                Err(ForgeError::NotSignedIn(_))
+            ));
             let files = gl.pull_request_files(name, mr.number).unwrap();
             assert!(!files.is_empty());
         }

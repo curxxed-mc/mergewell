@@ -9,6 +9,7 @@ use crate::browse::{
 };
 use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
+use crate::review::{Anchor, Conversation, Entry, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
 use mergewell_core::{CommitDetail, FileDiff, diff};
 
@@ -393,6 +394,72 @@ impl ForgejoBrowser {
         Ok(())
     }
 
+    /// Comments, reviews and diff threads. Diff comments are one request
+    /// per review that has any, so only the first [`MAX_REVIEWS`] are read.
+    pub fn conversation(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Conversation, ForgeError> {
+        let repo = self.repo_url(owner, name);
+        let comments = self
+            .http
+            .get_json(&format!("{repo}/issues/{number}/comments"))?;
+        let mut reviews: Vec<ApiReview> = self
+            .http
+            .get_json(&format!("{repo}/pulls/{number}/reviews?limit=50"))?;
+        let mut truncated = reviews.len() >= 50;
+        let mut inline: Vec<ApiInline> = Vec::new();
+        let with_comments: Vec<u64> = reviews
+            .iter()
+            .filter(|r| r.comments_count > 0)
+            .map(|r| r.id)
+            .collect();
+        truncated |= with_comments.len() > MAX_REVIEWS;
+        for id in with_comments.into_iter().take(MAX_REVIEWS) {
+            let batch: Vec<ApiInline> = self
+                .http
+                .get_json(&format!("{repo}/pulls/{number}/reviews/{id}/comments"))?;
+            inline.extend(batch);
+        }
+        reviews.retain(|r| r.state != "PENDING");
+        Ok(Conversation::new(
+            map_conversation(comments, reviews, inline),
+            truncated,
+        ))
+    }
+
+    pub fn submit_review(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        sha: &str,
+        verdict: Verdict,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        let repo = self.repo_url(owner, name);
+        let event = match verdict {
+            Verdict::Comment => {
+                self.http.send_json(
+                    "POST",
+                    &format!("{repo}/issues/{number}/comments"),
+                    &serde_json::json!({ "body": body }),
+                )?;
+                return Ok(());
+            }
+            Verdict::Approve => "APPROVED",
+            Verdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        self.http.send_json(
+            "POST",
+            &format!("{repo}/pulls/{number}/reviews"),
+            &serde_json::json!({ "event": event, "body": body, "commit_id": sha }),
+        )?;
+        Ok(())
+    }
+
     pub fn create_pull_request(
         &self,
         owner: &str,
@@ -492,6 +559,114 @@ impl ApiPull {
     }
 }
 
+/// Reviews whose diff comments are read.
+const MAX_REVIEWS: usize = 30;
+
+#[derive(Deserialize)]
+struct ApiComment {
+    user: Option<ApiUser>,
+    created_at: String,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct ApiReview {
+    id: u64,
+    user: Option<ApiUser>,
+    state: String,
+    #[serde(default)]
+    submitted_at: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    dismissed: bool,
+    #[serde(default)]
+    comments_count: u64,
+}
+
+#[derive(Deserialize)]
+struct ApiInline {
+    user: Option<ApiUser>,
+    created_at: String,
+    #[serde(default)]
+    body: String,
+    path: String,
+    /// Line in the new file; 0 for a comment on a removed line.
+    #[serde(default)]
+    position: u32,
+    /// Line in the old file, for a comment on a removed line.
+    #[serde(default)]
+    original_position: u32,
+    /// Who resolved the thread, if anyone has.
+    resolver: Option<ApiUser>,
+}
+
+fn note(user: Option<ApiUser>, created: String, body: String) -> Note {
+    Note {
+        author: user.map(|u| u.login).unwrap_or_default(),
+        created,
+        body,
+    }
+}
+
+fn map_conversation(
+    comments: Vec<ApiComment>,
+    reviews: Vec<ApiReview>,
+    mut inline: Vec<ApiInline>,
+) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = comments
+        .into_iter()
+        .map(|c| Entry::Comment(note(c.user, c.created_at, c.body)))
+        .collect();
+    for r in reviews {
+        let state = match r.state.as_str() {
+            _ if r.dismissed => ReviewState::Dismissed,
+            "APPROVED" => ReviewState::Approved,
+            "REQUEST_CHANGES" => ReviewState::ChangesRequested,
+            "COMMENT" => ReviewState::Commented,
+            _ => continue, // asking someone for a review
+        };
+        if state != ReviewState::Commented || !r.body.trim().is_empty() {
+            entries.push(Entry::Review {
+                note: note(r.user, r.submitted_at, r.body),
+                state,
+            });
+        }
+    }
+    // Forgejo has no thread ids: comments on the same line are a thread.
+    inline.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut threads: Vec<Entry> = Vec::new();
+    for c in inline {
+        let old_side = c.position == 0 && c.original_position > 0;
+        let line = if old_side {
+            c.original_position
+        } else {
+            c.position
+        };
+        let here = Anchor {
+            path: c.path,
+            line: (line > 0).then_some(line),
+            old_side,
+        };
+        let n = note(c.user, c.created_at, c.body);
+        if let Some(Entry::Thread { notes, .. }) = threads
+            .iter_mut()
+            .find(|t| matches!(t, Entry::Thread { anchor, .. } if *anchor == here))
+        {
+            notes.push(n);
+        } else {
+            threads.push(Entry::Thread {
+                anchor: here,
+                resolved: c.resolver.is_some(),
+                notes: vec![n],
+            });
+        }
+    }
+    entries.extend(threads);
+    entries
+}
+
 #[derive(Deserialize)]
 struct ApiCommit {
     sha: String,
@@ -519,6 +694,90 @@ struct ApiUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::Server;
+
+    #[test]
+    fn sends_comments_and_reviews() {
+        let server = Server::start(&[
+            (201, "{}"),
+            (200, "{}"),
+            (200, "{}"),
+            (422, r#"{"message":"approve your own pull is not allowed"}"#),
+        ]);
+        let fj = ForgejoBrowser {
+            api: server.url.clone(),
+            ..ForgejoBrowser::new("forgejo.test", Some("secret".into()))
+        };
+        for (verdict, body) in [
+            (Verdict::Comment, "hi"),
+            (Verdict::Approve, ""),
+            (Verdict::RequestChanges, "fix"),
+        ] {
+            fj.submit_review("o", "r", 7, "abc", verdict, body).unwrap();
+        }
+        let e = fj
+            .submit_review("o", "r", 7, "abc", Verdict::Approve, "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("HTTP 422: approve your own pull is not allowed"),
+            "{e}"
+        );
+        let sent = server.finish();
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(sent.iter().all(|s| s.auth == "token secret"));
+        assert_eq!(sent[0].what, "POST /repos/o/r/issues/7/comments");
+        assert_eq!(sent[0].body, serde_json::json!({ "body": "hi" }));
+        assert_eq!(sent[1].what, "POST /repos/o/r/pulls/7/reviews");
+        assert_eq!(
+            sent[1].body,
+            serde_json::json!({ "event": "APPROVED", "body": "", "commit_id": "abc" })
+        );
+        assert_eq!(
+            sent[2].body,
+            serde_json::json!({ "event": "REQUEST_CHANGES", "body": "fix", "commit_id": "abc" })
+        );
+    }
+
+    #[test]
+    fn maps_a_conversation() {
+        let comments = serde_json::from_str(
+            r#"[{"user":{"login":"ann"},"created_at":"2026-01-01T00:00:00Z","body":"hi"}]"#,
+        )
+        .unwrap();
+        let reviews = serde_json::from_str(
+            r#"[{"id":1,"user":{"login":"bob"},"state":"REQUEST_REVIEW","submitted_at":"2026-01-01T00:00:00Z"},
+                {"id":2,"user":{"login":"bob"},"state":"APPROVED","dismissed":true,"submitted_at":"2026-01-02T00:00:00Z"},
+                {"id":3,"user":{"login":"bob"},"state":"REQUEST_CHANGES","body":"fix it","submitted_at":"2026-01-03T00:00:00Z"}]"#,
+        )
+        .unwrap();
+        let inline = serde_json::from_str(
+            r#"[{"user":{"login":"bob"},"created_at":"2026-01-05T00:00:00Z","body":"second","path":"a.rs","position":0,"original_position":3},
+                {"user":{"login":"bob"},"created_at":"2026-01-04T00:00:00Z","body":"first","path":"a.rs","position":0,"original_position":3,"resolver":{"login":"ann"}},
+                {"user":{"login":"bob"},"created_at":"2026-01-06T00:00:00Z","body":"new side","path":"a.rs","position":3,"original_position":0}]"#,
+        )
+        .unwrap();
+        let entries = map_conversation(comments, reviews, inline);
+        assert_eq!(entries.len(), 5, "{entries:?}");
+        assert!(matches!(
+            &entries[1],
+            Entry::Review {
+                state: ReviewState::Dismissed,
+                ..
+            }
+        ));
+        let Entry::Thread {
+            anchor,
+            resolved,
+            notes,
+        } = &entries[3]
+        else {
+            panic!("{entries:?}")
+        };
+        assert!(*resolved && anchor.old_side && anchor.line == Some(3));
+        assert_eq!(notes[0].body, "first");
+        assert!(matches!(&entries[4], Entry::Thread { anchor, .. } if !anchor.old_side));
+    }
 
     /// Browses a public Codeberg repo. `cargo test -p mergewell-forge forgejo -- --ignored`
     #[test]

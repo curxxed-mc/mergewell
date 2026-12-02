@@ -903,6 +903,220 @@ mod pr_checks {
     }
 }
 
+// ---- Reviewing pull requests -------------------------------------------------
+
+mod pr_review {
+    use super::*;
+    use crate::PrMsg;
+    use crate::prs::{PrPanel, PrTab};
+    use iced::widget::text_editor::{Action, Content, Edit};
+    use mergewell_core::{DiffStatus, FileDiff};
+    use mergewell_forge::{
+        Anchor, Checks, Conversation, Entry, Note, PullRequest, ReviewState, Verdict,
+    };
+
+    fn pr(number: u64, sha: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: "Add a thing".into(),
+            author: "me".into(),
+            source_branch: "thing".into(),
+            target_branch: "main".into(),
+            from_fork: false,
+            draft: false,
+            updated: "2026-11-30".into(),
+            web_url: "https://example.org/pr/7".into(),
+            body: String::new(),
+            api_id: String::new(),
+            head_sha: sha.into(),
+        }
+    }
+
+    fn note(author: &str, body: &str) -> Note {
+        Note {
+            author: author.into(),
+            created: "2026-12-01T10:00:00Z".into(),
+            body: body.into(),
+        }
+    }
+
+    fn thread(line: Option<u32>, body: &str) -> Entry {
+        Entry::Thread {
+            anchor: Anchor {
+                path: "a.rs".into(),
+                line,
+                old_side: false,
+            },
+            resolved: false,
+            notes: vec![note("bob", body), note("ann", "a reply")],
+        }
+    }
+
+    /// The panel with PR #7 (of #7 and #8) open, its changes and
+    /// conversation loaded.
+    fn panel() -> PrPanel {
+        let mut panel = PrPanel {
+            list: Some(Ok(vec![pr(7, "abc"), pr(8, "def")])),
+            verdicts: vec![Verdict::Comment, Verdict::Approve, Verdict::RequestChanges],
+            ..PrPanel::default()
+        };
+        panel.open_pr(pr(7, "abc"));
+        panel.files_loaded(
+            7,
+            Ok(vec![FileDiff {
+                path: "a.rs".into(),
+                old_path: None,
+                status: DiffStatus::Modified,
+                additions: 1,
+                deletions: 1,
+                binary: false,
+                patch: Some("@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n".into()),
+                too_large: false,
+            }]),
+        );
+        panel.conversation_loaded(
+            7,
+            Ok(Conversation {
+                entries: vec![
+                    Entry::Comment(note("ann", "please look")),
+                    thread(Some(2), "why shout?"),
+                    thread(None, "outdated remark"),
+                    Entry::Review {
+                        note: note("bob", ""),
+                        state: ReviewState::Approved,
+                    },
+                ],
+                truncated: false,
+            }),
+        );
+        panel
+    }
+
+    fn tab(panel: &mut PrPanel, tab: PrTab) {
+        panel.open.as_mut().unwrap().tab = tab;
+    }
+
+    fn write(panel: &mut PrPanel, text: &str) {
+        panel.open.as_mut().unwrap().draft = Content::with_text(text);
+    }
+
+    fn written(panel: &PrPanel) -> String {
+        panel.open.as_ref().unwrap().draft.text().trim().to_string()
+    }
+
+    fn click(panel: &PrPanel, label: &str) -> Vec<Message> {
+        let mut sim = iced_test::simulator(panel.view(true, None));
+        sim.click(label)
+            .unwrap_or_else(|e| panic!("no {label:?} button: {e:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn shows(panel: &PrPanel, label: &str) -> bool {
+        iced_test::simulator(panel.view(true, None))
+            .find(label)
+            .is_ok()
+    }
+
+    fn submits(panel: &PrPanel, label: &str, verdict: Verdict) -> bool {
+        matches!(
+            click(panel, label).as_slice(),
+            [Message::Prs(PrMsg::ReviewSubmit(v))] if *v == verdict
+        )
+    }
+
+    #[test]
+    fn threads_show_in_the_diff_and_the_conversation() {
+        let mut panel = panel();
+        assert!(shows(&panel, "2 threads"));
+        assert!(shows(&panel, "why shout?") && shows(&panel, "a reply"));
+        // Its line is gone: above the diff instead of lost.
+        assert!(shows(&panel, "On lines not in this diff:"));
+        assert!(shows(&panel, "outdated remark"));
+        assert!(matches!(
+            click(&panel, "Conversation (4)").as_slice(),
+            [Message::Prs(PrMsg::PrTab(PrTab::Conversation))]
+        ));
+        tab(&mut panel, PrTab::Conversation);
+        assert!(shows(&panel, "please look") && shows(&panel, "a.rs:2"));
+        assert!(matches!(
+            click(&panel, "Show in changes").as_slice(),
+            [Message::Prs(PrMsg::ShowPrFile(0))]
+        ));
+    }
+
+    #[test]
+    fn only_an_approval_can_go_without_text() {
+        let mut panel = panel();
+        tab(&mut panel, PrTab::Conversation);
+        assert!(click(&panel, "Comment").is_empty());
+        assert!(click(&panel, "Request changes").is_empty());
+        assert!(submits(&panel, "Approve", Verdict::Approve));
+        write(&mut panel, "fix it");
+        assert!(submits(&panel, "Comment", Verdict::Comment));
+        assert!(submits(&panel, "Request changes", Verdict::RequestChanges));
+        // Nothing twice: not while one is being sent.
+        panel.open.as_mut().unwrap().sending = true;
+        assert!(click(&panel, "Comment").is_empty());
+        // GitLab: no Request changes.
+        panel.verdicts.pop();
+        assert!(!shows(&panel, "Request changes"));
+    }
+
+    #[test]
+    fn a_push_since_opening_must_be_reloaded_before_reviewing() {
+        let mut panel = panel();
+        tab(&mut panel, PrTab::Conversation);
+        write(&mut panel, "nice");
+        panel.checks_loaded(7, Ok((pr(7, "new"), Checks::default())));
+        assert!(shows(
+            &panel,
+            "New commits were pushed since you opened this."
+        ));
+        assert!(click(&panel, "Approve").is_empty());
+        assert!(submits(&panel, "Comment", Verdict::Comment));
+        assert!(matches!(
+            click(&panel, "Reload").as_slice(),
+            [Message::Prs(PrMsg::OpenPr(7))]
+        ));
+        // Reloading: the new commit, with what was written kept.
+        let latest = panel.find(7).cloned().unwrap();
+        panel.open_pr(latest);
+        tab(&mut panel, PrTab::Conversation);
+        assert_eq!(panel.open.as_ref().unwrap().reviewed_sha, "new");
+        assert_eq!(written(&panel), "nice");
+        assert!(submits(&panel, "Approve", Verdict::Approve));
+    }
+
+    #[test]
+    fn unsent_text_survives_going_back_and_failing() {
+        let mut panel = panel();
+        write(&mut panel, "half a thought");
+        panel.close_pr();
+        panel.open_pr(pr(8, "def"));
+        assert_eq!(written(&panel), "");
+        panel.open_pr(pr(7, "abc"));
+        assert_eq!(written(&panel), "half a thought");
+        tab(&mut panel, PrTab::Conversation);
+        assert!(!panel.review_sent(7, &Err("HTTP 422: can't approve your own".into())));
+        assert!(shows(&panel, "HTTP 422: can't approve your own"));
+        assert_eq!(written(&panel), "half a thought");
+        assert!(panel.review_sent(7, &Ok(())));
+        assert_eq!(written(&panel), "");
+    }
+
+    #[test]
+    fn typing_goes_into_the_review_unless_its_being_sent() {
+        let scratch = Scratch::new("ui-pr-review");
+        let mut app = app(&scratch);
+        app.prs = panel();
+        let key = |c| -> Message { PrMsg::ReviewEdit(Action::Edit(Edit::Insert(c))).into() };
+        let _ = app.update(key('a'));
+        app.prs.open.as_mut().unwrap().sending = true;
+        let _ = app.update(key('b'));
+        assert_eq!(written(&app.prs), "a");
+    }
+}
+
 // ---- Diverged pulls and conflicts --------------------------------------------
 
 mod conflicts {

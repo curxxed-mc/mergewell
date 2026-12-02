@@ -6,10 +6,13 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Length};
 use mergewell_core::FileDiff;
-use mergewell_forge::{CheckState, Checks, ChecksStatus, MergeMethod, PullRequest};
+use mergewell_forge::{
+    CheckState, Checks, ChecksStatus, Conversation, Entry, MergeMethod, Note, PullRequest,
+    ReviewState, Verdict,
+};
 
 use crate::PrMsg;
-use crate::commit::PreparedDiff;
+use crate::commit::{self, PreparedDiff};
 use crate::{Message, bold};
 
 /// What this forge calls them, for labels.
@@ -74,6 +77,23 @@ pub struct OpenPr {
     files: Option<Result<Vec<FileDiff>, String>>,
     selected: usize,
     diff: Option<PreparedDiff>,
+    /// `None` while loading.
+    pub conversation: Option<Result<Conversation, String>>,
+    pub tab: PrTab,
+    /// The head commit when the changes were loaded: what a review is for.
+    pub reviewed_sha: String,
+    /// The comment or review being written.
+    pub draft: text_editor::Content,
+    /// It's being sent.
+    pub sending: bool,
+    pub review_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrTab {
+    #[default]
+    Changes,
+    Conversation,
 }
 
 pub struct NewPrForm {
@@ -104,6 +124,10 @@ pub struct PrPanel {
     pub confirm: Option<PrAction>,
     /// An action on the open PR is running.
     pub acting: bool,
+    /// What the forge lets you say about a PR.
+    pub verdicts: Vec<Verdict>,
+    /// Unsent comments, by PR number, kept while another is open.
+    pub(crate) drafts: std::collections::HashMap<u64, String>,
 }
 
 /// Actions on an open pull request that change it on the forge.
@@ -149,9 +173,30 @@ impl PrPanel {
         }
     }
 
+    /// Closes the open PR's view, keeping an unsent comment for later.
+    pub fn close_pr(&mut self) {
+        if let Some(open) = self.open.take() {
+            let text = open.draft.text();
+            if text.trim().is_empty() {
+                self.drafts.remove(&open.pr.number);
+            } else {
+                self.drafts.insert(open.pr.number, text);
+            }
+        }
+    }
+
     pub fn open_pr(&mut self, pr: PullRequest) {
+        self.close_pr();
         self.confirm = None;
+        let draft = self.drafts.get(&pr.number).map_or("", String::as_str);
+        let draft = text_editor::Content::with_text(draft);
         self.open = Some(OpenPr {
+            reviewed_sha: pr.head_sha.clone(),
+            conversation: None,
+            tab: PrTab::default(),
+            draft,
+            sending: false,
+            review_error: None,
             pr,
             checks: None,
             files: None,
@@ -162,13 +207,45 @@ impl PrPanel {
 
     /// New check results for the open PR (and its latest head commit).
     pub fn checks_loaded(&mut self, number: u64, result: Result<(PullRequest, Checks), String>) {
+        let result = result.map(|(pr, checks)| {
+            self.update_pr(number, |p| p.head_sha = pr.head_sha.clone());
+            checks
+        });
         if let Some(open) = &mut self.open
             && open.pr.number == number
         {
-            open.checks = Some(result.map(|(pr, checks)| {
-                open.pr.head_sha = pr.head_sha;
-                checks
-            }));
+            open.checks = Some(result);
+        }
+    }
+
+    pub fn conversation_loaded(&mut self, number: u64, result: Result<Conversation, String>) {
+        if let Some(open) = &mut self.open
+            && open.pr.number == number
+        {
+            open.conversation = Some(result);
+        }
+    }
+
+    /// Sending a comment or review finished. Returns whether it worked and
+    /// its PR is still open.
+    pub fn review_sent(&mut self, number: u64, result: &Result<(), String>) -> bool {
+        if result.is_ok() {
+            self.drafts.remove(&number);
+        }
+        let Some(open) = self.open.as_mut().filter(|o| o.pr.number == number) else {
+            return false;
+        };
+        open.sending = false;
+        match result {
+            Ok(()) => {
+                open.draft = text_editor::Content::new();
+                open.review_error = None;
+                true
+            }
+            Err(e) => {
+                open.review_error = Some(e.clone());
+                false
+            }
         }
     }
 
@@ -514,15 +591,6 @@ impl PrPanel {
             head = head.push(self.checks_view(open));
         }
         head = head.push(self.merge_bar(p, idle));
-        if !p.body.trim().is_empty() {
-            head = head.push(
-                container(scrollable(text(p.body.trim()).size(13)).height(Length::Shrink))
-                    .padding(10)
-                    .max_height(180)
-                    .width(Fill)
-                    .style(container::rounded_box),
-            );
-        }
 
         let files: Element<'a, Message> = match &open.files {
             None => text("Loading changes…").into(),
@@ -538,6 +606,18 @@ impl PrPanel {
                             row![
                                 text(f.status.letter().to_string()).size(12),
                                 text(name).size(13).width(Fill),
+                                text(match open.thread_count(&f.path) {
+                                    0 => String::new(),
+                                    1 => "1 thread".into(),
+                                    n => format!("{n} threads"),
+                                })
+                                .size(11)
+                                // Grey on the selected row's grey can't be read.
+                                .style(if i == open.selected {
+                                    text::default
+                                } else {
+                                    text::secondary
+                                }),
                                 text(format!("+{}", f.additions))
                                     .size(11)
                                     .style(text::success),
@@ -563,7 +643,7 @@ impl PrPanel {
                 .width(Length::Fixed(260.0))
                 .height(Fill);
                 let diff: Element<'a, Message> = match &open.diff {
-                    Some(d) => d.view(),
+                    Some(d) => open.diff_view(d),
                     None => text("").into(),
                 };
                 column![
@@ -580,7 +660,128 @@ impl PrPanel {
             }
         };
 
-        column![head, files].spacing(12).height(Fill).into()
+        let tab = |label: String, tab: PrTab| {
+            button(text(label).size(13))
+                .style(if open.tab == tab {
+                    button::secondary
+                } else {
+                    button::text
+                })
+                .padding([4, 10])
+                .on_press(Message::Prs(PrMsg::PrTab(tab)))
+        };
+        let count = match &open.conversation {
+            Some(Ok(c)) if !c.entries.is_empty() => format!(" ({})", c.entries.len()),
+            _ => String::new(),
+        };
+        let tabs = row![
+            tab("Changes".into(), PrTab::Changes),
+            tab(format!("Conversation{count}"), PrTab::Conversation),
+        ]
+        .spacing(4);
+        let body = match open.tab {
+            PrTab::Changes => files,
+            PrTab::Conversation => self.conversation_view(open, idle),
+        };
+        column![head, tabs, body].spacing(12).height(Fill).into()
+    }
+
+    /// Everything said so far, then a box to comment or review.
+    fn conversation_view<'a>(&'a self, open: &'a OpenPr, idle: bool) -> Element<'a, Message> {
+        use crate::contrast::{self, Tone};
+        let said: Element<'a, Message> = match &open.conversation {
+            None => text("Loading the conversation…").into(),
+            Some(Err(e)) => text(format!("Couldn't load the conversation: {e}"))
+                .size(13)
+                .style(contrast::style(Tone::Danger, contrast::page))
+                .into(),
+            Some(Ok(c)) if c.entries.is_empty() => text("No comments yet.")
+                .size(13)
+                .style(text::secondary)
+                .into(),
+            Some(Ok(c)) => {
+                let mut col = column(c.entries.iter().map(|e| open.entry_view(e))).spacing(8);
+                if c.truncated {
+                    col = col.push(
+                        text("There's more than fits here (Open on web for all).")
+                            .size(12)
+                            .style(text::secondary),
+                    );
+                }
+                col.into()
+            }
+        };
+
+        let moved = open.pr.head_sha != open.reviewed_sha;
+        let empty = open.draft.text().trim().is_empty();
+        let free = idle && !self.acting && !open.sending;
+        let mut buttons = row![].spacing(8).align_y(iced::Center);
+        for &verdict in &self.verdicts {
+            let (label, style): (_, fn(&iced::Theme, button::Status) -> button::Style) =
+                match verdict {
+                    Verdict::Comment => ("Comment", button::secondary),
+                    Verdict::Approve => ("Approve", button::primary),
+                    Verdict::RequestChanges => ("Request changes", button::danger),
+                };
+            // A review is for what you saw; a comment is fine any time.
+            let allowed = free
+                && (!empty || !verdict.needs_body())
+                && (verdict == Verdict::Comment || !moved);
+            buttons = buttons.push(
+                button(text(label).size(13))
+                    .style(style)
+                    .padding([5, 12])
+                    .on_press_maybe(allowed.then_some(Message::Prs(PrMsg::ReviewSubmit(verdict)))),
+            );
+        }
+        if open.sending {
+            buttons = buttons.push(text("Sending…").size(12).style(text::secondary));
+        }
+        let mut write = column![
+            text_editor(&open.draft)
+                .placeholder("Write a comment or review")
+                .on_action(|a| PrMsg::ReviewEdit(a).into())
+                .height(Length::Fixed(90.0))
+                .padding(8),
+        ]
+        .spacing(6);
+        if moved {
+            write = write.push(
+                row![
+                    text("New commits were pushed since you opened this.").size(12),
+                    button(text("Reload").size(12))
+                        .style(button::secondary)
+                        .padding([3, 8])
+                        .on_press_maybe(
+                            (!open.sending).then_some(Message::Prs(PrMsg::OpenPr(open.pr.number))),
+                        ),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            );
+        }
+        if let Some(e) = &open.review_error {
+            write = write.push(
+                text(e)
+                    .size(12)
+                    .style(contrast::style(Tone::Danger, contrast::page)),
+            );
+        }
+        let mut col = column![].spacing(10);
+        if !open.pr.body.trim().is_empty() {
+            col = col.push(
+                container(text(open.pr.body.trim()).size(13))
+                    .padding(10)
+                    .width(Fill)
+                    .style(container::rounded_box),
+            );
+        }
+        // Scrolls as a whole: the checks above can leave little room. The
+        // gap keeps the scrollbar off the text.
+        scrollable(col.push(said).push(write.push(buttons)).width(Fill))
+            .spacing(6)
+            .height(Fill)
+            .into()
     }
 
     /// Mark ready, merge (method + delete branch) and close, with a
@@ -764,7 +965,147 @@ impl PrPanel {
     }
 }
 
+/// Someone's note: who, when and what.
+fn note_view<'a>(note: &'a Note, did: &'a str) -> Element<'a, Message> {
+    let mut col = column![
+        row![
+            text(&note.author).size(13).font(bold()),
+            text(format!("{did}{}", note.date()))
+                .size(12)
+                .style(text::secondary),
+        ]
+        .spacing(8)
+        .align_y(iced::Center)
+    ]
+    .spacing(3);
+    if !note.body.trim().is_empty() {
+        col = col.push(text(note.body.trim()).size(13));
+    }
+    col.into()
+}
+
+/// A thread's notes in a box.
+fn thread_view<'a>(notes: &'a [Note], resolved: bool) -> Element<'a, Message> {
+    let mut col = column(notes.iter().map(|n| note_view(n, ""))).spacing(8);
+    if resolved {
+        col = col.push(text("Resolved").size(11).style(text::secondary));
+    }
+    container(col)
+        .padding(8)
+        .width(Fill)
+        .style(container::rounded_box)
+        .into()
+}
+
 impl OpenPr {
+    fn thread_count(&self, path: &str) -> usize {
+        match &self.conversation {
+            Some(Ok(c)) => c.threads(path).count(),
+            _ => 0,
+        }
+    }
+
+    /// The selected file's diff with its threads under their lines. Ones
+    /// whose line isn't in the diff (outdated, or on the file) go on top.
+    fn diff_view<'a>(&'a self, diff: &'a PreparedDiff) -> Element<'a, Message> {
+        let threads: Vec<_> = match &self.conversation {
+            Some(Ok(c)) => c
+                .threads(diff.path())
+                .filter_map(|e| match e {
+                    Entry::Thread {
+                        anchor,
+                        resolved,
+                        notes,
+                    } => Some((
+                        anchor
+                            .line
+                            .filter(|&l| diff.has_line(anchor.old_side, l))
+                            .map(|l| (anchor.old_side, l)),
+                        *resolved,
+                        notes,
+                    )),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut loose = threads.iter().filter(|(at, ..)| at.is_none()).peekable();
+        let top = loose.peek().is_some().then(|| {
+            let boxes = column(loose.map(|(_, resolved, notes)| thread_view(notes, *resolved)));
+            container(
+                column![
+                    text("On lines not in this diff:")
+                        .size(12)
+                        .style(text::secondary),
+                    scrollable(boxes.spacing(6)),
+                ]
+                .spacing(4),
+            )
+            .max_height(180)
+            .into()
+        });
+        diff.view_with(top, |line| {
+            let here: Vec<_> = threads
+                .iter()
+                .filter(|(at, ..)| at.is_some_and(|(old, n)| commit::at(line, old, n)))
+                .map(|(_, resolved, notes)| thread_view(notes, *resolved))
+                .collect();
+            (!here.is_empty()).then(|| {
+                container(column(here).spacing(6))
+                    .padding([6, 12])
+                    .width(Fill)
+                    .into()
+            })
+        })
+    }
+
+    /// One part of the conversation.
+    fn entry_view<'a>(&'a self, entry: &'a Entry) -> Element<'a, Message> {
+        let content: Element<'a, Message> = match entry {
+            Entry::Comment(note) => note_view(note, ""),
+            Entry::Review { note, state } => note_view(
+                note,
+                match state {
+                    ReviewState::Approved => "approved  ·  ",
+                    ReviewState::ChangesRequested => "requested changes  ·  ",
+                    ReviewState::Commented => "reviewed  ·  ",
+                    ReviewState::Dismissed => "reviewed (dismissed)  ·  ",
+                },
+            ),
+            Entry::Thread {
+                anchor,
+                resolved,
+                notes,
+            } => {
+                let place = match anchor.line {
+                    Some(l) => format!("{}:{l}", anchor.path),
+                    None => anchor.path.clone(),
+                };
+                let mut place = row![text(place).size(12).style(text::secondary)]
+                    .spacing(8)
+                    .align_y(iced::Center);
+                if let Some(Ok(files)) = &self.files
+                    && let Some(i) = files.iter().position(|f| f.path == anchor.path)
+                {
+                    place = place.push(
+                        button(text("Show in changes").size(11))
+                            .style(button::text)
+                            .padding([0, 4])
+                            .on_press(Message::Prs(PrMsg::ShowPrFile(i))),
+                    );
+                }
+                return column![place, thread_view(notes, *resolved)]
+                    .spacing(3)
+                    .into();
+            }
+        };
+        container(content)
+            .padding(8)
+            .width(Fill)
+            .style(container::rounded_box)
+            .into()
+    }
+
     fn select(&mut self, index: usize) {
         self.selected = index;
         self.diff = match &self.files {
