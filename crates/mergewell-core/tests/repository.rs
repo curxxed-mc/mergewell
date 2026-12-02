@@ -1476,6 +1476,7 @@ mod conflicts {
             Operation::Rebase {
                 branch: Some("main".into()),
                 onto: "origin/main".into(),
+                onto_sha: git(&p.me, &["rev-parse", "origin/main"]).trim().into(),
                 step: 1,
                 total: 2,
                 commit: Some("mine".into()),
@@ -1552,7 +1553,7 @@ mod conflicts {
             PullOutcome::Conflicts
         );
         // Don't resolve "me f": leave it out and carry on.
-        assert_eq!(repo.skip_rebase_commit().unwrap(), ContinueOutcome::Done);
+        assert_eq!(repo.skip_commit().unwrap(), ContinueOutcome::Done);
         assert_eq!(
             (read(&p.me, "f"), read(&p.me, "g")),
             ("f up\n".into(), "g me\n".into())
@@ -1649,5 +1650,354 @@ mod conflicts {
         assert_eq!(repo.pull_preference(), Some(PullStrategy::Rebase));
         git(&p.me, &["config", "pull.rebase", "false"]);
         assert_eq!(repo.pull_preference(), Some(PullStrategy::Merge));
+    }
+}
+
+// ---- History, blame, and joining branches ------------------------------------
+
+mod history {
+    use super::*;
+    use mergewell_core::{
+        ApplyOutcome, ContinueOutcome, HistoryFilter, HistoryQuery, Operation, PullOutcome,
+        PullStrategy, Side,
+    };
+
+    fn out(t: &TempRepo, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&t.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit(t: &TempRepo, path: &str, contents: &str, message: &str) -> String {
+        t.write(path, contents);
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", message]);
+        out(t, &["rev-parse", "HEAD"])
+    }
+
+    fn open(t: &TempRepo) -> Repository {
+        Repository::discover(t.path()).unwrap()
+    }
+
+    fn subjects(repo: &Repository, filter: HistoryFilter) -> Vec<String> {
+        repo.history(&HistoryQuery {
+            filter: Some(filter),
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|c| c.summary)
+        .collect()
+    }
+
+    /// `main` with one commit, `side` with `f` changed, checked out on main.
+    fn two_branches(name: &str, main: &str, side: &str) -> (TempRepo, Repository) {
+        let t = TempRepo::new(name);
+        commit(&t, "f", "a\nb\nc\n", "base");
+        t.git(&["switch", "-q", "-c", "side"]);
+        commit(&t, "f", side, "on side");
+        t.git(&["switch", "-q", "main"]);
+        commit(
+            &t,
+            if main.is_empty() { "g" } else { "f" },
+            if main.is_empty() { "g\n" } else { main },
+            "on main",
+        );
+        let repo = open(&t);
+        (t, repo)
+    }
+
+    #[test]
+    fn searches_by_message_author_and_path_literally() {
+        let t = TempRepo::new("search");
+        commit(&t, "src/a[1].rs", "1\n", "Add [thing]");
+        commit(
+            &t,
+            "docs/b.md",
+            "1\n",
+            "Second\n\nmentions a THING in the body\n\nCo-authored-by: Ann <ann@e>",
+        );
+        t.git(&[
+            "-c",
+            "user.name=Zoë",
+            "-c",
+            "user.email=zoe@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Third",
+        ]);
+        let repo = open(&t);
+        assert_eq!(
+            subjects(&repo, HistoryFilter::Message("thing".into())),
+            ["Second", "Add [thing]"]
+        );
+        // Not a pattern: brackets and dots are just text.
+        assert_eq!(
+            subjects(&repo, HistoryFilter::Message("[thing]".into())),
+            ["Add [thing]"]
+        );
+        assert!(subjects(&repo, HistoryFilter::Message("t.ing".into())).is_empty());
+        assert_eq!(
+            subjects(&repo, HistoryFilter::Author("ZOE@".into())),
+            ["Third"]
+        );
+        assert_eq!(
+            subjects(&repo, HistoryFilter::Path("A[1]".into())),
+            ["Add [thing]"]
+        );
+        assert_eq!(
+            subjects(&repo, HistoryFilter::Path("DOCS/".into())),
+            ["Second"]
+        );
+        assert!(subjects(&repo, HistoryFilter::Path("a?1".into())).is_empty());
+        // Text that looks like an option or magic stays text.
+        for odd in ["--all", "-n1", ":(exclude)x", "\\"] {
+            for f in [
+                HistoryFilter::Message(odd.into()),
+                HistoryFilter::Author(odd.into()),
+                HistoryFilter::Path(odd.into()),
+            ] {
+                assert!(subjects(&repo, f).is_empty(), "{odd}");
+            }
+        }
+        let all = repo.log(10).unwrap();
+        assert_eq!(all[1].coauthors[0].email, "ann@e");
+        assert_eq!(
+            (all[0].author.as_str(), all[0].email.as_str()),
+            ("Zoë", "zoe@example.org")
+        );
+        let page = repo
+            .history(&HistoryQuery {
+                skip: 1,
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].summary, "Second");
+    }
+
+    #[test]
+    fn file_history_follows_renames_and_odd_names() {
+        let t = TempRepo::new("follow");
+        commit(&t, "old*.txt", "one\ntwo\nthree\n", "create");
+        commit(&t, "oldX.txt", "other\n", "decoy");
+        t.git(&["mv", "old*.txt", ":new.txt"]);
+        t.git(&["commit", "-q", "-m", "rename"]);
+        commit(&t, ":new.txt", "one\ntwo\nTHREE\n", "edit");
+        assert_eq!(
+            subjects(&open(&t), HistoryFilter::File(":new.txt".into())),
+            ["edit", "rename", "create"]
+        );
+    }
+
+    #[test]
+    fn blames_lines_including_uncommitted_ones() {
+        let t = TempRepo::new("blame");
+        let first = commit(&t, "-f.txt", "one\ntwo\n", "first");
+        let second = commit(&t, "-f.txt", "one\nTWO\n", "second");
+        t.write("-f.txt", "one\nTWO\nthree\n");
+        let lines = open(&t).blame("-f.txt").unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            (lines[0].sha.as_str(), lines[0].text.as_str()),
+            (first.as_str(), "one")
+        );
+        assert_eq!(
+            (lines[1].sha.as_str(), lines[1].summary.as_str()),
+            (second.as_str(), "second")
+        );
+        assert!(!lines[2].committed() && lines[1].committed());
+        assert_eq!(lines[0].email, "test@example.com");
+        assert!(open(&t).blame("missing").is_err());
+    }
+
+    #[test]
+    fn detail_says_whether_a_commit_is_here_and_unpushed_lists_the_rest() {
+        let (t, repo) = two_branches("onhead", "", "a\nS\nc\n");
+        let side = out(&t, &["rev-parse", "side"]);
+        assert_eq!(repo.commit_detail(&side).unwrap().on_head, Some(false));
+        assert_eq!(repo.commit_detail("HEAD").unwrap().on_head, Some(true));
+        assert_eq!(
+            repo.commit_detail("HEAD").unwrap().email,
+            "test@example.com"
+        );
+        assert!(repo.unpushed().unwrap().is_empty()); // no remote at all
+        t.git(&["remote", "add", "origin", "https://example.org/x/y.git"]);
+        t.git(&["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+        assert_eq!(
+            open(&t).unpushed().unwrap(),
+            [out(&t, &["rev-parse", "HEAD"])]
+        );
+    }
+
+    #[test]
+    fn merges_a_branch_even_if_a_tag_has_its_name() {
+        let (t, repo) = two_branches("join-merge", "", "a\nS\nc\n");
+        t.git(&["tag", "side", "HEAD"]); // "side" alone now means the tag
+        t.write("untracked-edit", "x\n");
+        t.write("g", "dirty\n");
+        let side = repo.branch_ref("side").unwrap();
+        assert_eq!(side, "refs/heads/side");
+        assert_eq!(repo.branch_ref("nope"), None);
+        assert_eq!(repo.count_commits(&side, "HEAD").unwrap(), 1);
+        assert_eq!(
+            repo.join_branch(&side, PullStrategy::Merge).unwrap(),
+            PullOutcome::Merged
+        );
+        assert_eq!(
+            out(&t, &["log", "-1", "--format=%s"]),
+            "Merge branch 'side'"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("f")).unwrap(),
+            "a\nS\nc\n"
+        );
+        // Uncommitted work came through.
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("g")).unwrap(),
+            "dirty\n"
+        );
+        assert_eq!(
+            repo.join_branch(&side, PullStrategy::Merge).unwrap(),
+            PullOutcome::UpToDate
+        );
+        // The other way it's a fast-forward.
+        t.git(&["checkout", "-q", "g"]);
+        t.git(&["switch", "-q", "refs/heads/side", "--detach"]);
+        t.git(&["switch", "-q", "-C", "behind"]);
+        assert!(matches!(
+            open(&t)
+                .join_branch("refs/heads/main", PullStrategy::Merge)
+                .unwrap(),
+            PullOutcome::FastForwarded { commits: 2 }
+        ));
+        assert!(open(&t).join_branch("--help", PullStrategy::Merge).is_err());
+    }
+
+    #[test]
+    fn merge_conflict_names_the_branch_and_continues() {
+        let (t, repo) = two_branches("join-conflict", "a\nM\nc\n", "a\nS\nc\n");
+        assert_eq!(
+            repo.join_branch("refs/heads/side", PullStrategy::Merge)
+                .unwrap(),
+            PullOutcome::Conflicts
+        );
+        assert_eq!(
+            repo.operation(),
+            Some(Operation::Merge {
+                incoming: "side".into()
+            })
+        );
+        // One thing at a time.
+        assert!(
+            repo.join_branch("refs/heads/side", PullStrategy::Rebase)
+                .is_err()
+        );
+        assert!(repo.cherry_pick(&out(&t, &["rev-parse", "side"])).is_err());
+        repo.resolve_with("f", Side::Theirs).unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(out(&t, &["log", "-1", "--format=%P"]).split(' ').count(), 2);
+    }
+
+    #[test]
+    fn rebases_onto_a_branch_and_says_which_and_what_was_pushed() {
+        let (t, repo) = two_branches("join-rebase", "a\nM\nc\n", "a\nS\nc\n");
+        t.git(&["switch", "-q", "side"]);
+        let before = out(&t, &["rev-parse", "HEAD"]);
+        assert_eq!(repo.pushed_since("refs/heads/main").unwrap(), 0);
+        t.git(&["update-ref", "refs/remotes/origin/side", "HEAD"]);
+        assert_eq!(repo.pushed_since("refs/heads/main").unwrap(), 1);
+        assert_eq!(
+            repo.join_branch("refs/heads/main", PullStrategy::Rebase)
+                .unwrap(),
+            PullOutcome::Conflicts
+        );
+        let main = out(&t, &["rev-parse", "main"]);
+        assert!(matches!(
+            repo.operation(),
+            Some(Operation::Rebase { onto, onto_sha, branch, .. })
+                if onto == "main" && onto_sha == main && branch.as_deref() == Some("side")
+        ));
+        repo.abort_operation().unwrap();
+        assert_eq!(out(&t, &["rev-parse", "HEAD"]), before);
+        // A clean one.
+        t.git(&["switch", "-q", "-c", "clean", "main~1"]);
+        commit(&t, "new", "n\n", "clean work");
+        assert_eq!(
+            open(&t)
+                .join_branch("refs/heads/main", PullStrategy::Rebase)
+                .unwrap(),
+            PullOutcome::Rebased
+        );
+        assert_eq!(out(&t, &["rev-parse", "HEAD~1"]), main);
+    }
+
+    #[test]
+    fn cherry_picks_and_reverts() {
+        let (t, repo) = two_branches("pick", "", "a\nS\nc\n");
+        let side = out(&t, &["rev-parse", "side"]);
+        assert_eq!(repo.cherry_pick(&side).unwrap(), ApplyOutcome::Done);
+        assert_eq!(out(&t, &["log", "-1", "--format=%s"]), "on side");
+        // Again: nothing to do, and nothing left half done.
+        let again = repo.cherry_pick(&side).unwrap_err().to_string();
+        assert!(again.contains("already has those changes"), "{again}");
+        assert_eq!(repo.operation(), None);
+        assert_eq!(repo.status().unwrap().len(), 0);
+
+        let head = out(&t, &["rev-parse", "HEAD"]);
+        assert_eq!(repo.revert(&head).unwrap(), ApplyOutcome::Done);
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("f")).unwrap(),
+            "a\nb\nc\n"
+        );
+        assert!(repo.cherry_pick("--abort").is_err());
+        assert!(repo.revert("HEAD").is_err());
+    }
+
+    #[test]
+    fn conflicting_cherry_pick_and_revert_continue_skip_or_abort() {
+        let (t, repo) = two_branches("pick-conflict", "a\nM\nc\n", "a\nS\nc\n");
+        let side = out(&t, &["rev-parse", "side"]);
+        let main = out(&t, &["rev-parse", "HEAD"]);
+        assert_eq!(repo.cherry_pick(&side).unwrap(), ApplyOutcome::Conflicts);
+        assert_eq!(repo.operation(), Some(Operation::CherryPick));
+        assert!(repo.conflict_file("f").unwrap().conflict_count() == 1);
+        repo.abort_operation().unwrap();
+        assert_eq!(out(&t, &["rev-parse", "HEAD"]), main);
+
+        repo.cherry_pick(&side).unwrap();
+        repo.resolve_with("f", Side::Theirs).unwrap();
+        assert_eq!(repo.continue_operation().unwrap(), ContinueOutcome::Done);
+        assert_eq!(out(&t, &["log", "-1", "--format=%s"]), "on side");
+
+        // Reverting the older change now conflicts; skipping drops it.
+        assert_eq!(repo.revert(&main).unwrap(), ApplyOutcome::Conflicts);
+        assert_eq!(repo.operation(), Some(Operation::Revert));
+        assert_eq!(repo.skip_commit().unwrap(), ContinueOutcome::Done);
+        assert_eq!(repo.operation(), None);
+        assert_eq!(repo.status().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reverts_a_merge_against_its_first_parent() {
+        let (t, repo) = two_branches("revert-merge", "", "a\nS\nc\n");
+        repo.join_branch("refs/heads/side", PullStrategy::Merge)
+            .unwrap();
+        let merge = out(&t, &["rev-parse", "HEAD"]);
+        assert_eq!(repo.revert(&merge).unwrap(), ApplyOutcome::Done);
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("f")).unwrap(),
+            "a\nb\nc\n"
+        );
+        assert!(t.path().join("g").exists());
     }
 }

@@ -54,12 +54,15 @@ pub struct CommitDetail {
     /// Full message: summary line, blank line, body.
     pub message: String,
     pub author: String,
+    pub email: String,
     /// `YYYY-MM-DD`.
     pub date: String,
     pub parents: Vec<String>,
     pub files: Vec<FileDiff>,
     /// The file list was cut short (forges cap very large commits).
     pub truncated: bool,
+    /// Whether it's part of the checked-out branch; `None` when browsing.
+    pub on_head: Option<bool>,
 }
 
 impl CommitDetail {
@@ -73,6 +76,10 @@ impl CommitDetail {
             .split_once('\n')
             .map_or("", |(_, rest)| rest)
             .trim()
+    }
+
+    pub fn coauthors(&self) -> Vec<crate::Person> {
+        crate::coauthors(&self.message)
     }
 
     pub fn total_additions(&self) -> usize {
@@ -642,6 +649,8 @@ Binary files a/logo.png and b/logo.png differ
             parents: vec![],
             files: parse_git_diff(SHOW),
             truncated: false,
+            on_head: None,
+            email: String::new(),
         };
         assert_eq!(c.summary(), "Fix thing");
         assert_eq!(c.body(), "Longer explanation.");

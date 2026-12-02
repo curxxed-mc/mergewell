@@ -8,6 +8,7 @@ pub mod branches;
 mod conflicts;
 pub mod credentials;
 pub mod diff;
+mod history;
 mod hunks;
 mod status;
 
@@ -16,14 +17,15 @@ use std::process::Command;
 
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
 pub use conflicts::{
-    ConflictFile, ConflictSides, ContinueOutcome, Operation, Pick, PullOutcome, PullStrategy,
-    Region, Side, parse_conflict_markers, resolve_regions,
+    ApplyOutcome, ConflictFile, ConflictSides, ContinueOutcome, Operation, Pick, PullOutcome,
+    PullStrategy, Region, Side, parse_conflict_markers, resolve_regions,
 };
 pub use credentials::{HttpsCredential, set_https_credentials};
 pub use diff::{
     CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
     Selection, build_patch, parse_file_patch,
 };
+pub use history::{BlameLine, CommitInfo, HistoryFilter, HistoryQuery, Person, coauthors};
 pub use hunks::WorkingDiff;
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
@@ -192,27 +194,10 @@ impl Repository {
     /// The latest `limit` commits on HEAD, newest first. Empty for a repo
     /// with no commits yet.
     pub fn log(&self, limit: usize) -> Result<Vec<CommitInfo>> {
-        if self.head_id().is_err() {
-            return Ok(Vec::new());
-        }
-        let out = self.git(&[
-            "log",
-            &format!("-n{limit}"),
-            "--date=short",
-            "--format=%H%x1f%s%x1f%an%x1f%ad%x1e",
-        ])?;
-        Ok(out
-            .split('\x1e')
-            .filter_map(|record| {
-                let mut f = record.trim_start_matches('\n').split('\x1f');
-                Some(CommitInfo {
-                    sha: f.next().filter(|s| !s.is_empty())?.to_string(),
-                    summary: f.next()?.to_string(),
-                    author: f.next()?.to_string(),
-                    date: f.next()?.trim().to_string(),
-                })
-            })
-            .collect())
+        self.history(&HistoryQuery {
+            limit,
+            ..HistoryQuery::default()
+        })
     }
 
     /// A commit's message, author and per-file diffs. Merge commits are
@@ -222,11 +207,11 @@ impl Repository {
             "show",
             "-s",
             "--date=short",
-            "--format=%H%x00%P%x00%an%x00%ad%x00%B",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%ad%x00%B",
             rev,
             "--",
         ])?;
-        let mut f = header.splitn(5, '\0');
+        let mut f = header.splitn(6, '\0');
         let sha = f.next().unwrap_or_default().trim().to_string();
         let parents = f
             .next()
@@ -235,6 +220,7 @@ impl Repository {
             .map(str::to_string)
             .collect();
         let author = f.next().unwrap_or_default().to_string();
+        let email = f.next().unwrap_or_default().to_string();
         let date = f.next().unwrap_or_default().to_string();
         let message = f.next().unwrap_or_default().trim_end().to_string();
 
@@ -253,9 +239,11 @@ impl Repository {
         ])?;
         Ok(CommitDetail {
             files: diff::parse_git_diff(&diff),
+            on_head: Some(self.is_on_head(&sha)),
             sha,
             message,
             author,
+            email,
             date,
             parents,
             truncated: false,
@@ -538,16 +526,6 @@ fn change_paths(changes: &[&FileChange]) -> Vec<String> {
         }
     }
     paths
-}
-
-/// One commit from [`Repository::log`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitInfo {
-    pub sha: String,
-    pub summary: String,
-    pub author: String,
-    /// `YYYY-MM-DD`.
-    pub date: String,
 }
 
 /// How far a branch is from its upstream.

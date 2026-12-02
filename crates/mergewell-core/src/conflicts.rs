@@ -41,6 +41,8 @@ pub enum Operation {
         branch: Option<String>,
         /// What it's being replayed onto, e.g. "origin/main".
         onto: String,
+        /// That commit's id.
+        onto_sha: String,
         /// Which commit it's at (1-based) and how many there are.
         step: usize,
         total: usize,
@@ -242,6 +244,15 @@ pub fn resolve_regions(regions: &[Region], picks: &[Option<Pick>]) -> Option<Str
     Some(out)
 }
 
+/// What a cherry-pick or revert did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// Committed.
+    Done,
+    /// It stopped at conflicts: see [`Repository::operation`].
+    Conflicts,
+}
+
 /// What continuing did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinueOutcome {
@@ -271,19 +282,8 @@ impl Repository {
             };
             let branch = read(&format!("{dir}/head-name"))
                 .and_then(|h| h.strip_prefix("refs/heads/").map(str::to_string));
-            let onto = branch
-                .as_deref()
-                .and_then(|b| {
-                    self.git(&["rev-parse", "--abbrev-ref", &format!("{b}@{{upstream}}")])
-                        .ok()
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    let sha = read(&format!("{dir}/onto"))?;
-                    Some(sha.get(..7).unwrap_or(&sha).to_string())
-                })
-                .unwrap_or_else(|| "another commit".into());
+            let onto_sha = read(&format!("{dir}/onto")).unwrap_or_default();
+            let onto = self.name_for(&onto_sha, branch.as_deref());
             let commit = self
                 .git(&["log", "-1", "--format=%s", "REBASE_HEAD"])
                 .ok()
@@ -292,6 +292,7 @@ impl Repository {
             return Some(Operation::Rebase {
                 branch,
                 onto,
+                onto_sha,
                 step: step.and_then(|s| s.parse().ok()).unwrap_or(1),
                 total: total.and_then(|s| s.parse().ok()).unwrap_or(1),
                 commit,
@@ -308,7 +309,13 @@ impl Repository {
                         && self.git(&["rev-parse", "MERGE_HEAD"]).ok()
                             == self.git(&["rev-parse", u]).ok()
                 })
-                .or_else(|| read("MERGE_MSG").and_then(|m| m.lines().next().map(str::to_string)))
+                .or_else(|| {
+                    // "Merge branch 'x' into y": just the x.
+                    let message = read("MERGE_MSG")?;
+                    let first = message.lines().next()?;
+                    let quoted = first.split('\'').nth(1);
+                    Some(quoted.unwrap_or(first).to_string())
+                })
                 .unwrap_or_else(|| "another branch".into());
             return Some(Operation::Merge { incoming });
         }
@@ -336,7 +343,6 @@ impl Repository {
     /// with [`PullOutcome::Conflicts`] if they clash; conflict markers show
     /// the common ancestor too (diff3).
     pub fn pull_with(&self, strategy: PullStrategy) -> Result<PullOutcome> {
-        let before = self.git(&["rev-parse", "HEAD"])?;
         let how = match strategy {
             PullStrategy::Merge => ["--no-rebase", "--ff", "--no-edit"].as_slice(),
             PullStrategy::Rebase => ["--rebase"].as_slice(),
@@ -349,7 +355,194 @@ impl Repository {
             "--autostash",
         ];
         args.extend(how);
-        if let Err(e) = self.git_env(&args, &[("GIT_EDITOR", "true")]) {
+        self.join(&args, "@{upstream}", strategy)
+    }
+
+    /// Merges `other` (a full ref from [`Repository::branch_ref`]) into the
+    /// current branch, or replays the current branch's commits on top of
+    /// it. Uncommitted changes are stashed and put back; conflicts stop it
+    /// like a pull's.
+    pub fn join_branch(&self, other: &str, strategy: PullStrategy) -> Result<PullOutcome> {
+        self.no_operation(match strategy {
+            PullStrategy::Merge => "merge",
+            PullStrategy::Rebase => "rebase",
+        })?;
+        let message = self.merge_message(other);
+        if !other.starts_with("refs/") {
+            return Err(Error::GitCommand {
+                command: "merge".into(),
+                stderr: format!("{other:?} isn't a branch"),
+            });
+        }
+        let mut args = vec!["-c", "merge.conflictStyle=diff3"];
+        match strategy {
+            PullStrategy::Merge => args.extend([
+                "merge",
+                "--quiet",
+                "--autostash",
+                "--ff",
+                "-m",
+                &message,
+                other,
+            ]),
+            // Only this branch, whatever rebase.updateRefs says.
+            PullStrategy::Rebase => args.extend([
+                "-c",
+                "rebase.updateRefs=false",
+                "rebase",
+                "--quiet",
+                "--autostash",
+                other,
+            ]),
+        }
+        self.join(&args, other, strategy)
+    }
+
+    /// git's usual message for merging `other`, a full ref.
+    fn merge_message(&self, other: &str) -> String {
+        let what = match other.strip_prefix("refs/remotes/") {
+            Some(remote) => format!("remote-tracking branch '{remote}'"),
+            None => format!(
+                "branch '{}'",
+                other.strip_prefix("refs/heads/").unwrap_or(other)
+            ),
+        };
+        match self.current_branch() {
+            Some(b) if b != "main" && b != "master" => format!("Merge {what} into {b}"),
+            _ => format!("Merge {what}"),
+        }
+    }
+
+    /// The full ref for a branch as the branch picker names it: local, or
+    /// on the primary remote. A tag of the same name can't get in its way.
+    pub fn branch_ref(&self, name: &str) -> Option<String> {
+        let remote = self.primary_remote().map(|r| r.name);
+        let mut candidates = vec![format!("refs/heads/{name}")];
+        candidates.extend(remote.map(|r| format!("refs/remotes/{r}/{name}")));
+        candidates.into_iter().find(|r| {
+            self.git(&["show-ref", "--verify", "--quiet", "--", r])
+                .is_ok()
+        })
+    }
+
+    /// Commits on `from` that aren't on `than` (full refs, ids or HEAD).
+    pub fn count_commits(&self, from: &str, than: &str) -> Result<usize> {
+        Ok(self
+            .git(&["rev-list", "--count", from, &format!("^{than}"), "--"])?
+            .trim()
+            .parse()
+            .unwrap_or(0))
+    }
+
+    /// Of the current branch's commits that aren't on `other`, how many are
+    /// already on a remote: rebasing would rewrite commits others may have.
+    pub fn pushed_since(&self, other: &str) -> Result<usize> {
+        let count = |extra: &[&str]| -> Result<usize> {
+            let not = format!("^{other}");
+            let mut args = vec!["rev-list", "--count", "--no-merges", "HEAD", &not];
+            args.extend(extra);
+            args.push("--");
+            Ok(self.git(&args)?.trim().parse().unwrap_or(0))
+        };
+        Ok(count(&[])?.saturating_sub(count(&["--not", "--remotes"])?))
+    }
+
+    /// Applies `sha`'s changes to the current branch as a new commit.
+    pub fn cherry_pick(&self, sha: &str) -> Result<ApplyOutcome> {
+        self.apply_commit("cherry-pick", sha)
+    }
+
+    /// Adds a commit that undoes `sha`.
+    pub fn revert(&self, sha: &str) -> Result<ApplyOutcome> {
+        self.apply_commit("revert", sha)
+    }
+
+    fn apply_commit(&self, verb: &'static str, sha: &str) -> Result<ApplyOutcome> {
+        self.no_operation(verb)?;
+        if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::GitCommand {
+                command: verb.into(),
+                stderr: format!("{sha:?} isn't a commit id"),
+            });
+        }
+        let mut args = vec!["-c", "merge.conflictStyle=diff3", verb];
+        // A merge's changes are those against its first parent.
+        let merge = self
+            .git(&["rev-parse", "--verify", "--quiet", &format!("{sha}^2")])
+            .is_ok();
+        if merge {
+            args.extend(["-m", "1"]);
+        }
+        args.push(sha);
+        let Err(e) = self.git_env(&args, &[("GIT_EDITOR", "true")]) else {
+            return Ok(ApplyOutcome::Done);
+        };
+        if self.operation().is_none() {
+            return Err(e);
+        }
+        if self.has_unmerged()? {
+            return Ok(ApplyOutcome::Conflicts);
+        }
+        // Nothing left to commit: git stops and waits. Put things back.
+        let empty = self.git(&["diff", "--cached", "--quiet"]).is_ok();
+        self.abort_operation()?;
+        Err(if empty {
+            Error::GitCommand {
+                command: verb.into(),
+                stderr: "this branch already has those changes; there's nothing to do".into(),
+            }
+        } else {
+            e
+        })
+    }
+
+    fn no_operation(&self, what: &str) -> Result<()> {
+        match self.operation() {
+            None => Ok(()),
+            Some(op) => Err(Error::GitCommand {
+                command: what.into(),
+                stderr: format!("finish or abort the {} in progress first", op.verb()),
+            }),
+        }
+    }
+
+    /// A branch name for the commit a rebase is onto: the branch's upstream
+    /// if that's it, else any branch there, else its short id.
+    fn name_for(&self, sha: &str, branch: Option<&str>) -> String {
+        if sha.is_empty() {
+            return "another commit".into();
+        }
+        let names = self
+            .git(&[
+                "for-each-ref",
+                "--points-at",
+                sha,
+                "--format=%(refname:short)%00%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ])
+            .unwrap_or_default();
+        let names: Vec<&str> = names
+            .lines()
+            .filter_map(|l| l.strip_suffix('\0'))
+            .filter(|n| Some(*n) != branch)
+            .collect();
+        let upstream = branch.and_then(|b| {
+            self.git(&["rev-parse", "--abbrev-ref", &format!("{b}@{{upstream}}")])
+                .ok()
+        });
+        upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| names.contains(u))
+            .or(names.first().copied())
+            .map_or_else(|| sha.get(..7).unwrap_or(sha).to_string(), str::to_string)
+    }
+
+    /// Runs a merge, rebase or pull of `target` and says what it did.
+    fn join(&self, args: &[&str], target: &str, strategy: PullStrategy) -> Result<PullOutcome> {
+        let before = self.git(&["rev-parse", "HEAD"])?;
+        if let Err(e) = self.git_env(args, &[("GIT_EDITOR", "true")]) {
             return if self.operation().is_some() {
                 Ok(PullOutcome::Conflicts)
             } else {
@@ -360,8 +553,8 @@ impl Repository {
         if before == after {
             return Ok(PullOutcome::UpToDate);
         }
-        // A fast-forward: now exactly the upstream, which had the old HEAD.
-        let upstream = self.git(&["rev-parse", "@{upstream}"]).ok();
+        // A fast-forward: now exactly the target, which had the old HEAD.
+        let upstream = self.git(&["rev-parse", target]).ok();
         let fast_forward = upstream.as_deref() == Some(after.as_str())
             && self
                 .git(&["merge-base", "--is-ancestor", before.trim(), "HEAD"])
@@ -486,11 +679,14 @@ impl Repository {
         Ok(())
     }
 
-    /// Leaves out the commit a rebase stopped at (e.g. it's empty once its
-    /// conflicts are resolved) and moves on.
-    pub fn skip_rebase_commit(&self) -> Result<ContinueOutcome> {
+    /// Leaves out the commit a rebase, cherry-pick or revert stopped at (e.g.
+    /// it's empty once its conflicts are resolved) and moves on.
+    pub fn skip_commit(&self) -> Result<ContinueOutcome> {
+        let Some(op) = self.operation() else {
+            return Ok(ContinueOutcome::Done);
+        };
         let result = self.git_env(
-            &["-c", "merge.conflictStyle=diff3", "rebase", "--skip"],
+            &["-c", "merge.conflictStyle=diff3", op.verb(), "--skip"],
             &[("GIT_EDITOR", "true")],
         );
         match (result, self.operation()) {
