@@ -558,15 +558,15 @@ pub(crate) fn bold() -> Font {
     }
 }
 
-/// Runs blocking work (Git subprocesses, HTTP) on a thread and resolves when done.
-fn in_background<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> impl Future<Output = T> {
+/// Runs blocking work (Git subprocesses, HTTP) on a thread and resolves when
+/// done. The work starts when the future is first polled, so a task that's
+/// never run (as in the headless tests) does nothing.
+async fn in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = iced::futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
     });
-    async move { rx.await.expect("background task panicked") }
+    rx.await.expect("background task panicked")
 }
 
 /// Whether two remote URLs point at the same repository, ignoring the
