@@ -35,12 +35,26 @@ use prs::PrPanel;
 use remote::RemoteRepo;
 
 fn main() -> iced::Result {
+    match cli_answer(std::env::args().nth(1).as_deref()) {
+        Some(Ok(answer)) => {
+            println!("{answer}");
+            return Ok(());
+        }
+        Some(Err(problem)) => {
+            eprintln!("{problem}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     iced::application(App::boot, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .title("Mergewell")
         .window(iced::window::Settings {
             size: iced::Size::new(1000.0, 720.0),
+            // For X11 without the menu entry installed (a bare AppImage).
+            // Wayland only looks at the application id below.
+            icon: window_icon(),
             // Matches StartupWMClass in mergewell.desktop, so the desktop
             // shows the right name and icon for the window.
             platform_specific: iced::window::settings::PlatformSpecific {
@@ -50,6 +64,40 @@ fn main() -> iced::Result {
             ..Default::default()
         })
         .run()
+}
+
+pub(crate) const VERSION: &str = concat!("Mergewell ", env!("CARGO_PKG_VERSION"));
+
+const USAGE: &str = "\
+Usage: mergewell [FOLDER | URL]
+
+Opens a repository on disk, or browses one on GitHub, GitLab or Codeberg
+without cloning it. With neither, reopens the last repository.
+
+  -h, --help     Show this
+  -V, --version  Show the version";
+
+/// What to print instead of opening the app: an answer, or (for an unknown
+/// option) what's wrong. `None` to open it.
+fn cli_answer(arg: Option<&str>) -> Option<Result<String, String>> {
+    match arg? {
+        "-h" | "--help" => Some(Ok(USAGE.into())),
+        "-V" | "--version" => Some(Ok(VERSION.into())),
+        other if other.starts_with('-') => {
+            Some(Err(format!("mergewell: unknown option {other}\n\n{USAGE}")))
+        }
+        _ => None,
+    }
+}
+
+fn window_icon() -> Option<iced::window::Icon> {
+    let png = include_bytes!("../../../packaging/mergewell.png").as_slice();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    iced::window::icon::from_rgba(pixels, info.width, info.height).ok()
 }
 
 /// Where new clones go unless the user picks another folder.
@@ -682,7 +730,23 @@ fn expand_home(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::same_repository;
+    use super::{VERSION, cli_answer, same_repository, window_icon};
+
+    #[test]
+    fn answers_help_and_version_without_opening() {
+        assert_eq!(cli_answer(Some("--version")), Some(Ok(VERSION.into())));
+        assert_eq!(cli_answer(Some("-V")), Some(Ok(VERSION.into())));
+        assert!(matches!(cli_answer(Some("--help")), Some(Ok(u)) if u.starts_with("Usage")));
+        assert!(matches!(cli_answer(Some("--nope")), Some(Err(e)) if e.contains("--nope")));
+        for opens in [None, Some("."), Some("/a/repo"), Some("github.com/o/r")] {
+            assert_eq!(cli_answer(opens), None, "{opens:?}");
+        }
+    }
+
+    #[test]
+    fn the_embedded_icon_loads() {
+        assert!(window_icon().is_some());
+    }
 
     #[test]
     fn matches_same_repo_across_url_styles() {

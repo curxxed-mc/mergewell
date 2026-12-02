@@ -31,10 +31,12 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let header = row![
         text("Settings").size(24).font(bold()).width(Fill),
+        text(crate::VERSION).size(12).style(text::secondary),
         button("Done")
             .on_press(Message::Settings(SettingsMsg::HideAccounts))
             .padding([8, 16]),
     ]
+    .spacing(12)
     .align_y(iced::Center);
 
     let tabs = column![

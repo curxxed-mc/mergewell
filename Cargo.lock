@@ -3451,6 +3451,7 @@ dependencies = [
  "mergewell-forge",
  "notify",
  "open",
+ "png",
  "serde",
  "serde_json",
  "syntect",
