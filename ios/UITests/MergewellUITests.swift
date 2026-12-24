@@ -344,7 +344,7 @@ final class MergewellUITests: XCTestCase {
         tap(app.buttons["Join"])
         wait(text(containing: "isn't a Mergewell sync code"))
         tap(app.buttons["Set up on this phone"])
-        wait(app.staticTexts["Up to date"], 30)
+        waitForSync()
         snap("41-sync-on")
         tap(app.buttons["Add a device"])
         wait(app.images["Sync code"])
@@ -357,7 +357,7 @@ final class MergewellUITests: XCTestCase {
         wait(app.alerts["Replace the synced logins?"], 30)
         snap("43-sync-replace")
         app.alerts.buttons["Replace"].tap()
-        wait(app.staticTexts["Up to date"], 30)
+        waitForSync()
     }
 
     /// Two branches that add different lines in the same place: stop at the
@@ -408,6 +408,12 @@ final class MergewellUITests: XCTestCase {
         XCTAssertFalse(readme.contains("<<<<"), readme)
     }
 
+    /// The row reads as one thing: "Status", with this as its value or label.
+    private func waitForSync(line: UInt = #line) {
+        let done = NSPredicate(format: "label CONTAINS 'Up to date' OR value CONTAINS 'Up to date'")
+        wait(app.descendants(matching: .any).matching(done).firstMatch, 30, line: line)
+    }
+
     private func addToReadme(_ line: String) {
         tap(app.buttons["Files"])
         tap(app.staticTexts["README.md"])
@@ -421,7 +427,8 @@ final class MergewellUITests: XCTestCase {
     private func mergeSigns() {
         tap(app.buttons["Branch: main"])
         tap(app.buttons["Merge into main"])
-        tap(app.buttons["From signs"])
+        wait(app.navigationBars["Merge into main"])
+        tap(app.buttons["signs"])
         wait(app.buttons["1 file to resolve"])
     }
 

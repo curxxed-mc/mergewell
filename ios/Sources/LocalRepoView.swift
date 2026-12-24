@@ -347,10 +347,7 @@ private struct LocalBranchesView: View {
     let model: LocalModel
     /// A merge stopped at conflicts.
     let onConflicts: () -> Void
-    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    /// The branch to merge once it's known who as.
-    @State private var toMerge: String?
     @State private var naming = false
     @State private var newName = ""
     @State private var unmerged: (name: String, reason: String)?
@@ -383,8 +380,13 @@ private struct LocalBranchesView: View {
                         let others = branches.local.filter { $0 != current } + branches.remote
                         if !others.isEmpty {
                             Section {
-                                Menu("Merge into \(current)", systemImage: "arrow.triangle.merge") {
-                                    ForEach(others, id: \.self) { name in Button("From \(name)") { merge(name) } }
+                                NavigationLink {
+                                    MergeFromView(model: model, current: current, others: others) { stopped in
+                                        dismiss()
+                                        if stopped { onConflicts() }
+                                    }
+                                } label: {
+                                    Label("Merge into \(current)", systemImage: "arrow.triangle.merge")
                                 }
                             } footer: {
                                 Text("Brings another branch's commits into this one.")
@@ -401,10 +403,6 @@ private struct LocalBranchesView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button("New branch", systemImage: "plus") { naming = true }
                 }
-            }
-            .sheet(isPresented: .init(get: { toMerge != nil }, set: { if !$0 { toMerge = nil } })) {
-                let name = toMerge
-                AuthorView(model: model) { if let name { merge(name) } }
             }
             .alert("New branch", isPresented: $naming) {
                 TextField("Name", text: $newName)
@@ -458,25 +456,6 @@ private struct LocalBranchesView: View {
         Task { if await model.run(work) != nil { dismiss() } }
     }
 
-    private func merge(_ name: String) {
-        let author = app.author(for: model.host)
-        Task {
-            let result = await model.run { try $0.merge(name: name, merger: author) }
-            switch result {
-            case .upToDate: model.note = "\(name) has nothing new"
-            case .updated(let n), .merged(let n):
-                model.note = "Merged \(count(n, "commit")) from \(name). Push to share the result."
-            case .conflicts: onConflicts()
-            // It takes a merge commit, and nobody to make it as.
-            case .diverged:
-                toMerge = name
-                return
-            case nil: return
-            }
-            dismiss()
-        }
-    }
-
     private func switchTo(_ name: String) {
         Task {
             let reason: String?? = await model.run { repo -> String? in
@@ -506,6 +485,59 @@ private struct LocalBranchesView: View {
                 }
             }
             if case .some(.some(let reason)) = reason { unmerged = (name, reason) }
+        }
+    }
+}
+
+/// Picks the branch to merge into the checked-out one.
+private struct MergeFromView: View {
+    let model: LocalModel
+    let current: String
+    let others: [String]
+    /// Told whether it stopped at conflicts.
+    let done: (Bool) -> Void
+    @Environment(AppModel.self) private var app
+    /// The branch to merge once it's known who as.
+    @State private var toMerge: String?
+
+    var body: some View {
+        List {
+            if let problem = model.problem {
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+            }
+            Section("Bring in the commits from") {
+                ForEach(others, id: \.self) { name in Button(name) { merge(name) } }
+            }
+        }
+        .disabled(model.busy)
+        .overlay { if model.busy { ProgressView() } }
+        .navigationTitle("Merge into \(current)")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { model.problem = nil }
+        .sheet(isPresented: .init(get: { toMerge != nil }, set: { if !$0 { toMerge = nil } })) {
+            let name = toMerge
+            AuthorView(model: model) { if let name { merge(name) } }
+        }
+    }
+
+    private func merge(_ name: String) {
+        let author = app.author(for: model.host)
+        Task {
+            let result = await model.run { try $0.merge(name: name, merger: author) }
+            switch result {
+            case .upToDate: model.note = "\(name) has nothing new"
+            case .updated(let n), .merged(let n):
+                model.note = "Merged \(count(n, "commit")) from \(name). Push to share the result."
+            case .conflicts:
+                done(true)
+                return
+            // It takes a merge commit, and nobody to make it as.
+            case .diverged:
+                toMerge = name
+                return
+            case nil: return
+            }
+            done(false)
         }
     }
 }
