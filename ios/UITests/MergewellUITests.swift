@@ -360,6 +360,71 @@ final class MergewellUITests: XCTestCase {
         wait(app.staticTexts["Up to date"], 30)
     }
 
+    /// Two branches that add different lines in the same place: stop at the
+    /// conflict, cancel, merge again, keep both, and finish. In the clone
+    /// from the earlier tests.
+    func test2eMergeWithAConflict() {
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        tap(app.staticTexts["orchard"])
+        tap(app.buttons["Branch: main"])
+        tap(app.buttons["New branch"])
+        let name = app.alerts.textFields.firstMatch
+        wait(name)
+        name.typeText("signs")
+        app.alerts.buttons["Create"].tap()
+        wait(app.buttons["Branch: signs"])
+        addToReadme("Sign at the gate.")
+        tap(app.buttons["Branch: signs"])
+        tap(app.buttons["main"])
+        wait(app.buttons["Branch: main"])
+        addToReadme("Bell at the gate.")
+
+        mergeSigns()
+        snap("50-merging")
+        tap(app.buttons["Cancel merge"])
+        tap(app.alerts.buttons["Cancel merge"])
+        wait(app.staticTexts["No changes"])
+
+        mergeSigns()
+        tap(app.staticTexts["README.md"])
+        wait(app.staticTexts["Conflict 1 of 1"])
+        snap("51-conflict")
+        tap(app.buttons["Use both for conflict 1"])
+        tap(app.buttons["Both, yours first"])
+        snap("52-picked")
+        tap(app.buttons["Save"])
+        tap(app.buttons["Finish merge"])
+        wait(text(containing: "Merged. Push"))
+        tap(app.buttons["History"])
+        wait(app.staticTexts["Merge branch 'signs'"])
+        snap("53-merged")
+        tap(app.buttons["Files"])
+        tap(app.staticTexts["README.md"])
+        let editor = app.textViews["editor"]
+        wait(editor)
+        let readme = editor.value as? String ?? ""
+        XCTAssertTrue(readme.contains("Bell at the gate.\nSign at the gate."), readme)
+        XCTAssertFalse(readme.contains("<<<<"), readme)
+    }
+
+    private func addToReadme(_ line: String) {
+        tap(app.buttons["Files"])
+        tap(app.staticTexts["README.md"])
+        edit(adding: line + "\n")
+        app.buttons["Save"].tap()
+        back()
+        tap(app.buttons["Changes"])
+        commit(line, screenshot: "49-commit")
+    }
+
+    private func mergeSigns() {
+        tap(app.buttons["Branch: main"])
+        tap(app.buttons["Merge into main"])
+        tap(app.buttons["From signs"])
+        wait(app.buttons["1 file to resolve"])
+    }
+
     /// The real network: names, TLS and a real server's answers.
     func test3BrowseCodebergSignedOut() {
         app.launch()

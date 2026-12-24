@@ -13,6 +13,7 @@ use git2::{
 use mergewell_model::{CommitDetail, DiffStatus, FileDiff, Person, date};
 
 use crate::files::inside;
+use crate::merge::{Merging, unfinished_merge};
 use crate::part::{added, head_tree, on_disk, with_parts};
 use crate::stash::{list, save_discarded};
 use crate::{Error, Part, Result};
@@ -45,7 +46,10 @@ pub struct Overview {
     pub amendable: Option<Message>,
     /// It can be taken back, too. Not the first one, or a merge.
     pub undoable: bool,
-    /// A merge, rebase or similar was started by another program and isn't
+    /// A merge that waits for its conflicts to be resolved, or to be
+    /// finished. Until then nothing else can be committed.
+    pub merging: Option<Merging>,
+    /// A rebase or similar was started by another program and isn't
     /// finished. Committing or switching could spoil it.
     pub unfinished: bool,
 }
@@ -143,7 +147,12 @@ impl LocalRepo {
             stashes,
             amendable,
             undoable,
-            unfinished: git.state() != RepositoryState::Clean,
+            merging: unfinished_merge(&git)?,
+            unfinished: match git.state() {
+                RepositoryState::Clean => git.index()?.has_conflicts(),
+                RepositoryState::Merge => false,
+                _ => true,
+            },
         })
     }
 
@@ -523,11 +532,14 @@ fn not_pushed(git: &Repository) -> Result<Commit<'_>> {
     Ok(last)
 }
 
-/// Refuses while another program's merge or rebase is unfinished.
+/// Refuses while a merge, rebase or similar is unfinished.
 pub(crate) fn ready(git: &Repository) -> Result<()> {
+    if git.state() == RepositoryState::Merge {
+        return Err(Error::other("Finish or cancel the merge first."));
+    }
     if git.state() != RepositoryState::Clean || git.index()?.has_conflicts() {
         return Err(Error::other(
-            "A merge or rebase was started here by another program. Finish it there first.",
+            "A rebase or similar was started here by another program. Finish it there first.",
         ));
     }
     Ok(())

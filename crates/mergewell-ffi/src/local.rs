@@ -323,6 +323,51 @@ impl LocalRepo {
         Ok(done.into())
     }
 
+    /// Merges a branch into the checked-out one, like [`Self::pull`].
+    pub fn merge(&self, name: String, merger: Option<Person>) -> Result<PullResult, AppError> {
+        let merger = merger.map(Into::into);
+        Ok(self.repo.merge(&name, merger.as_ref())?.into())
+    }
+
+    pub fn conflict(&self, path: String) -> Result<Conflict, AppError> {
+        Ok(self.repo.conflict(&path)?.into())
+    }
+
+    /// Resolves a file with a pick for each of its conflicts.
+    pub fn resolve_picks(
+        &self,
+        path: String,
+        version: String,
+        picks: Vec<ConflictPick>,
+    ) -> Result<(), AppError> {
+        let picks: Vec<_> = picks.into_iter().map(Into::into).collect();
+        Ok(self.repo.resolve_picks(&path, &version, &picks)?)
+    }
+
+    /// Takes my version of the whole file, or the incoming one. If it's
+    /// deleted there, it's deleted here.
+    pub fn resolve_side(&self, path: String, mine: bool) -> Result<(), AppError> {
+        let side = match mine {
+            true => git::Side::Mine,
+            false => git::Side::Incoming,
+        };
+        Ok(self.repo.resolve_side(&path, side)?)
+    }
+
+    /// Takes the file as it was edited by hand.
+    pub fn mark_resolved(&self, path: String) -> Result<(), AppError> {
+        Ok(self.repo.mark_resolved(&path)?)
+    }
+
+    /// Commits the merge. Returns the commit's id.
+    pub fn finish_merge(&self, author: Person) -> Result<String, AppError> {
+        Ok(self.repo.finish_merge(&author.into())?)
+    }
+
+    pub fn cancel_merge(&self) -> Result<(), AppError> {
+        Ok(self.repo.cancel_merge()?)
+    }
+
     pub fn push(&self, transfer: Arc<Transfer>) -> Result<(), AppError> {
         Ok(self.repo.push(self.credential()?, transfer.inner())?)
     }

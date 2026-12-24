@@ -611,6 +611,9 @@ pub struct Overview {
     /// The last commit's message, if it isn't on the server yet.
     pub amendable: Option<CommitMessage>,
     pub undoable: bool,
+    /// A merge waiting to be resolved, finished or cancelled.
+    pub merging: Option<Merging>,
+    /// Another program is in the middle of something here.
     pub unfinished: bool,
 }
 
@@ -624,6 +627,7 @@ impl From<local::Overview> for Overview {
             stashes: o.stashes as u64,
             amendable: o.amendable.map(Into::into),
             undoable: o.undoable,
+            merging: o.merging.map(Into::into),
             unfinished: o.unfinished,
         }
     }
@@ -763,22 +767,118 @@ pub enum PullResult {
         ahead: u64,
         behind: u64,
     },
+    /// Both sides changed the same lines. `Overview::merging` says where.
+    Conflicts {
+        files: u64,
+    },
 }
 
-impl From<local::Pulled> for PullResult {
-    fn from(p: local::Pulled) -> Self {
+impl From<local::Joined> for PullResult {
+    fn from(p: local::Joined) -> Self {
         match p {
-            local::Pulled::UpToDate => Self::UpToDate,
-            local::Pulled::Updated { commits } => Self::Updated {
+            local::Joined::UpToDate => Self::UpToDate,
+            local::Joined::Updated { commits } => Self::Updated {
                 commits: commits as u64,
             },
-            local::Pulled::Merged { commits } => Self::Merged {
+            local::Joined::Merged { commits } => Self::Merged {
                 commits: commits as u64,
             },
-            local::Pulled::Diverged { ahead, behind } => Self::Diverged {
+            local::Joined::Diverged { ahead, behind } => Self::Diverged {
                 ahead: ahead as u64,
                 behind: behind as u64,
             },
+            local::Joined::Conflicts { files } => Self::Conflicts {
+                files: files as u64,
+            },
+        }
+    }
+}
+
+/// A merge that isn't finished.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Merging {
+    /// The branch that's coming in.
+    pub incoming: String,
+    /// Files still to resolve.
+    pub conflicts: Vec<String>,
+}
+
+impl From<local::Merging> for Merging {
+    fn from(m: local::Merging) -> Self {
+        Self {
+            incoming: m.incoming,
+            conflicts: m.conflicts,
+        }
+    }
+}
+
+/// A file both sides changed.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Conflict {
+    /// Whether each side still has the file.
+    pub mine: bool,
+    pub incoming: bool,
+    /// Whether it was there before both changes.
+    pub base: bool,
+    /// `None` if only a whole side can be picked, or it was edited by hand.
+    pub regions: Option<Vec<ConflictRegion>>,
+    /// Say this when resolving, so that it's about the same text.
+    pub version: String,
+}
+
+/// Part of a file both sides changed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ConflictRegion {
+    Same {
+        text: String,
+    },
+    Clash {
+        mine: String,
+        /// How it was before both changes, if that's known.
+        base: Option<String>,
+        incoming: String,
+    },
+}
+
+impl From<local::Conflict> for Conflict {
+    fn from(c: local::Conflict) -> Self {
+        let shown = |text: String| text.replace('\r', "");
+        let region = |r| match r {
+            local::Region::Common(text) => ConflictRegion::Same { text: shown(text) },
+            local::Region::Conflict {
+                ours, base, theirs, ..
+            } => ConflictRegion::Clash {
+                mine: shown(ours),
+                base: base.map(shown),
+                incoming: shown(theirs),
+            },
+        };
+        Self {
+            mine: c.mine,
+            incoming: c.incoming,
+            base: c.base,
+            regions: c.regions.map(|r| r.into_iter().map(region).collect()),
+            version: c.version,
+        }
+    }
+}
+
+/// How to resolve one conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum ConflictPick {
+    Mine,
+    Incoming,
+    MineThenIncoming,
+    IncomingThenMine,
+}
+
+impl From<ConflictPick> for local::Pick {
+    fn from(p: ConflictPick) -> Self {
+        match p {
+            ConflictPick::Mine => Self::Ours,
+            ConflictPick::Incoming => Self::Theirs,
+            ConflictPick::MineThenIncoming => Self::OursThenTheirs,
+            ConflictPick::IncomingThenMine => Self::TheirsThenOurs,
         }
     }
 }

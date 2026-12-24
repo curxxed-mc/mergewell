@@ -1,9 +1,10 @@
 //! Types shared by local Git (`mergewell-core`) and the forges
-//! (`mergewell-forge`): diffs, commits and the people on them.
+//! (`mergewell-forge`): diffs, conflicts, commits and the people on them.
 //!
 //! Nothing here runs `git` or touches a repository, so it also builds where
 //! those aren't available, such as iOS.
 
+pub mod conflict;
 mod dates;
 pub mod diff;
 mod people;

@@ -16,12 +16,13 @@ use std::process::Command;
 
 pub use branches::{BranchInfo, Branches, StashEntry, SwitchMode};
 pub use conflicts::{
-    ApplyOutcome, ConflictFile, ConflictSides, ContinueOutcome, Operation, Pick, PullOutcome,
-    PullStrategy, Region, Side, is_regular, parse_conflict_markers, resolve_regions,
+    ApplyOutcome, ConflictFile, ConflictSides, ContinueOutcome, Operation, PullOutcome,
+    PullStrategy, Side, is_regular,
 };
 pub use credentials::{HttpsCredential, set_https_credentials};
 pub use history::{BlameLine, CommitInfo, HistoryFilter, HistoryQuery};
 pub use hunks::WorkingDiff;
+pub use mergewell_model::conflict::{Pick, Region, parse_conflict_markers, resolve_regions};
 pub use mergewell_model::{
     CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
     Person, Selection, build_patch, coauthors, diff, parse_file_patch, plain_line,

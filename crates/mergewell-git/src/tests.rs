@@ -185,11 +185,11 @@ impl World {
         self.try_clone("shared", "phone").unwrap()
     }
 
-    fn pull(&self, repo: &LocalRepo) -> Result<Pulled> {
+    fn pull(&self, repo: &LocalRepo) -> Result<Joined> {
         repo.pull(self.credential(), Arc::default(), None)
     }
 
-    fn merge(&self, repo: &LocalRepo) -> Result<Pulled> {
+    fn merge(&self, repo: &LocalRepo) -> Result<Joined> {
         repo.pull(self.credential(), Arc::default(), Some(&ines()))
     }
 
@@ -355,13 +355,13 @@ fn starts_an_empty_repository() {
 fn pull_fast_forwards_and_keeps_edits() {
     let world = World::new();
     let repo = world.clone();
-    assert_eq!(world.pull(&repo).unwrap(), Pulled::UpToDate);
+    assert_eq!(world.pull(&repo).unwrap(), Joined::UpToDate);
     world.theirs(&[("a.txt", "theirs\n")], "Second");
     write(&repo, "mine.txt", "mine\n");
     repo.fetch(world.credential(), Arc::default()).unwrap();
     assert_eq!(repo.overview().unwrap().behind, 1);
     assert_eq!(text(&repo, "a.txt"), "1\n2\n3\n");
-    assert_eq!(world.pull(&repo).unwrap(), Pulled::Updated { commits: 1 });
+    assert_eq!(world.pull(&repo).unwrap(), Joined::Updated { commits: 1 });
     assert_eq!(text(&repo, "a.txt"), "theirs\n");
     assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? mine.txt");
 }
@@ -414,7 +414,7 @@ fn both_sides_moved_on() {
     let mine = git(repo.dir(), &["rev-parse", "HEAD"]);
     assert_eq!(
         world.pull(&repo).unwrap(),
-        Pulled::Diverged {
+        Joined::Diverged {
             ahead: 1,
             behind: 1
         }
@@ -423,7 +423,7 @@ fn both_sides_moved_on() {
     assert!(matches!(world.push(&repo), Err(Error::PullFirst)));
 
     write(&repo, "draft.txt", "draft\n");
-    assert_eq!(world.merge(&repo).unwrap(), Pulled::Merged { commits: 1 });
+    assert_eq!(world.merge(&repo).unwrap(), Joined::Merged { commits: 1 });
     assert_eq!(text(&repo, "a.txt"), "theirs\n");
     assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? draft.txt");
     assert_eq!(
@@ -438,22 +438,354 @@ fn both_sides_moved_on() {
     );
 }
 
+/// A clone where `main` and `side` each changed something, on `main`.
+fn two_sides(
+    world: &World,
+    base: impl Fn(&Path),
+    side: impl Fn(&Path),
+    main: impl Fn(&Path),
+) -> LocalRepo {
+    let repo = world.clone();
+    let dir = repo.dir();
+    let commit = |change: &dyn Fn(&Path), message: &str| {
+        change(dir);
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", message]);
+    };
+    commit(&base, "Base");
+    git(dir, &["switch", "-qc", "side"]);
+    commit(&side, "Side");
+    git(dir, &["switch", "-q", "main"]);
+    commit(&main, "Main");
+    repo
+}
+
+fn put(name: &'static str, text: &'static str) -> impl Fn(&Path) {
+    move |dir| std::fs::write(dir.join(name), text).unwrap()
+}
+
+fn status(repo: &LocalRepo) -> String {
+    git(repo.dir(), &["status", "--porcelain"])
+}
+
+fn unresolved(repo: &LocalRepo) -> Vec<String> {
+    repo.overview().unwrap().merging.unwrap().conflicts
+}
+
 #[test]
-fn a_conflict_changes_nothing() {
+fn merges_a_branch() {
+    let world = World::new();
+    let repo = two_sides(
+        &world,
+        put("b.txt", "b\n"),
+        put("side.txt", "s\n"),
+        put("b.txt", "main\n"),
+    );
+    // Uncommitted changes that aren't in the way stay.
+    write(&repo, "a.txt", "draft\n");
+    assert_eq!(
+        repo.merge("side", None).unwrap(),
+        Joined::Diverged {
+            ahead: 1,
+            behind: 1
+        }
+    );
+    assert_eq!(
+        repo.merge("side", Some(&ines())).unwrap(),
+        Joined::Merged { commits: 1 }
+    );
+    assert_eq!(status(&repo), " M a.txt");
+    assert_eq!(
+        git(repo.dir(), &["log", "-1", "--format=%s|%an|%p"])
+            .split(' ')
+            .count(),
+        4,
+        "two parents"
+    );
+    assert_eq!(repo.merge("side", None).unwrap(), Joined::UpToDate);
+    repo.discard("a.txt").unwrap();
+    repo.switch("side").unwrap();
+    assert_eq!(
+        repo.merge("main", None).unwrap(),
+        Joined::Updated { commits: 2 }
+    );
+    assert_eq!(status(&repo), "");
+    assert!(repo.merge("nowhere", None).is_err());
+
+    git(repo.dir(), &["switch", "-q", "--orphan", "alone"]);
+    write(&repo, "x.txt", "x\n");
+    commit(&repo, &["x.txt"], "Alone");
+    let e = repo.merge("main", Some(&ines())).unwrap_err();
+    assert!(e.to_string().contains("no commit in common"), "{e}");
+}
+
+#[test]
+fn a_pull_stops_at_a_conflict() {
     let world = World::new();
     let repo = world.clone();
     write(&repo, "a.txt", "1\nmine\n3\n");
     commit(&repo, &["a.txt"], "Mine");
-    world.theirs(&[("a.txt", "1\ntheirs\n3\n")], "Theirs");
+    world.theirs(&[("a.txt", "1\ntheirs\n3\n"), ("new.txt", "n\n")], "Theirs");
     let before = git(repo.dir(), &["rev-parse", "HEAD"]);
-    let Err(Error::Conflicts(files)) = world.merge(&repo) else {
-        panic!("no conflict");
+
+    // Not with other changes around, which stay as they are.
+    write(&repo, "draft.txt", "draft\n");
+    assert!(matches!(world.merge(&repo), Err(Error::StashFirst)));
+    assert_eq!(status(&repo), "?? draft.txt");
+    assert_eq!(repo.overview().unwrap().merging, None);
+    repo.stash().unwrap();
+
+    assert_eq!(world.merge(&repo).unwrap(), Joined::Conflicts { files: 1 });
+    let now = repo.overview().unwrap();
+    assert!(!now.unfinished);
+    let merging = now.merging.unwrap();
+    assert_eq!(merging.incoming, "origin/main");
+    assert_eq!(merging.conflicts, ["a.txt"]);
+    // Nothing else can happen meanwhile.
+    for refused in [
+        repo.stash(),
+        repo.switch("main"),
+        repo.create_branch("x"),
+        repo.discard("a.txt"),
+        repo.commit(&["a.txt".into()], &[], "x", "", &ines())
+            .map(|_| ()),
+        repo.merge("main", None).map(|_| ()),
+        repo.finish_merge(&ines()).map(|_| ()),
+    ] {
+        assert!(refused.is_err());
+    }
+    // Real Git sees an ordinary merge, and it's still there after a restart.
+    assert_eq!(status(&repo), "UU a.txt\nA  new.txt");
+    let repo = LocalRepo::open(repo.dir()).unwrap();
+
+    let conflict = repo.conflict("a.txt").unwrap();
+    assert!(conflict.mine && conflict.incoming && conflict.base);
+    let regions = conflict.regions.unwrap();
+    let Region::Conflict {
+        ours, base, theirs, ..
+    } = &regions[1]
+    else {
+        panic!("{regions:?}");
     };
-    assert_eq!(files, ["a.txt"]);
-    assert_eq!(text(&repo, "a.txt"), "1\nmine\n3\n");
+    assert_eq!(
+        (ours.as_str(), base.as_deref(), theirs.as_str()),
+        ("mine\n", Some("2\n"), "theirs\n")
+    );
+    let e = repo.mark_resolved("a.txt").unwrap_err();
+    assert!(e.to_string().contains("markers"), "{e}");
+    let version = &conflict.version;
+    assert!(repo.resolve_picks("a.txt", version, &[]).is_err());
+    assert!(repo.resolve_picks("a.txt", "old", &[Pick::Ours]).is_err());
+    repo.resolve_picks("a.txt", version, &[Pick::TheirsThenOurs])
+        .unwrap();
+    assert_eq!(text(&repo, "a.txt"), "1\ntheirs\nmine\n3\n");
+    assert!(unresolved(&repo).is_empty());
+    assert!(repo.conflict("a.txt").is_err());
     assert_eq!(git(repo.dir(), &["rev-parse", "HEAD"]), before);
-    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "");
-    assert!(!repo.overview().unwrap().unfinished);
+
+    // A last edit to a file of the merge goes in. Another one doesn't.
+    write(&repo, "a.txt", "1\nboth\n3\n");
+    write(&repo, "other.txt", "o\n");
+    repo.finish_merge(&ines()).unwrap();
+    assert_eq!(status(&repo), "?? other.txt");
+    assert_eq!(repo.overview().unwrap().merging, None);
+    assert_eq!(git(repo.dir(), &["show", "HEAD:a.txt"]), "1\nboth\n3");
+    assert_eq!(
+        git(repo.dir(), &["log", "-1", "--format=%B"]),
+        "Merge remote-tracking branch 'origin/main'"
+    );
+    world.push(&repo).unwrap();
+    assert!(world.on_server("main").ends_with("|Ines|ines@example.com"));
+}
+
+#[test]
+fn cancelling_a_merge_puts_everything_back() {
+    let world = World::new();
+    let repo = two_sides(
+        &world,
+        |dir| {
+            put("both.txt", "b\n")(dir);
+            put("gone.txt", "g\n")(dir);
+            put("kept.txt", "k\n")(dir);
+        },
+        |dir| {
+            put("both.txt", "side\n")(dir);
+            put("gone.txt", "side\n")(dir);
+            std::fs::remove_file(dir.join("kept.txt")).unwrap();
+            put("new.txt", "new\n")(dir);
+            std::os::unix::fs::symlink("new.txt", dir.join("link")).unwrap();
+        },
+        |dir| {
+            put("both.txt", "main\n")(dir);
+            std::fs::remove_file(dir.join("gone.txt")).unwrap();
+            put("kept.txt", "main\n")(dir);
+        },
+    );
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(repo.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files();
+    // Whatever was already resolved, in any way.
+    for resolve in [0, 1, 2] {
+        assert_eq!(
+            repo.merge("side", Some(&ines())).unwrap(),
+            Joined::Conflicts { files: 3 }
+        );
+        assert_eq!(unresolved(&repo), ["both.txt", "gone.txt", "kept.txt"]);
+        for path in ["both.txt", "gone.txt", "kept.txt"] {
+            match resolve {
+                1 => repo.resolve_side(path, Side::Mine).unwrap(),
+                2 => repo.resolve_side(path, Side::Incoming).unwrap(),
+                _ => {}
+            }
+        }
+        write(&repo, "unrelated.txt", "u\n");
+        repo.cancel_merge().unwrap();
+        assert_eq!(status(&repo), "?? unrelated.txt");
+        std::fs::remove_file(repo.dir().join("unrelated.txt")).unwrap();
+        assert_eq!(files(), before);
+        assert_eq!(text(&repo, "both.txt"), "main\n");
+        assert_eq!(repo.overview().unwrap().merging, None);
+    }
+    assert!(repo.cancel_merge().is_err());
+}
+
+#[test]
+fn whole_files_are_resolved_by_side() {
+    let world = World::new();
+    let repo = two_sides(
+        &world,
+        |dir| {
+            std::fs::write(dir.join("pic"), b"\0base").unwrap();
+            put("gone.txt", "g\n")(dir);
+            put("kept.txt", "k\n")(dir);
+        },
+        |dir| {
+            std::fs::write(dir.join("pic"), b"\0side").unwrap();
+            put("gone.txt", "side\n")(dir);
+            std::fs::remove_file(dir.join("kept.txt")).unwrap();
+        },
+        |dir| {
+            std::fs::write(dir.join("pic"), b"\0main").unwrap();
+            std::fs::remove_file(dir.join("gone.txt")).unwrap();
+            put("kept.txt", "main\n")(dir);
+        },
+    );
+    repo.merge("side", Some(&ines())).unwrap();
+    let about = |path| {
+        let c = repo.conflict(path).unwrap();
+        (c.mine, c.incoming, c.regions.is_some())
+    };
+    assert_eq!(about("pic"), (true, true, false));
+    assert_eq!(about("gone.txt"), (false, true, false));
+    assert_eq!(about("kept.txt"), (true, false, false));
+    repo.resolve_side("pic", Side::Incoming).unwrap();
+    repo.resolve_side("gone.txt", Side::Incoming).unwrap();
+    repo.resolve_side("kept.txt", Side::Incoming).unwrap();
+    assert_eq!(status(&repo), "A  gone.txt\nD  kept.txt\nM  pic");
+    repo.finish_merge(&ines()).unwrap();
+    assert_eq!(status(&repo), "");
+    assert_eq!(text(&repo, "pic"), "\0side");
+    assert_eq!(git(repo.dir(), &["diff", "--stat", "HEAD", "side"]), "");
+}
+
+#[test]
+fn a_renamed_file_is_one_conflict() {
+    let world = World::new();
+    let body = |line: &str| {
+        let lines: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        lines.replace("line 5\n", line)
+    };
+    let write = move |dir: &Path, name: &str, line: &str| {
+        std::fs::write(dir.join(name), body(line)).unwrap();
+    };
+    let renamed = move |dir: &Path, line: &str| {
+        std::fs::remove_file(dir.join("old.txt")).unwrap();
+        write(dir, "new.txt", line);
+    };
+    for mine_renames in [true, false] {
+        let world_repo = two_sides(
+            &world,
+            |dir| write(dir, "old.txt", "base\n"),
+            |dir| match mine_renames {
+                true => write(dir, "old.txt", "side\n"),
+                false => renamed(dir, "side\n"),
+            },
+            |dir| match mine_renames {
+                true => renamed(dir, "main\n"),
+                false => write(dir, "old.txt", "main\n"),
+            },
+        );
+        let repo = &world_repo;
+        assert_eq!(
+            repo.merge("side", Some(&ines())).unwrap(),
+            Joined::Conflicts { files: 1 }
+        );
+        let expected = match mine_renames {
+            true => "UU new.txt",
+            false => "UU new.txt\nD  old.txt",
+        };
+        assert_eq!(status(repo), expected);
+        let conflict = repo.conflict("new.txt").unwrap();
+        repo.resolve_picks("new.txt", &conflict.version, &[Pick::Theirs])
+            .unwrap();
+        repo.finish_merge(&ines()).unwrap();
+        assert_eq!(status(repo), "");
+        assert_eq!(text(repo, "new.txt"), {
+            let lines: String = (0..20).map(|i| format!("line {i}\n")).collect();
+            lines.replace("line 5\n", "side\n")
+        });
+        std::fs::remove_dir_all(repo.dir()).unwrap();
+    }
+}
+
+#[test]
+fn a_conflict_doesnt_overwrite_an_ignored_file() {
+    let world = World::new();
+    let repo = two_sides(
+        &world,
+        put(".gitignore", "secret.env\n"),
+        |dir| {
+            put(".gitignore", "")(dir);
+            put("secret.env", "theirs\n")(dir);
+            put("a.txt", "side\n")(dir);
+        },
+        put("a.txt", "main\n"),
+    );
+    write(&repo, "secret.env", "mine\n");
+    assert!(matches!(
+        repo.merge("side", Some(&ines())),
+        Err(Error::InTheWay(_))
+    ));
+    assert_eq!(text(&repo, "secret.env"), "mine\n");
+    assert_eq!(text(&repo, "a.txt"), "main\n");
+    assert_eq!(status(&repo), "");
+    assert_eq!(repo.overview().unwrap().merging, None);
+}
+
+#[test]
+fn a_merge_edited_by_hand_keeps_its_line_endings() {
+    let world = World::new();
+    let repo = two_sides(
+        &world,
+        put("w.txt", "a\r\nb\r\nc\r\n"),
+        put("w.txt", "a\r\nside\r\nc\r\n"),
+        put("w.txt", "a\r\nmain\r\nc\r\n"),
+    );
+    repo.merge("side", Some(&ines())).unwrap();
+    let Content::Text(seen) = repo.file("w.txt").unwrap() else {
+        panic!("not text");
+    };
+    repo.save_file("w.txt", &seen, "a\nby hand\nc\n").unwrap();
+    assert_eq!(repo.conflict("w.txt").unwrap().regions, None);
+    repo.mark_resolved("w.txt").unwrap();
+    repo.finish_merge(&ines()).unwrap();
+    assert_eq!(text(&repo, "w.txt"), "a\r\nby hand\r\nc\r\n");
 }
 
 #[test]
@@ -639,7 +971,7 @@ fn discards_one_file() {
 }
 
 #[test]
-fn leaves_another_programs_merge_and_lfs_alone() {
+fn leaves_another_programs_rebase_and_lfs_alone() {
     let world = World::new();
     world.theirs(&[(".gitattributes", "*.png filter=lfs\n")], "LFS");
     let repo = world.clone();
@@ -655,17 +987,43 @@ fn leaves_another_programs_merge_and_lfs_alone() {
     git(repo.dir(), &["switch", "-q", "main"]);
     write(&repo, "a.txt", "main\n");
     git(repo.dir(), &["commit", "-qam", "main"]);
-    let _ = Command::new("git")
-        .current_dir(repo.dir())
-        .args(["merge", "-q", "other"])
-        .output();
-    assert!(repo.overview().unwrap().unfinished);
+    let stops = |args: &[&str]| {
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let out = Command::new("git")
+            .current_dir(repo.dir())
+            .args(who)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    };
+    stops(&["rebase", "-q", "other"]);
+    let now = repo.overview().unwrap();
+    assert!(now.unfinished && now.merging.is_none());
     assert!(
         repo.commit(&["a.txt".into()], &[], "x", "", &ines())
             .is_err()
     );
     assert!(repo.switch("other").is_err());
     assert!(world.pull(&repo).is_err());
+    assert!(repo.finish_merge(&ines()).is_err());
+    assert!(repo.cancel_merge().is_err());
+    git(repo.dir(), &["rebase", "--abort"]);
+
+    // Its merge can be finished here.
+    stops(&["merge", "-q", "other"]);
+    let merging = repo.overview().unwrap().merging.unwrap();
+    assert_eq!(merging.incoming, "other");
+    assert_eq!(merging.conflicts, ["a.txt"]);
+    let conflict = repo.conflict("a.txt").unwrap();
+    repo.resolve_picks("a.txt", &conflict.version, &[Pick::Ours])
+        .unwrap();
+    repo.finish_merge(&ines()).unwrap();
+    assert_eq!(
+        git(repo.dir(), &["log", "-1", "--format=%B"]),
+        "Merge branch 'other'"
+    );
+    assert_eq!(status(&repo), "?? a.png");
 }
 
 #[test]
@@ -1165,7 +1523,7 @@ fn pushes_to_a_real_server() {
     let merged = theirs.pull(credential.clone(), Arc::default(), Some(&ines()));
     assert!(matches!(
         merged.unwrap(),
-        Pulled::Merged { .. } | Pulled::Updated { .. }
+        Joined::Merged { .. } | Joined::Updated { .. }
     ));
     push(&theirs).unwrap();
     ours.pull(credential.clone(), Arc::default(), None).unwrap();

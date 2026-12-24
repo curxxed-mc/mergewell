@@ -8,30 +8,8 @@ use git2::{ErrorCode, FetchOptions, FetchPrune, PushOptions, RemoteCallbacks, Re
 use mergewell_model::Person;
 
 use crate::http::{check_url, online};
-use crate::local::{
-    checkout, current_branch, head_commit, ready, remote_name, signature, upstream,
-};
-use crate::{Credential, Error, LocalRepo, Result, Transfer};
-
-/// What a pull did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pulled {
-    UpToDate,
-    /// This many commits came in.
-    Updated {
-        commits: usize,
-    },
-    /// The same, combined with commits that only exist here.
-    Merged {
-        commits: usize,
-    },
-    /// Both sides have new commits. Nothing changed here: pull again with an
-    /// author to combine them.
-    Diverged {
-        ahead: usize,
-        behind: usize,
-    },
-}
+use crate::local::{checkout, current_branch, head_commit, ready, remote_name, upstream};
+use crate::{Credential, Error, Joined, LocalRepo, Result, Transfer};
 
 /// Clones into `dir`, which must not exist yet. What's unfinished is in a
 /// folder next to it, so a clone that's there is whole.
@@ -100,7 +78,7 @@ impl LocalRepo {
         credential: Option<Credential>,
         transfer: Arc<Transfer>,
         merger: Option<&Person>,
-    ) -> Result<Pulled> {
+    ) -> Result<Joined> {
         let _guard = self.lock();
         let git = self.git()?;
         ready(&git)?;
@@ -113,38 +91,15 @@ impl LocalRepo {
             )));
         };
         let theirs = git.find_commit(theirs)?;
-        let refname = format!("refs/heads/{branch}");
         let Some(ours) = head_commit(&git)? else {
             // Cloned while empty, and somebody pushed since.
             checkout(&git, theirs.as_object(), true)?;
+            let refname = format!("refs/heads/{branch}");
             git.reference(&refname, theirs.id(), false, "pull: first commits")?;
-            return Ok(Pulled::Updated { commits: 1 });
+            return Ok(Joined::Updated { commits: 1 });
         };
-        let (ahead, behind) = git.graph_ahead_behind(ours.id(), theirs.id())?;
-        if behind == 0 {
-            return Ok(Pulled::UpToDate);
-        }
-        if ahead == 0 {
-            checkout(&git, theirs.as_object(), true)?;
-            git.reference(&refname, theirs.id(), true, "pull: Fast-forward")?;
-            return Ok(Pulled::Updated { commits: behind });
-        }
-        let Some(merger) = merger else {
-            return Ok(Pulled::Diverged { ahead, behind });
-        };
-        let who = signature(merger)?;
-        // Worked out in memory, so a conflict leaves nothing behind.
-        let mut merged = git.merge_commits(&ours, &theirs, None)?;
-        if merged.has_conflicts() {
-            return Err(Error::Conflicts(conflicting(&merged)?));
-        }
-        let tree = git.find_tree(merged.write_tree_to(&git)?)?;
-        let message = format!("Merge remote-tracking branch '{name}'\n");
-        // On no branch until the files are in place.
-        let id = git.commit(None, &who, &who, &message, &tree, &[&ours, &theirs])?;
-        checkout(&git, git.find_commit(id)?.as_object(), true)?;
-        git.reference(&refname, id, true, "pull: Merge")?;
-        Ok(Pulled::Merged { commits: behind })
+        let what = format!("remote-tracking branch '{name}'");
+        self.join(&git, &branch, &ours, &theirs, &what, merger)
     }
 
     /// Pushes the checked-out branch, never by force. A branch that's new to
@@ -211,17 +166,4 @@ fn fetch(git: &Repository, credential: Option<Credential>, transfer: Arc<Transfe
     online(credential, transfer.clone(), || {
         Ok(remote.fetch(&[] as &[&str], Some(&mut fetch_options(&transfer)), None)?)
     })
-}
-
-fn conflicting(index: &git2::Index) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    for conflict in index.conflicts()? {
-        let conflict = conflict?;
-        let side = conflict.our.or(conflict.their).or(conflict.ancestor);
-        if let Some(entry) = side {
-            paths.push(String::from_utf8_lossy(&entry.path).into_owned());
-        }
-    }
-    paths.dedup();
-    Ok(paths)
 }

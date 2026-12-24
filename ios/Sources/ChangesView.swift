@@ -7,6 +7,14 @@ struct ChangesView: View {
     @State private var discarding: String?
 
     var body: some View {
+        if let merging = model.overview.merging {
+            MergingView(model: model, merging: merging)
+        } else {
+            changes
+        }
+    }
+
+    private var changes: some View {
         List {
             if model.overview.stashes > 0 {
                 NavigationLink(value: LocalPlace.stashes(model)) {
@@ -76,16 +84,24 @@ struct ChangesView: View {
                     Text(change.path).lineLimit(2).truncationMode(.head)
                     Spacer()
                     if picked && partly { Badge(text: "Some lines", color: .accentColor) }
-                    switch change.status {
-                    case .added: Badge(text: "New", color: .green)
-                    case .deleted: Badge(text: "Deleted", color: .red)
-                    default: EmptyView()
-                    }
+                    StatusBadge(status: change.status)
                 }
             }
         }
         .swipeActions {
             Button("Discard") { discarding = change.path }.tint(.red)
+        }
+    }
+}
+
+struct StatusBadge: View {
+    let status: DiffStatus
+
+    var body: some View {
+        switch status {
+        case .added: Badge(text: "New", color: .green)
+        case .deleted: Badge(text: "Deleted", color: .red)
+        default: EmptyView()
         }
     }
 }
@@ -133,7 +149,9 @@ struct ChangeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("Discard", systemImage: "arrow.uturn.backward") { discarding = path }
+                if !model.overview.blocked {
+                    Button("Discard", systemImage: "arrow.uturn.backward") { discarding = path }
+                }
                 if model.changes.contains(where: { $0.path == path && $0.status != .deleted }) {
                     NavigationLink("Edit", value: LocalPlace.file(model, path: path))
                 }
@@ -149,7 +167,7 @@ struct ChangeView: View {
     }
 
     private func picks(_ file: FileDiff) -> DiffPicks? {
-        guard let patch = file.patch, !model.busy, !model.overview.unfinished else { return nil }
+        guard let patch = file.patch, !model.busy, !model.overview.blocked else { return nil }
         let (model, path) = (model, path)
         let part = model.parts[path].flatMap { $0.shown == patch ? $0 : nil }
         let picked = part.map { Set($0.lines) }
@@ -393,6 +411,8 @@ private struct AuthorFields: View {
 /// Asks who to merge as, when nothing was committed here yet.
 struct AuthorView: View {
     let model: LocalModel
+    /// What was waiting for this.
+    var then: (@MainActor () -> Void)?
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var author = Person(name: "", email: "")
@@ -407,8 +427,9 @@ struct AuthorView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Save") {
                             app.setAuthor(author, for: model.host)
-                            model.note = "Saved. Pull again to merge."
+                            if then == nil { model.note = "Saved. Now try that again." }
                             dismiss()
+                            then?()
                         }
                         .disabled(author.name.isEmpty || author.email.isEmpty)
                     }

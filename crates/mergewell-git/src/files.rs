@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::{Error, LocalRepo, Result};
 
 /// The biggest file to open for reading or editing.
-const MAX_TEXT: u64 = 1024 * 1024;
+pub(crate) const MAX_TEXT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
@@ -146,13 +146,18 @@ impl LocalRepo {
         } else {
             text.to_string()
         };
+        self.replace(&full, path, &text)
+    }
+
+    /// Changes what's in a file, keeping its mode.
+    pub(crate) fn replace(&self, full: &Path, path: &str, text: &str) -> Result<()> {
         // Written next to Git's own files and then moved, so being closed
         // halfway can't leave half a file.
         let draft = self.dir().join(".git").join("mergewell-draft");
-        let mode = fs::metadata(&full).map_err(Error::io(path))?.permissions();
+        let mode = fs::metadata(full).map_err(Error::io(path))?.permissions();
         fs::write(&draft, text).map_err(Error::io(path))?;
         fs::set_permissions(&draft, mode).map_err(Error::io(path))?;
-        fs::rename(&draft, &full).map_err(Error::io(path))
+        fs::rename(&draft, full).map_err(Error::io(path))
     }
 
     /// Makes an empty file, and the folders it's in.

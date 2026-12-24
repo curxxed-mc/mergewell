@@ -95,6 +95,7 @@ enum LocalPlace: Hashable {
     case folder(LocalModel, path: String)
     case file(LocalModel, path: String)
     case change(LocalModel, path: String)
+    case conflict(LocalModel, path: String)
     case commit(LocalModel, sha: String)
     case stashes(LocalModel)
     case stash(LocalModel, Stash)
@@ -104,6 +105,7 @@ enum LocalPlace: Hashable {
         case .folder(let model, let path): LocalFolderView(model: model, path: path)
         case .file(let model, let path): EditorView(model: model, path: path)
         case .change(let model, let path): ChangeView(model: model, path: path)
+        case .conflict(let model, let path): ConflictView(model: model, path: path)
         case .commit(let model, let sha):
             let repo = model.repo
             CommitView(sha: sha) { try repo.commitDetail(sha: sha) }
@@ -160,6 +162,7 @@ private struct LocalRepoContentView: View {
     @State private var branching = false
     @State private var diverged: String?
     @State private var needsAuthor = false
+    @State private var cancelling = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -195,7 +198,7 @@ private struct LocalRepoContentView: View {
             case .history: HistoryView(model: model)
             }
         }
-        .sheet(isPresented: $branching) { LocalBranchesView(model: model) }
+        .sheet(isPresented: $branching) { LocalBranchesView(model: model) { tab = .changes } }
         .sheet(isPresented: $needsAuthor) { AuthorView(model: model) }
         .alert(
             "Combine both sides?",
@@ -206,6 +209,16 @@ private struct LocalRepoContentView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text($0)
+        }
+        .alert("Cancel the merge?", isPresented: $cancelling) {
+            Button("Cancel merge", role: .destructive) {
+                Task {
+                    if await model.run({ try $0.cancelMerge() }) != nil { model.note = "Everything is as it was before" }
+                }
+            }
+            Button("Keep going", role: .cancel) {}
+        } message: {
+            Text("The files go back to how they were before it. What you resolved so far is lost.")
         }
         // Files may have been changed in another app.
         .onChange(of: phase) { _, now in
@@ -220,8 +233,15 @@ private struct LocalRepoContentView: View {
                 TransferProgressView(transfer: transfer)
                 Button("Stop") { transfer.cancel() }
             }
+        } else if let merging = model.overview.merging {
+            HStack {
+                Label("Merging \(merging.incoming)", systemImage: "arrow.triangle.merge").foregroundStyle(.orange)
+                Spacer()
+                Button("Cancel merge") { cancelling = true }.disabled(model.busy)
+            }
+            .font(.callout)
         } else if model.overview.unfinished {
-            Label("Another program started a merge or rebase here. Finish it there first.",
+            Label("Another program started a rebase here. Finish it there first.",
                   systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         }
         if let problem = model.problem {
@@ -248,6 +268,7 @@ private struct LocalRepoContentView: View {
             case .upToDate: model.note = "Nothing new on the server"
             case .updated(let n): model.note = "\(count(n, "commit")) came in"
             case .merged(let n): model.note = "Merged \(count(n, "commit")). Push to share the result."
+            case .conflicts: tab = .changes
             case .diverged(let ahead, let behind):
                 diverged = "You have \(count(ahead, "commit")) the server doesn't, and it has \(count(behind, "commit")) you don't. This makes a merge commit."
             case nil: break
@@ -272,7 +293,7 @@ private struct HistoryView: View {
         let repo = model.repo
         Fetch(id: model.version, keepsOld: true, load: { _ in try repo.log() }) { commits in
             List {
-                if model.overview.amendable != nil, !model.overview.unfinished {
+                if model.overview.amendable != nil, !model.overview.blocked {
                     HStack {
                         Button("Edit last message", systemImage: "pencil") { editing = true }
                         if model.overview.undoable {
@@ -317,9 +338,19 @@ private struct HistoryView: View {
     }
 }
 
+extension Overview {
+    /// Something has to be finished before anything can be committed.
+    var blocked: Bool { unfinished || merging != nil }
+}
+
 private struct LocalBranchesView: View {
     let model: LocalModel
+    /// A merge stopped at conflicts.
+    let onConflicts: () -> Void
+    @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    /// The branch to merge once it's known who as.
+    @State private var toMerge: String?
     @State private var naming = false
     @State private var newName = ""
     @State private var unmerged: (name: String, reason: String)?
@@ -348,6 +379,18 @@ private struct LocalBranchesView: View {
                             ForEach(branches.remote, id: \.self) { row($0, current: false) }
                         }
                     }
+                    if let current = branches.current, !model.overview.blocked {
+                        let others = branches.local.filter { $0 != current } + branches.remote
+                        if !others.isEmpty {
+                            Section {
+                                Menu("Merge into \(current)", systemImage: "arrow.triangle.merge") {
+                                    ForEach(others, id: \.self) { name in Button("From \(name)") { merge(name) } }
+                                }
+                            } footer: {
+                                Text("Brings another branch's commits into this one.")
+                            }
+                        }
+                    }
                 }
             }
             .disabled(model.busy)
@@ -358,6 +401,10 @@ private struct LocalBranchesView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button("New branch", systemImage: "plus") { naming = true }
                 }
+            }
+            .sheet(isPresented: .init(get: { toMerge != nil }, set: { if !$0 { toMerge = nil } })) {
+                let name = toMerge
+                AuthorView(model: model) { if let name { merge(name) } }
             }
             .alert("New branch", isPresented: $naming) {
                 TextField("Name", text: $newName)
@@ -409,6 +456,25 @@ private struct LocalBranchesView: View {
     /// Closes this if it worked.
     private func go(_ work: @escaping @Sendable (LocalRepo) throws -> Void) {
         Task { if await model.run(work) != nil { dismiss() } }
+    }
+
+    private func merge(_ name: String) {
+        let author = app.author(for: model.host)
+        Task {
+            let result = await model.run { try $0.merge(name: name, merger: author) }
+            switch result {
+            case .upToDate: model.note = "\(name) has nothing new"
+            case .updated(let n), .merged(let n):
+                model.note = "Merged \(count(n, "commit")) from \(name). Push to share the result."
+            case .conflicts: onConflicts()
+            // It takes a merge commit, and nobody to make it as.
+            case .diverged:
+                toMerge = name
+                return
+            case nil: return
+            }
+            dismiss()
+        }
     }
 
     private func switchTo(_ name: String) {

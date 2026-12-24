@@ -2,11 +2,12 @@
 //!
 //! The desktop app uses `mergewell-core`, which does run it, so hooks,
 //! signing and SSH work there. Here libgit2 does the work: clone, commit,
-//! branches, push and pull, over HTTPS only.
+//! branches, merges, push and pull, over HTTPS only.
 
 mod files;
 mod http;
 mod local;
+mod merge;
 mod part;
 mod stash;
 mod sync;
@@ -14,10 +15,12 @@ mod sync;
 pub use files::{Content, Entry, EntryKind};
 pub use http::{Credential, Progress, Transfer, host_of};
 pub use local::{AtRisk, Branches, Change, CommitInfo, LocalRepo, Message, Overview};
+pub use merge::{Conflict, Joined, Merging, Side};
 pub use mergewell_model::Person;
+pub use mergewell_model::conflict::{Pick, Region};
 pub use part::Part;
 pub use stash::Stash;
-pub use sync::{Pulled, clone};
+pub use sync::clone;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -51,9 +54,12 @@ pub enum Error {
     /// The user's changes are in the way. Nothing was touched.
     #[error("Your changes to {} would be overwritten. Commit, stash or discard them first.", list(.0))]
     InTheWay(Vec<String>),
-    /// Both sides changed the same lines. Nothing was touched.
-    #[error("You and the server both changed {}. This app can't combine them yet, so nothing was changed here.", list(.0))]
-    Conflicts(Vec<String>),
+    /// The merge has conflicts, and uncommitted changes would get mixed up
+    /// with resolving them. Nothing was touched.
+    #[error(
+        "Both sides changed the same lines, so there's something to resolve. Commit or stash your own changes first, then try again."
+    )]
+    StashFirst,
     #[error("The server has commits you don't have. Pull first.")]
     PullFirst,
     /// Deleting this branch would lose commits.
