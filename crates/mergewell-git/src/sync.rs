@@ -116,7 +116,7 @@ impl LocalRepo {
         let refname = format!("refs/heads/{branch}");
         let Some(ours) = head_commit(&git)? else {
             // Cloned while empty, and somebody pushed since.
-            checkout(&git, &theirs)?;
+            checkout(&git, theirs.as_object(), true)?;
             git.reference(&refname, theirs.id(), false, "pull: first commits")?;
             return Ok(Pulled::Updated { commits: 1 });
         };
@@ -125,7 +125,7 @@ impl LocalRepo {
             return Ok(Pulled::UpToDate);
         }
         if ahead == 0 {
-            checkout(&git, &theirs)?;
+            checkout(&git, theirs.as_object(), true)?;
             git.reference(&refname, theirs.id(), true, "pull: Fast-forward")?;
             return Ok(Pulled::Updated { commits: behind });
         }
@@ -142,7 +142,7 @@ impl LocalRepo {
         let message = format!("Merge remote-tracking branch '{name}'\n");
         // On no branch until the files are in place.
         let id = git.commit(None, &who, &who, &message, &tree, &[&ours, &theirs])?;
-        checkout(&git, &git.find_commit(id)?)?;
+        checkout(&git, git.find_commit(id)?.as_object(), true)?;
         git.reference(&refname, id, true, "pull: Merge")?;
         Ok(Pulled::Merged { commits: behind })
     }

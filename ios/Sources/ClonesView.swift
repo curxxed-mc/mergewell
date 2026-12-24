@@ -68,10 +68,10 @@ struct ClonesView: View {
             let warning =
                 switch risk {
                 case nil: "Couldn't check whether it has work that isn't on the server."
-                case let r? where r.commits == 0 && r.changes == 0:
+                case let r? where r.commits == 0 && r.changes == 0 && r.stashes == 0:
                     "Everything in it is on the server, except files Git ignores."
                 case let r?:
-                    "\(count(r.commits, "commit")) and \(count(r.changes, "changed file")) exist only on this phone. This can't be undone."
+                    "\(count(r.commits, "commit")), \(count(r.changes, "changed file")) and \(r.stashes == 1 ? "1 stash" : "\(r.stashes) stashes") exist only on this phone. This can't be undone."
                 }
             deleting = (clone, warning)
         }

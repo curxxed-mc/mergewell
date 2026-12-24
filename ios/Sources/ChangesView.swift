@@ -7,34 +7,13 @@ struct ChangesView: View {
     @State private var discarding: String?
 
     var body: some View {
-        List(model.changes, id: \.path) { change in
-            HStack {
-                let picked = !model.skipped.contains(change.path)
-                Button {
-                    if picked { model.skipped.insert(change.path) } else { model.skipped.remove(change.path) }
-                } label: {
-                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(picked ? Color.accentColor : .secondary)
-                        .font(.title3)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Commit \(change.path)")
-                .accessibilityAddTraits(picked ? .isSelected : [])
-                NavigationLink(value: LocalPlace.change(model, path: change.path)) {
-                    HStack {
-                        Text(change.path).lineLimit(2).truncationMode(.head)
-                        Spacer()
-                        switch change.status {
-                        case .added: Badge(text: "New", color: .green)
-                        case .deleted: Badge(text: "Deleted", color: .red)
-                        default: EmptyView()
-                        }
-                    }
+        List {
+            if model.overview.stashes > 0 {
+                NavigationLink(value: LocalPlace.stashes(model)) {
+                    Label("Stashes", systemImage: "tray.full").badge(Int(model.overview.stashes))
                 }
             }
-            .swipeActions {
-                Button("Discard") { discarding = change.path }.tint(.red)
-            }
+            ForEach(model.changes, id: \.path, content: row)
         }
         .listStyle(.plain)
         .overlay {
@@ -42,6 +21,7 @@ struct ChangesView: View {
                 ContentUnavailableView(
                     "No changes", systemImage: "checkmark.circle",
                     description: Text("Edit something under Files and it shows up here."))
+                    .allowsHitTesting(false)
             }
         }
         .refreshable {
@@ -51,17 +31,62 @@ struct ChangesView: View {
         .safeAreaInset(edge: .bottom) {
             if !model.changes.isEmpty {
                 let picked = model.changes.count - model.skipped.count
-                Button { committing = true } label: {
-                    Text("Commit \(count(UInt64(picked), "file"))").frame(maxWidth: .infinity)
+                HStack {
+                    Button("Stash", action: stash)
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || model.overview.unfinished)
+                    Button { committing = true } label: {
+                        Text("Commit \(count(UInt64(picked), "file"))").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(picked == 0 || model.busy || model.overview.unfinished)
                 }
-                .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(picked == 0 || model.busy || model.overview.unfinished)
                 .padding()
             }
         }
         .sheet(isPresented: $committing) { CommitFormView(model: model) }
         .discardAlert($discarding, model: model) {}
+    }
+
+    private func stash() {
+        Task {
+            if await model.run({ try $0.stash() }) != nil {
+                model.note = "Put aside. Bring it back under Stashes."
+            }
+        }
+    }
+
+    private func row(_ change: LocalChange) -> some View {
+        HStack {
+            let picked = !model.skipped.contains(change.path)
+            let partly = model.parts[change.path] != nil
+            Button {
+                if picked { model.skipped.insert(change.path) } else { model.skipped.remove(change.path) }
+            } label: {
+                Image(systemName: !picked ? "circle" : partly ? "minus.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(picked ? Color.accentColor : .secondary)
+                    .font(.title3)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Commit \(change.path)")
+            .accessibilityAddTraits(picked ? .isSelected : [])
+            NavigationLink(value: LocalPlace.change(model, path: change.path)) {
+                HStack {
+                    Text(change.path).lineLimit(2).truncationMode(.head)
+                    Spacer()
+                    if picked && partly { Badge(text: "Some lines", color: .accentColor) }
+                    switch change.status {
+                    case .added: Badge(text: "New", color: .green)
+                    case .deleted: Badge(text: "Deleted", color: .red)
+                    default: EmptyView()
+                    }
+                }
+            }
+        }
+        .swipeActions {
+            Button("Discard") { discarding = change.path }.tint(.red)
+        }
     }
 }
 
@@ -79,7 +104,7 @@ extension View {
                 Task { if await model.run({ try $0.discard(path: path) }) != nil { then() } }
             }
         } message: { path in
-            Text("\(path) goes back to how it was in the last commit. If it's new, it's deleted. This can't be undone.")
+            Text("\(path) goes back to how it was in the last commit. If it's new, it's deleted. Your changes are kept under Stashes.")
         }
     }
 }
@@ -96,8 +121,12 @@ struct ChangeView: View {
         Fetch(id: model.version, keepsOld: true, load: { _ in try repo.changeDiff(path: path) }) { files in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
-                    DiffFiles(files: files)
+                    DiffFiles(files: files, picks: files.first.flatMap(picks))
                 }
+            }
+            // The lines were picked from an older version of this.
+            .onChange(of: files.first?.patch, initial: true) { _, patch in
+                if let part = model.parts[path], part.shown != patch { model.parts[path] = nil }
             }
         }
         .navigationTitle(path.split(separator: "/").last.map(String.init) ?? path)
@@ -111,6 +140,131 @@ struct ChangeView: View {
             }
         }
         .discardAlert($discarding, model: model) { dismiss() }
+        .safeAreaInset(edge: .bottom) {
+            if let problem = model.problem {
+                Text(problem).font(.callout).foregroundStyle(.red)
+                    .padding().frame(maxWidth: .infinity).background(.bar)
+            }
+        }
+    }
+
+    private func picks(_ file: FileDiff) -> DiffPicks? {
+        guard let patch = file.patch, !model.busy, !model.overview.unfinished else { return nil }
+        let (model, path) = (model, path)
+        let part = model.parts[path].flatMap { $0.shown == patch ? $0 : nil }
+        let picked = part.map { Set($0.lines) }
+        let none = model.skipped.contains(path)
+        return DiffPicks(
+            isPicked: { !none && picked?.contains(UInt32($0)) != false },
+            set: { lines, on in
+                let all = Set(diffLines(patch: patch).enumerated()
+                    .filter { [.added, .removed].contains($0.element.kind) }.map { UInt32($0.offset) })
+                let these = Set(lines.map(UInt32.init))
+                let before = none ? [] : picked ?? all
+                let now = on ? before.union(these) : before.subtracting(these)
+                if now.isEmpty { model.skipped.insert(path) } else { model.skipped.remove(path) }
+                model.parts[path] = now.isEmpty || now == all
+                    ? nil : Part(path: path, shown: patch, lines: now.sorted())
+            },
+            discard: { lines in
+                let part = Part(path: path, shown: patch, lines: lines.map(UInt32.init))
+                Task {
+                    if await model.run({ try $0.discardLines(part: part) }) != nil {
+                        model.note = "Discarded. It's kept under Stashes."
+                        if !model.changes.contains(where: { $0.path == path }) { dismiss() }
+                    }
+                }
+            })
+    }
+}
+
+/// Changes that were put aside or discarded.
+struct StashesView: View {
+    let model: LocalModel
+
+    var body: some View {
+        let repo = model.repo
+        Fetch(id: model.version, keepsOld: true, load: { _ in try repo.stashes() }) { stashes in
+            List(stashes, id: \.id) { stash in
+                NavigationLink(value: LocalPlace.stash(model, stash)) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(stash.title).lineLimit(2)
+                        HStack {
+                            Text(stash.date).font(.caption).foregroundStyle(.secondary)
+                            if stash.discarded { Badge(text: "Discarded", color: .orange) }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .overlay {
+                if stashes.isEmpty { ContentUnavailableView("No stashes", systemImage: "tray") }
+            }
+        }
+        .navigationTitle("Stashes")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct StashView: View {
+    let model: LocalModel
+    let stash: Stash
+    @Environment(\.dismiss) private var dismiss
+    @State private var deleting = false
+
+    var body: some View {
+        let (repo, stash) = (model.repo, stash)
+        Fetch(id: stash.id, load: { _ in try repo.stashDiff(id: stash.id) }) { files in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                    DiffFiles(files: files)
+                }
+            }
+        }
+        .navigationTitle(stash.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button("Delete", systemImage: "trash") { deleting = true }
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 10) {
+                if let problem = model.problem { Text(problem).font(.callout).foregroundStyle(.red) }
+                Button {
+                    go(saying: "Your changes are back") { try $0.restoreStash(id: stash.id) }
+                } label: {
+                    Text("Bring back").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(model.busy)
+            }
+            .padding()
+            .background(.bar)
+        }
+        .onAppear { model.problem = nil }
+        .alert("Delete this stash?", isPresented: $deleting) {
+            Button("Delete", role: .destructive) {
+                go(saying: "Stash deleted") { try $0.dropStash(id: stash.id) }
+            }
+        } message: {
+            Text("The changes in it are lost. This can't be undone.")
+        }
+    }
+
+    private func go(saying note: String, _ work: @escaping @Sendable (LocalRepo) throws -> Void) {
+        Task {
+            if await model.run(work) != nil {
+                model.note = note
+                dismiss()
+            }
+        }
+    }
+}
+
+extension Stash {
+    var title: String {
+        if !label.isEmpty { return label }
+        return "Changes on \(branch ?? "no branch")"
     }
 }
 
@@ -148,17 +302,20 @@ private struct CommitFormView: View {
     }
 
     private func commit() {
-        let paths = model.changes.map(\.path).filter { !model.skipped.contains($0) }
+        let picked = model.changes.map(\.path).filter { !model.skipped.contains($0) }
+        let parts = picked.compactMap { model.parts[$0] }
+        let paths = picked.filter { model.parts[$0] == nil }
         let (summary, description, author) = (summary, description, author)
         Task {
             let done = await model.run {
-                try $0.commit(paths: paths, summary: summary, description: description, author: author)
+                try $0.commit(paths: paths, parts: parts, summary: summary, description: description, author: author)
             }
             if done == nil {
                 problem = model.problem
                 return
             }
             app.setAuthor(author, for: model.host)
+            model.parts = [:]
             model.note = "Committed. Push to put it on the server."
             dismiss()
         }

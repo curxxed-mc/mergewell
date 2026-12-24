@@ -19,6 +19,9 @@ pub enum AppError {
     /// Deleting this branch would lose commits, unless the user says to.
     #[error("{reason}")]
     Unmerged { reason: String },
+    /// Uncommitted changes would be overwritten. Nothing was done.
+    #[error("{reason}")]
+    InTheWay { reason: String },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -52,6 +55,7 @@ impl From<local::Error> for AppError {
         let reason = e.to_string();
         match e {
             local::Error::Unmerged { .. } => Self::Unmerged { reason },
+            local::Error::InTheWay(_) => Self::InTheWay { reason },
             _ => Self::Failed { reason },
         }
     }
@@ -599,6 +603,7 @@ pub struct Overview {
     pub upstream: Option<String>,
     pub ahead: u64,
     pub behind: u64,
+    pub stashes: u64,
     pub unfinished: bool,
 }
 
@@ -609,6 +614,7 @@ impl From<local::Overview> for Overview {
             upstream: o.upstream,
             ahead: o.ahead as u64,
             behind: o.behind as u64,
+            stashes: o.stashes as u64,
             unfinished: o.unfinished,
         }
     }
@@ -672,6 +678,51 @@ impl From<local::Branches> for LocalBranches {
 pub struct AtRisk {
     pub commits: u64,
     pub changes: u64,
+    pub stashes: u64,
+}
+
+/// Some of the lines changed in a file.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Part {
+    pub path: String,
+    /// The patch they were picked from.
+    pub shown: String,
+    /// Which of its `diff_lines`.
+    pub lines: Vec<u32>,
+}
+
+impl From<Part> for local::Part {
+    fn from(p: Part) -> Self {
+        Self {
+            path: p.path,
+            shown: p.shown,
+            lines: p.lines.into_iter().map(|n| n as usize).collect(),
+        }
+    }
+}
+
+/// Uncommitted changes put aside.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Stash {
+    pub id: String,
+    pub branch: Option<String>,
+    /// What was discarded, or a message. Can be empty.
+    pub label: String,
+    pub date: String,
+    /// A backup of something discarded.
+    pub discarded: bool,
+}
+
+impl From<local::Stash> for Stash {
+    fn from(s: local::Stash) -> Self {
+        Self {
+            id: s.id,
+            branch: s.branch,
+            label: s.label,
+            date: s.date,
+            discarded: s.discarded,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]

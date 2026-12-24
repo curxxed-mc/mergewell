@@ -7,12 +7,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use git2::build::CheckoutBuilder;
 use git2::{
     AttrCheckFlags, AttrValue, Branch, BranchType, CheckoutNotificationType, Commit, Delta, Diff,
-    DiffOptions, ErrorCode, Index, Oid, Patch, Repository, RepositoryState, Signature,
+    DiffOptions, ErrorCode, Index, Object, Oid, Patch, Repository, RepositoryState, Signature,
 };
 use mergewell_model::{CommitDetail, DiffStatus, FileDiff, Person, date};
 
 use crate::files::inside;
-use crate::{Error, Result};
+use crate::part::{added, head_tree, on_disk, with_parts};
+use crate::stash::{list, save_discarded};
+use crate::{Error, Part, Result};
 
 /// Longer diffs aren't shown.
 const MAX_PATCH: usize = 512 * 1024;
@@ -36,6 +38,7 @@ pub struct Overview {
     /// Commits to pull, as of the last time the server was asked.
     pub behind: usize,
     pub remote_url: Option<String>,
+    pub stashes: usize,
     /// A merge, rebase or similar was started by another program and isn't
     /// finished. Committing or switching could spoil it.
     pub unfinished: bool,
@@ -69,9 +72,10 @@ pub struct Branches {
 /// What only exists in this clone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtRisk {
-    /// On any branch or in a stash.
+    /// On any branch.
     pub commits: usize,
     pub changes: usize,
+    pub stashes: usize,
 }
 
 impl LocalRepo {
@@ -97,7 +101,8 @@ impl LocalRepo {
     }
 
     pub fn overview(&self) -> Result<Overview> {
-        let git = self.git()?;
+        let mut git = self.git()?;
+        let stashes = list(&mut git)?.len();
         let branch = current_branch(&git)?;
         let upstream = branch.as_deref().and_then(|b| upstream(&git, b));
         let head = head_commit(&git)?.map(|c| c.id());
@@ -116,18 +121,17 @@ impl LocalRepo {
             ahead,
             behind,
             remote_url,
+            stashes,
             unfinished: git.state() != RepositoryState::Clean,
         })
     }
 
     /// What deleting this clone would lose.
     pub fn at_risk(&self) -> Result<AtRisk> {
-        let git = self.git()?;
+        let mut git = self.git()?;
+        let stashes = list(&mut git)?.len();
         let mut walk = git.revwalk()?;
         walk.push_glob("refs/heads/*")?;
-        if git.find_reference("refs/stash").is_ok() {
-            walk.push_ref("refs/stash")?;
-        }
         if head_commit(&git)?.is_some() {
             walk.push_head()?;
         }
@@ -135,6 +139,7 @@ impl LocalRepo {
         Ok(AtRisk {
             commits: walk.count(),
             changes: self.changes()?.len(),
+            stashes,
         })
     }
 
@@ -167,11 +172,12 @@ impl LocalRepo {
         file_diffs(&uncommitted(&git, &mut options)?)
     }
 
-    /// Commits these files as they are on disk, and nothing else. Anything
-    /// another program staged stays staged.
+    /// Commits these files as they are on disk, these parts of others, and
+    /// nothing else. Anything another program staged stays staged.
     pub fn commit(
         &self,
         paths: &[String],
+        parts: &[Part],
         summary: &str,
         description: &str,
         author: &Person,
@@ -188,8 +194,14 @@ impl LocalRepo {
         let mut index = git.index()?;
         // What to commit is put together here, next to the real index.
         let mut picked = Index::new()?;
-        if let Some(parent) = &parent {
-            picked.read_tree(&parent.tree()?)?;
+        let base = with_parts(&git, head_tree(&git)?.id(), parts)?;
+        picked.read_tree(&git.find_tree(base)?)?;
+        for part in parts {
+            // What was left out shows as a change from this.
+            match picked.get_path(Path::new(&part.path), 0) {
+                Some(entry) => index.add(&entry)?,
+                None => index.remove_path(Path::new(&part.path))?,
+            }
         }
         let (there, gone): (Vec<_>, Vec<_>) = paths
             .iter()
@@ -200,19 +212,14 @@ impl LocalRepo {
             picked.remove_path(Path::new(path))?;
         }
         for path in there {
-            let path = Path::new(path);
-            let filter = git.get_attr(path, "filter", AttrCheckFlags::FILE_THEN_INDEX)?;
+            let filter =
+                git.get_attr(Path::new(path), "filter", AttrCheckFlags::FILE_THEN_INDEX)?;
             if matches!(AttrValue::from_string(filter), AttrValue::String("lfs")) {
                 return Err(Error::other(format!(
-                    "{} is stored with Git LFS, which this app doesn't support. Leave it out.",
-                    path.display()
+                    "{path} is stored with Git LFS, which this app doesn't support. Leave it out."
                 )));
             }
-            index.add_path(path)?;
-            let entry = index
-                .get_path(path, 0)
-                .ok_or_else(|| Error::other(format!("Couldn't add {}.", path.display())))?;
-            picked.add(&entry)?;
+            picked.add(&added(&mut index, path)?)?;
         }
         let tree = git.find_tree(picked.write_tree_to(&git)?)?;
         let before = parent.as_ref().map(Commit::tree_id);
@@ -231,10 +238,17 @@ impl LocalRepo {
     }
 
     /// Puts a file back as it was in the last commit. A new file is deleted.
+    /// What it was is kept as a stash.
     pub fn discard(&self, path: &str) -> Result<()> {
         let _guard = self.lock();
         let git = self.git()?;
         ready(&git)?;
+        let head = head_tree(&git)?;
+        let before = on_disk(self, &head, path)?;
+        if before == head.id() {
+            return Ok(());
+        }
+        save_discarded(&git, before, head.id(), path)?;
         let committed = match head_commit(&git)? {
             Some(head) => head.tree()?.get_path(Path::new(path)).is_ok(),
             None => false,
@@ -331,16 +345,20 @@ impl LocalRepo {
     /// Uncommitted changes come along, unless they'd be overwritten.
     pub fn switch(&self, name: &str) -> Result<()> {
         let _guard = self.lock();
+        self.switch_to(name)
+    }
+
+    pub(crate) fn switch_to(&self, name: &str) -> Result<()> {
         let git = self.git()?;
         ready(&git)?;
         if let Ok(branch) = git.find_branch(name, BranchType::Local) {
-            checkout(&git, &branch.get().peel_to_commit()?)?;
+            checkout(&git, branch.get().peel_to_commit()?.as_object(), true)?;
             return Ok(git.set_head(&format!("refs/heads/{name}"))?);
         }
         let theirs = git.find_branch(name, BranchType::Remote)?;
         let commit = theirs.get().peel_to_commit()?;
         let local = short(name).ok_or_else(|| Error::other(format!("No branch \"{name}\".")))?;
-        checkout(&git, &commit)?;
+        checkout(&git, commit.as_object(), true)?;
         let mut branch = git.branch(local, &commit, false)?;
         branch.set_upstream(Some(name))?;
         Ok(git.set_head(&format!("refs/heads/{local}"))?)
@@ -459,13 +477,15 @@ fn unpushed(git: &Repository) -> Result<std::collections::HashSet<Oid>> {
     Ok(walk.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Moves the files and index to `commit`, carrying uncommitted changes
-/// along. If any would be overwritten, nothing is touched.
-pub(crate) fn checkout(git: &Repository, commit: &Commit<'_>) -> Result<()> {
+/// Moves the files, and the index if wanted, from the last commit to `to`,
+/// carrying uncommitted changes along. If any would be overwritten, nothing
+/// is touched.
+pub(crate) fn checkout(git: &Repository, to: &Object<'_>, index: bool) -> Result<()> {
     let in_the_way = RefCell::new(Vec::new());
     let mut options = CheckoutBuilder::new();
     options
         .safe()
+        .update_index(index)
         .overwrite_ignored(false)
         .notify_on(CheckoutNotificationType::CONFLICT)
         .notify(|_, path, _, _, _| {
@@ -474,7 +494,7 @@ pub(crate) fn checkout(git: &Repository, commit: &Commit<'_>) -> Result<()> {
             }
             true
         });
-    let done = git.checkout_tree(commit.as_object(), Some(&mut options));
+    let done = git.checkout_tree(to, Some(&mut options));
     drop(options);
     let in_the_way = in_the_way.into_inner();
     match done {
@@ -494,7 +514,7 @@ pub(crate) fn signature(who: &Person) -> Result<Signature<'static>> {
 }
 
 /// The working files, staged or not, against the last commit.
-fn uncommitted<'a>(git: &'a Repository, options: &mut DiffOptions) -> Result<Diff<'a>> {
+pub(crate) fn uncommitted<'a>(git: &'a Repository, options: &mut DiffOptions) -> Result<Diff<'a>> {
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -514,7 +534,7 @@ fn status(delta: Delta) -> DiffStatus {
     }
 }
 
-fn file_diffs(diff: &Diff<'_>) -> Result<Vec<FileDiff>> {
+pub(crate) fn file_diffs(diff: &Diff<'_>) -> Result<Vec<FileDiff>> {
     let name = |file: git2::DiffFile<'_>| {
         file.path_bytes()
             .map(|p| String::from_utf8_lossy(p).into_owned())
@@ -559,7 +579,7 @@ fn person(who: &Signature<'_>) -> (String, String) {
 }
 
 /// The day it was written, where it was written.
-fn day(commit: &Commit<'_>) -> String {
+pub(crate) fn day(commit: &Commit<'_>) -> String {
     let when = commit.author().when();
     // A crafted commit can claim any time.
     date(

@@ -196,6 +196,61 @@ final class MergewellUITests: XCTestCase {
         snap("30-clones")
     }
 
+    /// Commit some of the lines changed in a file, stash the rest, bring it
+    /// back, discard a line, and bring that back too. In the clone from the
+    /// test before it.
+    func test2bLinesAndStashes() {
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        tap(app.staticTexts["orchard"])
+        tap(app.buttons["Files"])
+        tap(app.staticTexts["README.md"])
+        edit(adding: "Prune in winter.\nPick in autumn.\n")
+        app.buttons["Save"].tap()
+        back()
+        tap(app.buttons["Changes"])
+        tap(app.staticTexts["README.md"])
+        tap(line("Added: Pick in autumn."))
+        snap("31-some-lines")
+        back()
+        wait(app.staticTexts["Some lines"])
+        commit("Prune in winter", screenshot: "32-commit-some-lines")
+
+        // What was left out is still a change, and the only one.
+        tap(app.staticTexts["README.md"])
+        wait(line("Added: Pick in autumn."))
+        XCTAssertFalse(line("Added: Prune in winter.").exists)
+        back()
+
+        tap(app.buttons["Stash"])
+        wait(app.staticTexts["No changes"])
+        tap(app.staticTexts["Stashes"])
+        tap(app.staticTexts["Changes on main"])
+        wait(line("Added: Pick in autumn."))
+        snap("33-stash")
+        tap(app.buttons["Bring back"])
+        wait(app.staticTexts["No stashes"])
+        back()
+
+        tap(app.staticTexts["README.md"])
+        tap(app.buttons["Part"])
+        snap("34-part-menu")
+        tap(app.buttons["Discard this part"])
+        wait(app.staticTexts["No changes"])
+        tap(app.staticTexts["Stashes"])
+        tap(app.staticTexts["1 line in README.md"])
+        tap(app.buttons["Bring back"])
+        back()
+        wait(app.staticTexts["README.md"])
+        snap("35-back-again")
+    }
+
+    private func back() { app.navigationBars.buttons.firstMatch.tap() }
+
+    private func line(_ label: String) -> XCUIElement {
+        app.descendants(matching: .any)[label].firstMatch
+    }
+
     private func edit(adding line: String) {
         let editor = app.textViews["editor"]
         wait(editor)

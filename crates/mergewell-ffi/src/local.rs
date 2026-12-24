@@ -204,22 +204,53 @@ impl LocalRepo {
         Ok(files.into_iter().map(Into::into).collect())
     }
 
-    /// Commits these files and nothing else. Returns the commit's id.
+    /// Commits these files, these parts of others, and nothing else. Returns
+    /// the commit's id.
     pub fn commit(
         &self,
         paths: Vec<String>,
+        parts: Vec<Part>,
         summary: String,
         description: String,
         author: Person,
     ) -> Result<String, AppError> {
+        let parts: Vec<_> = parts.into_iter().map(Into::into).collect();
         Ok(self
             .repo
-            .commit(&paths, &summary, &description, &author.into())?)
+            .commit(&paths, &parts, &summary, &description, &author.into())?)
     }
 
-    /// Puts a file back as it was in the last commit.
+    /// Puts a file back as it was in the last commit. What it was is kept as
+    /// a stash.
     pub fn discard(&self, path: String) -> Result<(), AppError> {
         Ok(self.repo.discard(&path)?)
+    }
+
+    /// The same for some of its lines.
+    pub fn discard_lines(&self, part: Part) -> Result<(), AppError> {
+        Ok(self.repo.discard_lines(&part.into())?)
+    }
+
+    pub fn stash(&self) -> Result<(), AppError> {
+        Ok(self.repo.stash()?)
+    }
+
+    pub fn stashes(&self) -> Result<Vec<Stash>, AppError> {
+        Ok(self.repo.stashes()?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn stash_diff(&self, id: String) -> Result<Vec<FileDiff>, AppError> {
+        let files = self.repo.stash_diff(&id)?;
+        Ok(files.into_iter().map(Into::into).collect())
+    }
+
+    /// Puts the changes back and drops the stash, or does nothing at all.
+    pub fn restore_stash(&self, id: String) -> Result<(), AppError> {
+        Ok(self.repo.restore_stash(&id)?)
+    }
+
+    pub fn drop_stash(&self, id: String) -> Result<(), AppError> {
+        Ok(self.repo.drop_stash(&id)?)
     }
 
     /// The latest commits on the checked-out branch.
@@ -238,6 +269,10 @@ impl LocalRepo {
 
     pub fn switch_branch(&self, name: String) -> Result<(), AppError> {
         Ok(self.repo.switch(&name)?)
+    }
+
+    pub fn stash_and_switch(&self, name: String) -> Result<(), AppError> {
+        Ok(self.repo.stash_and_switch(&name)?)
     }
 
     pub fn create_branch(&self, name: String) -> Result<(), AppError> {
@@ -276,6 +311,7 @@ impl LocalRepo {
         Ok(AtRisk {
             commits: risk.commits as u64,
             changes: risk.changes as u64,
+            stashes: risk.stashes as u64,
         })
     }
 

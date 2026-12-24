@@ -17,7 +17,7 @@ extension Error {
         case .Keychain(let reason):
             "Couldn't use this app's Keychain, where sign-ins are kept. \(reason)"
         case .Changed(let reason), .ChecksNotPassed(let reason), .Unmerged(let reason),
-            .Failed(let reason): reason
+            .InTheWay(let reason), .Failed(let reason): reason
         case nil: localizedDescription
         }
     }

@@ -9,13 +9,21 @@ struct DiffTalk {
     var reply: (DiffThread) -> Void = { _ in }
 }
 
+/// Picking which changed lines to commit, by their place in the diff.
+struct DiffPicks {
+    let isPicked: (Int) -> Bool
+    let set: ([Int], Bool) -> Void
+    let discard: ([Int]) -> Void
+}
+
 /// Changed files, each under a header that folds it. Goes in a lazy stack.
 struct DiffFiles: View {
     let files: [FileDiff]
     var talk = DiffTalk()
+    var picks: DiffPicks?
 
     var body: some View {
-        ForEach(files, id: \.path) { FileDiffSection(file: $0, talk: talk) }
+        ForEach(files, id: \.path) { FileDiffSection(file: $0, talk: talk, picks: picks) }
         if files.isEmpty { Text("No files changed").foregroundStyle(.secondary).padding() }
     }
 }
@@ -23,12 +31,14 @@ struct DiffFiles: View {
 private struct FileDiffSection: View {
     let file: FileDiff
     let talk: DiffTalk
+    let picks: DiffPicks?
     @State private var open: Bool
     @State private var lines: [DiffLine]
 
-    init(file: FileDiff, talk: DiffTalk) {
+    init(file: FileDiff, talk: DiffTalk, picks: DiffPicks?) {
         self.file = file
         self.talk = talk
+        self.picks = picks
         // Long diffs start folded, so the rest can be reached.
         let open = file.additions + file.deletions <= 400
         _open = State(initialValue: open)
@@ -42,7 +52,11 @@ private struct FileDiffSection: View {
                     Text(why).font(.callout).foregroundStyle(.secondary).padding()
                 }
                 ForEach(lines.indices, id: \.self) { i in
-                    DiffLineRow(line: lines[i], comment: comment(on: lines[i]))
+                    if let picks, file.patch != nil {
+                        PickableRow(lines: lines, at: i, picks: picks)
+                    } else {
+                        DiffLineRow(line: lines[i], comment: comment(on: lines[i]))
+                    }
                     ForEach(threads(on: lines[i]), id: \.id) { thread in
                         ThreadCard(thread: thread, reply: { talk.reply(thread) }).padding(8)
                     }
@@ -113,9 +127,70 @@ private struct FileDiffSection: View {
     }
 }
 
+/// A line with a checkmark if it's a change. A part's header has one for all
+/// of its changes.
+private struct PickableRow: View {
+    let lines: [DiffLine]
+    let at: Int
+    let picks: DiffPicks
+
+    var body: some View {
+        let about = changes
+        let picked = about.filter(picks.isPicked).count
+        let isPart = lines[at].kind == .hunk
+        HStack(spacing: 0) {
+            Group {
+                if about.isEmpty {
+                    Color.clear.frame(height: 1)
+                } else {
+                    Image(systemName: picked == about.count ? "checkmark.circle.fill"
+                          : picked == 0 ? "circle" : "minus.circle.fill")
+                        .foregroundStyle(picked == 0 ? Color.secondary : .accentColor)
+                        .accessibilityHidden(true)
+                }
+            }
+            .font(isPart ? .body : .caption)
+            .frame(width: 30)
+            DiffLineRow(line: lines[at], comment: nil,
+                        discard: isPart || about.isEmpty ? nil : { picks.discard(about) })
+                .opacity(about.isEmpty || picked > 0 ? 1 : 0.45)
+            if isPart {
+                Menu("Part", systemImage: "ellipsis.circle") {
+                    Button("Commit this part", systemImage: "checkmark.circle") { picks.set(about, true) }
+                    Button("Leave this part out", systemImage: "circle") { picks.set(about, false) }
+                    Button("Discard this part", systemImage: "arrow.uturn.backward", role: .destructive) {
+                        picks.discard(about)
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .font(.body)
+                .padding(.horizontal, 10)
+            }
+        }
+        .frame(minHeight: isPart ? 36 : nil)
+        .contentShape(Rectangle())
+        .onTapGesture { if !about.isEmpty { picks.set(about, picked < about.count) } }
+        .accessibilityElement(children: isPart ? .contain : .combine)
+        .accessibilityAddTraits(about.isEmpty ? [] : .isButton)
+        .accessibilityAddTraits(!about.isEmpty && picked == about.count ? .isSelected : [])
+    }
+
+    /// The changed lines this row stands for.
+    private var changes: [Int] {
+        switch lines[at].kind {
+        case .added, .removed: return [at]
+        case .hunk:
+            let end = lines[(at + 1)...].firstIndex { $0.kind == .hunk } ?? lines.endIndex
+            return (at + 1..<end).filter { [.added, .removed].contains(lines[$0].kind) }
+        default: return []
+        }
+    }
+}
+
 private struct DiffLineRow: View {
     let line: DiffLine
     let comment: (() -> Void)?
+    var discard: (() -> Void)?
 
     var body: some View {
         if let comment {
@@ -145,6 +220,9 @@ private struct DiffLineRow: View {
         .background(background)
         .contextMenu {
             Button("Copy line", systemImage: "doc.on.doc") { UIPasteboard.general.string = line.text }
+            if let discard {
+                Button("Discard this line", systemImage: "arrow.uturn.backward", role: .destructive, action: discard)
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)

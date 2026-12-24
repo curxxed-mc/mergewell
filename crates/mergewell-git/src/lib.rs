@@ -7,12 +7,16 @@
 mod files;
 mod http;
 mod local;
+mod part;
+mod stash;
 mod sync;
 
 pub use files::{Content, Entry, EntryKind};
 pub use http::{Credential, Progress, Transfer, host_of};
 pub use local::{AtRisk, Branches, Change, CommitInfo, LocalRepo, Overview};
 pub use mergewell_model::Person;
+pub use part::Part;
+pub use stash::Stash;
 pub use sync::{Pulled, clone};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -45,7 +49,7 @@ pub enum Error {
     #[error("Only https:// addresses work here, and this repository's isn't one.")]
     NotHttps,
     /// The user's changes are in the way. Nothing was touched.
-    #[error("Your changes to {} would be overwritten. Commit or discard them first.", list(.0))]
+    #[error("Your changes to {} would be overwritten. Commit, stash or discard them first.", list(.0))]
     InTheWay(Vec<String>),
     /// Both sides changed the same lines. Nothing was touched.
     #[error("You and the server both changed {}. This app can't combine them yet, so nothing was changed here.", list(.0))]

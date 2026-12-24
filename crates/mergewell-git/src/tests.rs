@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use base64::Engine;
-use mergewell_model::DiffStatus;
+use mergewell_model::{DiffStatus, LineKind};
 
 use crate::*;
 
@@ -220,7 +220,7 @@ fn text(repo: &LocalRepo, path: &str) -> String {
 
 fn commit(repo: &LocalRepo, paths: &[&str], message: &str) -> String {
     let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
-    repo.commit(&paths, message, "", &ines()).unwrap()
+    repo.commit(&paths, &[], message, "", &ines()).unwrap()
 }
 
 fn changed(repo: &LocalRepo) -> Vec<(String, DiffStatus)> {
@@ -266,7 +266,9 @@ fn clones_commits_and_pushes() {
     );
 
     let picked = ["a.txt", "docs/new.md", "src/main.rs"].map(String::from);
-    let sha = repo.commit(&picked, " Edit ", "Why\n", &ines()).unwrap();
+    let sha = repo
+        .commit(&picked, &[], " Edit ", "Why\n", &ines())
+        .unwrap();
     assert_eq!(changed(&repo), [("later.txt".to_string(), Added)]);
     assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? later.txt");
     assert_eq!(
@@ -303,15 +305,21 @@ fn commits_only_what_was_picked() {
     // What another program staged still is.
     assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "M  a.txt");
     assert!(
-        repo.commit(&["src/main.rs".into()], "Again", "", &ines())
+        repo.commit(&["src/main.rs".into()], &[], "Again", "", &ines())
             .is_err()
     );
-    assert!(repo.commit(&["a.txt".into()], " ", "", &ines()).is_err());
+    assert!(
+        repo.commit(&["a.txt".into()], &[], " ", "", &ines())
+            .is_err()
+    );
     let nobody = Person {
         name: "Ines".into(),
         email: String::new(),
     };
-    assert!(repo.commit(&["a.txt".into()], "x", "", &nobody).is_err());
+    assert!(
+        repo.commit(&["a.txt".into()], &[], "x", "", &nobody)
+            .is_err()
+    );
 }
 
 #[test]
@@ -637,7 +645,7 @@ fn leaves_another_programs_merge_and_lfs_alone() {
     let repo = world.clone();
     write(&repo, "a.png", "image");
     let e = repo
-        .commit(&["a.png".into()], "x", "", &ines())
+        .commit(&["a.png".into()], &[], "x", "", &ines())
         .unwrap_err();
     assert!(e.to_string().contains("Git LFS"), "{e}");
 
@@ -652,7 +660,10 @@ fn leaves_another_programs_merge_and_lfs_alone() {
         .args(["merge", "-q", "other"])
         .output();
     assert!(repo.overview().unwrap().unfinished);
-    assert!(repo.commit(&["a.txt".into()], "x", "", &ines()).is_err());
+    assert!(
+        repo.commit(&["a.txt".into()], &[], "x", "", &ines())
+            .is_err()
+    );
     assert!(repo.switch("other").is_err());
     assert!(world.pull(&repo).is_err());
 }
@@ -661,14 +672,351 @@ fn leaves_another_programs_merge_and_lfs_alone() {
 fn knows_what_deleting_would_lose() {
     let world = World::new();
     let repo = world.clone();
-    let risk = |commits, changes| AtRisk { commits, changes };
-    assert_eq!(repo.at_risk().unwrap(), risk(0, 0));
+    let risk = |commits, changes, stashes| AtRisk {
+        commits,
+        changes,
+        stashes,
+    };
+    assert_eq!(repo.at_risk().unwrap(), risk(0, 0, 0));
     repo.create_branch("side").unwrap();
     write(&repo, "a.txt", "x");
     commit(&repo, &["a.txt"], "Side");
     repo.switch("main").unwrap();
     write(&repo, "new", "x");
-    assert_eq!(repo.at_risk().unwrap(), risk(1, 1));
+    assert_eq!(repo.at_risk().unwrap(), risk(1, 1, 0));
+    repo.stash().unwrap();
+    write(&repo, "new", "y");
+    repo.stash().unwrap();
+    assert_eq!(repo.at_risk().unwrap(), risk(1, 0, 2));
+}
+
+/// The changed lines of a file whose text is in `wanted`, like `+B`.
+fn part(repo: &LocalRepo, path: &str, wanted: &[&str]) -> Part {
+    let shown = repo.change_diff(path).unwrap().remove(0);
+    let lines = shown.lines();
+    let lines = lines.iter().enumerate().filter(|(_, line)| {
+        let sign = match line.kind {
+            LineKind::Added => '+',
+            LineKind::Removed => '-',
+            _ => return false,
+        };
+        wanted.contains(&format!("{sign}{}", line.text).as_str())
+    });
+    Part {
+        path: path.into(),
+        lines: lines.map(|(i, _)| i).collect(),
+        shown: shown.patch.unwrap(),
+    }
+}
+
+fn commit_part(repo: &LocalRepo, path: &str, wanted: &[&str]) {
+    let parts = [part(repo, path, wanted)];
+    repo.commit(&[], &parts, "Part", "", &ines()).unwrap();
+}
+
+/// A file as the last commit has it, byte for byte.
+fn committed(repo: &LocalRepo, path: &str) -> String {
+    let out = Command::new("git")
+        .current_dir(repo.dir())
+        .args(["cat-file", "blob", &format!("HEAD:{path}")])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn commits_and_discards_only_some_lines() {
+    let world = World::new();
+    let old: String = (1..=30).map(|n| format!("{n}\n")).collect();
+    world.theirs(&[("long.txt", &old)], "Long");
+    let repo = world.clone();
+    let new = old
+        .replace("\n3\n", "\nthree\nand more\n")
+        .replace("\n15\n", "\n")
+        .replace("\n28\n", "\n28\nextra\n");
+    write(&repo, "long.txt", &new);
+    write(&repo, "a.txt", "1\n2\n3\n4\n");
+    // Some of the first change, none of the second, all of the third, along
+    // with a whole other file.
+    let parts = [part(&repo, "long.txt", &["+and more", "+extra"])];
+    repo.commit(&["a.txt".into()], &parts, "Some", "", &ines())
+        .unwrap();
+    let expected = old
+        .replace("\n3\n", "\n3\nand more\n")
+        .replace("\n28\n", "\n28\nextra\n");
+    assert_eq!(committed(&repo, "long.txt"), expected);
+    assert_eq!(committed(&repo, "a.txt"), "1\n2\n3\n4\n");
+    // The rest is still there, and Git agrees nothing is staged.
+    assert_eq!(text(&repo, "long.txt"), new);
+    assert_eq!(git(repo.dir(), &["diff", "--cached"]), "");
+    assert_eq!(git(repo.dir(), &["diff", "--name-only"]), "long.txt");
+
+    repo.discard_lines(&part(&repo, "long.txt", &["-15"]))
+        .unwrap();
+    let rest = new.replace("\n14\n16\n", "\n14\n15\n16\n");
+    assert_eq!(text(&repo, "long.txt"), rest);
+    commit(&repo, &["long.txt"], "Rest");
+    assert_eq!(changed(&repo), []);
+    git(repo.dir(), &["fsck", "--strict"]);
+}
+
+#[test]
+fn parts_of_new_deleted_and_unusual_files() {
+    let world = World::new();
+    world.theirs(&[("crlf.txt", "a\r\nb\r\n"), ("end.txt", "x\ny")], "Odd");
+    let repo = world.clone();
+
+    let name = "ünï côde \"x\".txt";
+    write(&repo, name, "1\n2\n3\n");
+    commit_part(&repo, name, &["+1", "+3"]);
+    assert_eq!(committed(&repo, name), "1\n3\n");
+    assert_eq!(text(&repo, name), "1\n2\n3\n");
+    repo.discard_lines(&part(&repo, name, &["+2"])).unwrap();
+    assert_eq!(text(&repo, name), "1\n3\n");
+
+    // Discarding every line of a new file deletes it.
+    write(&repo, "new.txt", "1\n2\n");
+    repo.discard_lines(&part(&repo, "new.txt", &["+1", "+2"]))
+        .unwrap();
+    assert!(!repo.dir().join("new.txt").exists());
+
+    std::fs::remove_file(repo.dir().join("a.txt")).unwrap();
+    commit_part(&repo, "a.txt", &["-2"]);
+    assert_eq!(committed(&repo, "a.txt"), "1\n3\n");
+    assert_eq!(changed(&repo), [("a.txt".into(), DiffStatus::Deleted)]);
+    repo.discard_lines(&part(&repo, "a.txt", &["-1"])).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "1\n");
+
+    write(&repo, "crlf.txt", "a\r\nB\r\nc\r\n");
+    commit_part(&repo, "crlf.txt", &["+c"]);
+    assert_eq!(committed(&repo, "crlf.txt"), "a\r\nb\r\nc\r\n");
+
+    // The last line has no line break, before and after.
+    write(&repo, "end.txt", "x\nY\nz");
+    commit_part(&repo, "end.txt", &["-y", "+Y"]);
+    assert_eq!(committed(&repo, "end.txt"), "x\nY\n");
+    git(repo.dir(), &["fsck", "--strict"]);
+}
+
+#[test]
+fn every_choice_of_lines_gives_what_it_shows() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "0\n1\ntwo\n3\nend\n");
+    let shown = repo.change_diff("a.txt").unwrap().remove(0);
+    let lines = shown.lines();
+    let changes: Vec<_> = (0..lines.len())
+        .filter(|i| matches!(lines[*i].kind, LineKind::Added | LineKind::Removed))
+        .collect();
+    let (start, on_disk) = (
+        git(repo.dir(), &["rev-parse", "HEAD"]),
+        text(&repo, "a.txt"),
+    );
+    for choice in 1..1 << changes.len() {
+        let picked: Vec<_> = (0..changes.len())
+            .filter(|bit| choice >> bit & 1 == 1)
+            .map(|bit| changes[bit])
+            .collect();
+        // The file is short enough for the diff to show all of it.
+        let expect = |keep: bool| -> String {
+            let there = lines
+                .iter()
+                .enumerate()
+                .filter(|(i, line)| match line.kind {
+                    LineKind::Context => true,
+                    LineKind::Added => picked.contains(i) == keep,
+                    LineKind::Removed => picked.contains(i) != keep,
+                    _ => false,
+                });
+            there.map(|(_, line)| format!("{}\n", line.text)).collect()
+        };
+        let part = Part {
+            path: "a.txt".into(),
+            shown: shown.patch.clone().unwrap(),
+            lines: picked.clone(),
+        };
+        repo.commit(&[], std::slice::from_ref(&part), "x", "", &ines())
+            .unwrap();
+        assert_eq!(committed(&repo, "a.txt"), expect(true), "{picked:?}");
+        assert_eq!(text(&repo, "a.txt"), on_disk);
+        git(repo.dir(), &["reset", "-q", &start]);
+
+        repo.discard_lines(&part).unwrap();
+        assert_eq!(text(&repo, "a.txt"), expect(false), "{picked:?}");
+        let backup = repo.stashes().unwrap().remove(0);
+        repo.restore_stash(&backup.id).unwrap();
+        assert_eq!(text(&repo, "a.txt"), on_disk);
+    }
+    assert_eq!(repo.stashes().unwrap(), []);
+}
+
+#[test]
+fn lines_picked_from_an_old_diff_are_refused() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "1\ntwo\n3\n");
+    let old = part(&repo, "a.txt", &["+two"]);
+    write(&repo, "a.txt", "1\ntwo\n3\n4\n");
+    let e = repo.discard_lines(&old).unwrap_err().to_string();
+    assert!(e.contains("changed since"), "{e}");
+    let parts = [old.clone()];
+    assert!(repo.commit(&[], &parts, "x", "", &ines()).is_err());
+    // It's back in step with the last commit.
+    write(&repo, "a.txt", "1\n2\n3\n");
+    assert!(repo.discard_lines(&old).is_err());
+    assert_eq!(repo.stashes().unwrap(), []);
+    assert_eq!(repo.log(9).unwrap().len(), 1);
+
+    std::fs::write(repo.dir().join("a.txt"), b"1\n\xff\n3\n").unwrap();
+    let e = repo.discard_lines(&part(&repo, "a.txt", &["-2"]));
+    assert!(e.unwrap_err().to_string().contains("UTF-8"));
+}
+
+#[test]
+fn stashes_and_restores() {
+    let world = World::new();
+    let repo = world.clone();
+    assert!(repo.stash().is_err());
+    write(&repo, "a.txt", "1\n2\n3\nmine\n");
+    std::fs::create_dir(repo.dir().join("deep")).unwrap();
+    write(&repo, "deep/new.txt", "new\n");
+    std::fs::remove_file(repo.dir().join("src/main.rs")).unwrap();
+    let before = changed(&repo);
+    repo.stash().unwrap();
+    assert_eq!(changed(&repo), []);
+    assert_eq!(repo.overview().unwrap().stashes, 1);
+
+    let stash = repo.stashes().unwrap().remove(0);
+    assert_eq!(stash.branch.as_deref(), Some("main"));
+    assert_eq!((stash.label.as_str(), stash.discarded), ("", false));
+    assert_eq!(
+        git(repo.dir(), &["stash", "list", "--format=%gs"]),
+        "On main: mergewell: main"
+    );
+    let files = repo.stash_diff(&stash.id).unwrap();
+    let files: Vec<_> = files.iter().map(|f| (f.path.clone(), f.status)).collect();
+    assert_eq!(files, before);
+
+    // Other changes stay, and so does what was pulled in the meantime.
+    world.theirs(&[("a.txt", "0\n1\n2\n3\n")], "Top");
+    world.pull(&repo).unwrap();
+    write(&repo, "other.txt", "x");
+    repo.restore_stash(&stash.id).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "0\n1\n2\n3\nmine\n");
+    assert_eq!(text(&repo, "deep/new.txt"), "new\n");
+    assert!(!repo.dir().join("src/main.rs").exists());
+    assert_eq!(changed(&repo).len(), 4);
+    assert_eq!(repo.stashes().unwrap(), []);
+    assert!(repo.restore_stash(&stash.id).is_err());
+}
+
+#[test]
+fn a_stash_that_doesnt_fit_changes_nothing() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "stashed\n");
+    write(&repo, "new.txt", "stashed\n");
+    repo.stash().unwrap();
+    let id = repo.stashes().unwrap().remove(0).id;
+
+    for (path, name) in [("a.txt", "new.txt"), ("new.txt", "a.txt")] {
+        write(&repo, path, "edited since\n");
+        let was = std::fs::read_to_string(repo.dir().join(name)).ok();
+        match repo.restore_stash(&id) {
+            Err(Error::InTheWay(files)) => assert_eq!(files, [path]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text(&repo, path), "edited since\n");
+        assert_eq!(std::fs::read_to_string(repo.dir().join(name)).ok(), was);
+        repo.discard(path).unwrap();
+    }
+    write(&repo, "a.txt", "committed\n");
+    commit(&repo, &["a.txt"], "Same line");
+    assert!(repo.restore_stash(&id).is_err());
+    assert_eq!(changed(&repo), []);
+    assert_eq!(repo.stashes().unwrap().len(), 3);
+    repo.drop_stash(&id).unwrap();
+    assert!(repo.stashes().unwrap().iter().all(|s| s.discarded));
+}
+
+#[test]
+fn switching_can_stash_first() {
+    let world = World::new();
+    let repo = world.clone();
+    repo.create_branch("other").unwrap();
+    write(&repo, "a.txt", "other\n");
+    commit(&repo, &["a.txt"], "Other");
+    write(&repo, "a.txt", "unfinished\n");
+    assert!(matches!(repo.switch("main"), Err(Error::InTheWay(_))));
+    assert!(repo.stash_and_switch("nowhere").is_err());
+    assert_eq!(text(&repo, "a.txt"), "unfinished\n");
+    assert_eq!(repo.stashes().unwrap(), []);
+    repo.stash_and_switch("main").unwrap();
+    assert_eq!(text(&repo, "a.txt"), "1\n2\n3\n");
+    let stash = repo.stashes().unwrap().remove(0);
+    assert_eq!(stash.branch.as_deref(), Some("other"));
+    repo.switch("other").unwrap();
+    repo.restore_stash(&stash.id).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "unfinished\n");
+}
+
+#[test]
+fn what_was_discarded_can_come_back() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "mine\n");
+    write(&repo, "new.txt", "new\n");
+    std::fs::remove_file(repo.dir().join("src/main.rs")).unwrap();
+    let before = changed(&repo);
+    for path in ["a.txt", "new.txt", "src/main.rs"] {
+        repo.discard(path).unwrap();
+    }
+    assert_eq!(changed(&repo), []);
+    let stashes = repo.stashes().unwrap();
+    assert!(stashes.iter().all(|s| s.discarded));
+    assert_eq!(stashes[2].label, "a.txt");
+
+    write(&repo, "a.txt", "edited since\n");
+    assert!(repo.restore_stash(&stashes[2].id).is_err());
+    assert_eq!(text(&repo, "a.txt"), "edited since\n");
+    write(&repo, "a.txt", "1\n2\n3\n");
+    for stash in stashes {
+        repo.restore_stash(&stash.id).unwrap();
+    }
+    assert_eq!(changed(&repo), before);
+    assert_eq!(text(&repo, "a.txt"), "mine\n");
+
+    // Before the first commit too.
+    let repo = world.try_clone("empty", "fresh").unwrap();
+    write(&repo, "first.txt", "x\n");
+    repo.discard("first.txt").unwrap();
+    let id = repo.stashes().unwrap().remove(0).id;
+    repo.restore_stash(&id).unwrap();
+    assert_eq!(text(&repo, "first.txt"), "x\n");
+}
+
+/// Git itself, which the desktop app uses, can restore these stashes.
+#[test]
+fn git_can_use_the_stashes() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "mine\n");
+    write(&repo, "new.txt", "new\n");
+    repo.stash().unwrap();
+    git(repo.dir(), &["stash", "pop", "-q"]);
+    assert_eq!(text(&repo, "a.txt"), "mine\n");
+    assert_eq!(text(&repo, "new.txt"), "new\n");
+    repo.discard("a.txt").unwrap();
+    git(repo.dir(), &["stash", "pop", "-q"]);
+    assert_eq!(text(&repo, "a.txt"), "mine\n");
+    // And the other way around.
+    git(repo.dir(), &["stash", "push", "-qu", "-m", "By hand"]);
+    let stash = repo.stashes().unwrap().remove(0);
+    assert_eq!(stash.label, "By hand");
+    repo.restore_stash(&stash.id).unwrap();
+    assert_eq!(text(&repo, "a.txt"), "mine\n");
+    assert_eq!(text(&repo, "new.txt"), "new\n");
 }
 
 /// Pushes to the repository in `MERGEWELL_TEST_PUSH_URL` (a throwaway one!)

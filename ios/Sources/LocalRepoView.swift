@@ -12,6 +12,8 @@ final class LocalModel {
     private(set) var version = 0
     /// Files not to commit.
     var skipped: Set<String> = []
+    /// Files to commit only some lines of.
+    var parts: [String: Part] = [:]
     var problem: String?
     var note: String?
     /// The pull or push that's running.
@@ -29,7 +31,9 @@ final class LocalModel {
         let repo = repo
         do {
             (overview, changes) = try await offMain { (try repo.overview(), try repo.changes()) }
-            skipped.formIntersection(changes.map(\.path))
+            let paths = Set(changes.map(\.path))
+            skipped.formIntersection(paths)
+            parts = parts.filter { paths.contains($0.key) }
             version += 1
         } catch {
             problem = error.reason
@@ -90,6 +94,8 @@ enum LocalPlace: Hashable {
     case file(LocalModel, path: String)
     case change(LocalModel, path: String)
     case commit(LocalModel, sha: String)
+    case stashes(LocalModel)
+    case stash(LocalModel, Stash)
 
     @MainActor @ViewBuilder var screen: some View {
         switch self {
@@ -99,6 +105,8 @@ enum LocalPlace: Hashable {
         case .commit(let model, let sha):
             let repo = model.repo
             CommitView(sha: sha) { try repo.commitDetail(sha: sha) }
+        case .stashes(let model): StashesView(model: model)
+        case .stash(let model, let stash): StashView(model: model, stash: stash)
         }
     }
 }
@@ -287,6 +295,7 @@ private struct LocalBranchesView: View {
     @State private var naming = false
     @State private var newName = ""
     @State private var unmerged: (name: String, reason: String)?
+    @State private var blocked: (name: String, reason: String)?
 
     var body: some View {
         let repo = model.repo
@@ -344,12 +353,22 @@ private struct LocalBranchesView: View {
             } message: {
                 Text($0.reason)
             }
+            .alert(
+                "Stash your changes?",
+                isPresented: .init(get: { blocked != nil }, set: { if !$0 { blocked = nil } }),
+                presenting: blocked
+            ) { item in
+                Button("Stash and switch") { go { try $0.stashAndSwitch(name: item.name) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { item in
+                Text("\(item.reason) Or stash them all: they wait under Changes until you bring them back.")
+            }
         }
     }
 
     private func row(_ name: String, current: Bool) -> some View {
         Button {
-            if current { dismiss() } else { go { try $0.switchBranch(name: name) } }
+            if current { dismiss() } else { switchTo(name) }
         } label: {
             HStack {
                 Text(name).foregroundStyle(Color.primary)
@@ -362,6 +381,24 @@ private struct LocalBranchesView: View {
     /// Closes this if it worked.
     private func go(_ work: @escaping @Sendable (LocalRepo) throws -> Void) {
         Task { if await model.run(work) != nil { dismiss() } }
+    }
+
+    private func switchTo(_ name: String) {
+        Task {
+            let reason: String?? = await model.run { repo -> String? in
+                do {
+                    try repo.switchBranch(name: name)
+                    return nil
+                } catch AppError.InTheWay(let reason) {
+                    return reason
+                }
+            }
+            switch reason {
+            case .some(.some(let reason)): blocked = (name, reason)
+            case .some(.none): dismiss()
+            case nil: break
+            }
+        }
     }
 
     private func delete(_ name: String, anyway: Bool) {
