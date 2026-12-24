@@ -196,6 +196,21 @@ final class MergewellUITests: XCTestCase {
         snap("30-clones")
     }
 
+    /// The app froze once while pushing. With nothing to push, this is all
+    /// starting, finishing and refreshing.
+    func test2zPushAgainAndAgain() {
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        tap(app.staticTexts["orchard"])
+        for _ in 1...25 {
+            let push = app.buttons["Push"]
+            wait(push)
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: push)], timeout: 20)
+            push.tap()
+            wait(text(containing: "Everything here is on the server"), 30)
+        }
+    }
+
     private func edit(adding line: String) {
         let editor = app.textViews["editor"]
         wait(editor)

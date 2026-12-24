@@ -53,6 +53,13 @@ jobs:
         run: |
           python3 ios/UITests/mock_github.py serve "$RUNNER_TEMP/writes.json" &
           curl --retry 10 --retry-connrefused --retry-delay 1 -s http://127.0.0.1:8099/
+          # Temporary: what is the app doing when it freezes?
+          mkdir -p "$RUNNER_TEMP/samples"
+          (while true; do
+            pid=$(pgrep -x Mergewell | head -1)
+            [ -n "$pid" ] && ps -o %cpu= -p "$pid" && sample "$pid" 1 5 -mayDie -file "$RUNNER_TEMP/samples/$(date +%H%M%S).txt" > /dev/null 2>&1
+            sleep 4
+          done) > "$RUNNER_TEMP/samples/cpu.log" 2>&1 &
           xcodebuild test-without-building -project ios/Mergewell.xcodeproj -scheme Mergewell \
             -destination "platform=iOS Simulator,name=iPhone 17 Pro Max" \
             -derivedDataPath ios/build/sim -resultBundlePath "$RUNNER_TEMP/tests.xcresult"
@@ -68,3 +75,9 @@ jobs:
           name: screenshots
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: samples
+          path: ${{ runner.temp }}/samples
