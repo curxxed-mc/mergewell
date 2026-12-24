@@ -140,7 +140,7 @@ final class MergewellUITests: XCTestCase {
         tap(address)
         address.typeText("codeberg.org/forgejo/docs")
         app.buttons["Open"].firstMatch.tap()
-        wait(app.staticTexts["README.md"], 60)
+        wait(app.staticTexts["docs"], 60)
         snap("15-codeberg-files")
         app.buttons["Commits"].tap()
         wait(app.cells.firstMatch, 60)
