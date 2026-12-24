@@ -183,9 +183,9 @@ final class MergewellUITests: XCTestCase {
         tap(app.buttons["Push"])
         wait(text(containing: "Everything here is on the server"), 60)
         tap(app.buttons["Branch: watering"])
-        wait(app.staticTexts["main"])
+        wait(app.buttons["main"])
         snap("29-branches")
-        app.staticTexts["main"].tap()
+        app.buttons["main"].tap()
         wait(app.buttons["Branch: main"])
 
         // Still there after a restart.
@@ -196,17 +196,20 @@ final class MergewellUITests: XCTestCase {
         snap("30-clones")
     }
 
-    /// The app froze once while pushing. With nothing to push, this is all
-    /// starting, finishing and refreshing.
-    func test2zPushAgainAndAgain() {
+    /// The app froze once while pushing a branch it had just made.
+    func test2zPushNewBranches() {
         app.launch()
         app.tabBars.buttons["On this phone"].tap()
         tap(app.staticTexts["orchard"])
-        for _ in 1...25 {
-            let push = app.buttons["Push"]
-            wait(push)
-            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: push)], timeout: 20)
-            push.tap()
+        for i in 1...20 {
+            tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Branch: '")).firstMatch)
+            tap(app.buttons["New branch"])
+            let name = app.alerts.textFields.firstMatch
+            wait(name)
+            name.typeText("b\(i)")
+            app.alerts.buttons["Create"].tap()
+            wait(app.buttons["Branch: b\(i)"])
+            tap(app.buttons["Push"])
             wait(text(containing: "Everything here is on the server"), 30)
         }
     }
