@@ -15,6 +15,7 @@ pub mod oauth;
 mod remote;
 pub mod review;
 mod secrets;
+pub mod sync;
 #[cfg(test)]
 mod test_server;
 
@@ -64,4 +65,12 @@ pub enum ForgeError {
     #[cfg_attr(not(target_os = "ios"), error("system keyring: {0}"))]
     #[cfg_attr(target_os = "ios", error("Keychain: {0}"))]
     Keyring(String),
+    /// Something about syncing logins, in words for the user.
+    #[error("{0}")]
+    Sync(String),
+    /// There are synced logins on this GitHub account already.
+    #[error(
+        "@{0} already has synced logins on GitHub. Use the code from a device that syncs, or replace them."
+    )]
+    AlreadySyncing(String),
 }
