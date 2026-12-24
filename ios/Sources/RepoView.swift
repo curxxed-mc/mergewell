@@ -16,7 +16,7 @@ enum RepoPlace: Hashable {
         case .file(let repo, let branch, let entry):
             FileView(repo: repo, branch: branch, entry: entry)
         case .commit(let repo, let sha):
-            CommitView(repo: repo, sha: sha)
+            CommitView(sha: sha) { try repo.commit(sha: sha) }
         case .pull(let repo, let pull):
             PullView(repo: repo, pull: pull)
         }
@@ -68,6 +68,10 @@ private struct RepoContentView: View {
 
     let repo: Repo
     let info: RepoInfo
+    @Environment(AppModel.self) private var app
+    /// Its clone on this phone, if there is one.
+    @State private var clone: String?
+    @State private var cloning = false
     @State private var tab = Tab.files
     @State private var branch: String
     @State private var picking = false
@@ -106,10 +110,23 @@ private struct RepoContentView: View {
             }
         }
         .toolbar {
-            if let url = webURL(info.webUrl) {
-                Link(destination: url) { Label("Open in browser", systemImage: "safari") }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if let clone {
+                    Button("Open the clone", systemImage: "iphone") { app.showClone(clone) }
+                } else {
+                    Button("Clone", systemImage: "square.and.arrow.down") { cloning = true }
+                }
+                if let url = webURL(info.webUrl) {
+                    Link(destination: url) { Label("Open in browser", systemImage: "safari") }
+                }
             }
         }
+        // Again when coming back to this tab: it may have been deleted.
+        .task(id: app.tab) {
+            let core = app.core
+            clone = try? await offMain { core.cloneOf(repo: repo) }
+        }
+        .sheet(isPresented: $cloning) { CloningView(repo: repo) }
         .sheet(isPresented: $picking) { BranchPicker(repo: repo, branch: $branch) }
     }
 }

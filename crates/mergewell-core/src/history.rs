@@ -1,5 +1,7 @@
 //! Reading history: filtered and paged logs, one file's history, and blame.
 
+use mergewell_model::date;
+
 use crate::{Error, Person, Repository, Result, coauthors, plain_line};
 
 /// One commit from [`Repository::history`].
@@ -225,24 +227,9 @@ fn parse_blame(out: &str) -> Option<Vec<BlameLine>> {
 
 /// "+0530" in seconds.
 fn zone_seconds(zone: &str) -> i64 {
-    // A crafted commit can claim any zone, and any time (see `date`).
+    // A crafted commit can claim any zone, and any time (see [`date`]).
     let n: i64 = zone.parse::<i64>().unwrap_or(0).clamp(-2400, 2400);
     (n / 100) * 3600 + (n % 100) * 60
-}
-
-/// `YYYY-MM-DD` for seconds since 1970 (days-to-civil, Gregorian).
-fn date(seconds: i64) -> String {
-    let seconds = seconds.clamp(-62_135_596_800, 253_402_300_799); // years 1–9999
-    let z = seconds.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(test)]
@@ -250,14 +237,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dates() {
+    fn zones() {
         // Nonsense from a crafted commit doesn't overflow.
         assert_eq!(zone_seconds("+9223372036854775807"), 86_400);
-        assert_eq!(date(i64::MAX), "9999-12-31");
-        assert_eq!(date(i64::MIN), "0001-01-01");
-        assert_eq!(date(0), "1970-01-01");
-        assert_eq!(date(951_782_400), "2000-02-29");
-        assert_eq!(date(-1), "1969-12-31");
         assert_eq!(zone_seconds("+0530"), 19_800);
         assert_eq!(zone_seconds("-0330"), -12_600);
     }

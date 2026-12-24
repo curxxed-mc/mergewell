@@ -1,0 +1,719 @@
+//! Against the real `git`: it serves the repositories (through its own
+//! `http-backend`) and checks what was made. Everything is in a temporary
+//! folder.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use base64::Engine;
+use mergewell_model::DiffStatus;
+
+use crate::*;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Tomas",
+            "-c",
+            "user.email=tomas@example.com",
+        ])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+
+/// `git http-backend` behind a password, on a port of its own.
+fn serve(root: PathBuf) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let root = root.clone();
+            std::thread::spawn(move || answer(&root, stream));
+        }
+    });
+    port
+}
+
+fn answer(root: &Path, mut stream: TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let mut words = first.split_whitespace();
+    let (Some(method), Some(target)) = (words.next(), words.next()) else {
+        return;
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (mut length, mut kind, mut auth) = (0, String::new(), String::new());
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            break;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.parse().unwrap(),
+            "content-type" => kind = value.into(),
+            "authorization" => auth = value.into(),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let wanted = base64::engine::general_purpose::STANDARD.encode("ines:secret");
+    let mut reply = |head: &str, body: &[u8]| {
+        let length = body.len();
+        let head =
+            format!("HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        // The client may have hung up.
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+    };
+    if auth != format!("Basic {wanted}") {
+        return reply("401 Unauthorized", b"");
+    }
+    if let Some(rest) = path.strip_prefix("/old.git") {
+        let to = format!("301 Moved\r\nLocation: /shared.git{rest}?{query}");
+        return reply(&to, b"");
+    }
+    if path.starts_with("/denied.git") {
+        let head = "403 Forbidden\r\nContent-Type: text/plain";
+        return reply(head, b"Permission to denied.git denied to ines.\n");
+    }
+    if path.starts_with("/page.git") {
+        return reply("200 OK\r\nContent-Type: text/html", b"<html>");
+    }
+    let mut cgi = Command::new("git")
+        .arg("http-backend")
+        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("REMOTE_USER", "ines")
+        .env("PATH_INFO", path)
+        .env("QUERY_STRING", query)
+        .env("REQUEST_METHOD", method)
+        .env("CONTENT_TYPE", kind)
+        .env("CONTENT_LENGTH", length.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cgi.stdin.take().unwrap().write_all(&body).unwrap();
+    let out = cgi.wait_with_output().unwrap().stdout;
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..split]);
+    reply(&format!("200 OK\r\n{head}"), &out[split + 4..]);
+}
+
+/// A server with one repository, and a second person's clone of it.
+struct World {
+    root: tempfile::TempDir,
+    port: u16,
+}
+
+impl World {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path();
+        git(
+            at,
+            &["init", "-q", "--bare", "-b", "main", "srv/shared.git"],
+        );
+        git(at, &["init", "-q", "--bare", "-b", "main", "srv/empty.git"]);
+        git(at, &["clone", "-q", "srv/shared.git", "tomas"]);
+        let world = Self {
+            port: serve(at.join("srv")),
+            root,
+        };
+        world.theirs(
+            &[("a.txt", "1\n2\n3\n"), ("src/main.rs", "fn main() {}\n")],
+            "First",
+        );
+        world
+    }
+
+    fn tomas(&self) -> PathBuf {
+        self.root.path().join("tomas")
+    }
+
+    /// Tomas commits these files and pushes.
+    fn theirs(&self, files: &[(&str, &str)], message: &str) {
+        for (path, text) in files {
+            let full = self.tomas().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        git(&self.tomas(), &["add", "-A"]);
+        git(&self.tomas(), &["commit", "-qm", message]);
+        git(&self.tomas(), &["push", "-q", "origin", "HEAD"]);
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("http://127.0.0.1:{}/{name}.git", self.port)
+    }
+
+    fn credential(&self) -> Option<Credential> {
+        Some(Credential {
+            host: format!("127.0.0.1:{}", self.port),
+            username: "ines".into(),
+            token: "secret".into(),
+        })
+    }
+
+    fn try_clone(&self, name: &str, into: &str) -> Result<LocalRepo> {
+        let dir = self.root.path().join(into);
+        clone(&self.url(name), &dir, self.credential(), Arc::default())
+    }
+
+    fn clone(&self) -> LocalRepo {
+        self.try_clone("shared", "phone").unwrap()
+    }
+
+    fn pull(&self, repo: &LocalRepo) -> Result<Pulled> {
+        repo.pull(self.credential(), Arc::default(), None)
+    }
+
+    fn merge(&self, repo: &LocalRepo) -> Result<Pulled> {
+        repo.pull(self.credential(), Arc::default(), Some(&ines()))
+    }
+
+    fn push(&self, repo: &LocalRepo) -> Result<()> {
+        repo.push(self.credential(), Arc::default())
+    }
+
+    fn on_server(&self, what: &str) -> String {
+        let dir = self.root.path().join("srv/shared.git");
+        git(&dir, &["log", "-1", "--format=%s|%an|%ae", what])
+    }
+}
+
+fn ines() -> Person {
+    Person {
+        name: "Ines".into(),
+        email: "ines@example.com".into(),
+    }
+}
+
+fn write(repo: &LocalRepo, path: &str, text: &str) {
+    std::fs::write(repo.dir().join(path), text).unwrap();
+}
+
+fn text(repo: &LocalRepo, path: &str) -> String {
+    std::fs::read_to_string(repo.dir().join(path)).unwrap()
+}
+
+fn commit(repo: &LocalRepo, paths: &[&str], message: &str) -> String {
+    let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+    repo.commit(&paths, message, "", &ines()).unwrap()
+}
+
+fn changed(repo: &LocalRepo) -> Vec<(String, DiffStatus)> {
+    let changes = repo.changes().unwrap();
+    changes.into_iter().map(|c| (c.path, c.status)).collect()
+}
+
+#[test]
+fn the_libgit2_that_was_tested() {
+    assert_eq!(git2::Version::get().libgit2_version(), (2, 0, 0));
+}
+
+#[test]
+fn clones_commits_and_pushes() {
+    let world = World::new();
+    let repo = world.clone();
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "");
+    assert_eq!(git(repo.dir(), &["fsck", "--no-progress"]), "");
+    // The token isn't kept in the clone.
+    assert!(!text(&repo, ".git/config").contains("secret"));
+    let start = repo.overview().unwrap();
+    assert_eq!(start.branch.as_deref(), Some("main"));
+    assert_eq!(start.upstream.as_deref(), Some("origin/main"));
+    assert_eq!((start.ahead, start.behind), (0, 0));
+
+    repo.save_file("a.txt", "1\n2\n3\n", "1\ntwo\n3\n").unwrap();
+    repo.create_file("docs/new.md").unwrap();
+    repo.delete_file("src/main.rs").unwrap();
+    write(&repo, "later.txt", "not yet\n");
+    use DiffStatus::*;
+    let expected = [
+        ("a.txt", Modified),
+        ("docs/new.md", Added),
+        ("later.txt", Added),
+        ("src/main.rs", Deleted),
+    ];
+    assert_eq!(changed(&repo), expected.map(|(p, s)| (p.to_string(), s)));
+    let diff = &repo.change_diff("a.txt").unwrap()[0];
+    assert_eq!((diff.additions, diff.deletions), (1, 1));
+    assert_eq!(
+        diff.patch.as_deref(),
+        Some("@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n")
+    );
+
+    let picked = ["a.txt", "docs/new.md", "src/main.rs"].map(String::from);
+    let sha = repo.commit(&picked, " Edit ", "Why\n", &ines()).unwrap();
+    assert_eq!(changed(&repo), [("later.txt".to_string(), Added)]);
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? later.txt");
+    assert_eq!(
+        git(repo.dir(), &["log", "-1", "--format=%B"]),
+        "Edit\n\nWhy"
+    );
+    assert_eq!(repo.overview().unwrap().ahead, 1);
+    let log = repo.log(10).unwrap();
+    assert_eq!((log[0].sha.as_str(), log[0].unpushed), (sha.as_str(), true));
+    assert!(!log[1].unpushed);
+    let detail = repo.commit_detail(&sha).unwrap();
+    assert_eq!(
+        (detail.summary(), detail.body(), detail.files.len()),
+        ("Edit", "Why", 3)
+    );
+
+    world.push(&repo).unwrap();
+    assert_eq!(world.on_server("main"), "Edit|Ines|ines@example.com");
+    assert_eq!(repo.overview().unwrap().ahead, 0);
+}
+
+#[test]
+fn commits_only_what_was_picked() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "staged\n");
+    git(repo.dir(), &["add", "a.txt"]);
+    write(&repo, "src/main.rs", "picked\n");
+    commit(&repo, &["src/main.rs"], "Pick");
+    assert_eq!(
+        git(repo.dir(), &["show", "--format=", "--name-only"]),
+        "src/main.rs"
+    );
+    // What another program staged still is.
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "M  a.txt");
+    assert!(
+        repo.commit(&["src/main.rs".into()], "Again", "", &ines())
+            .is_err()
+    );
+    assert!(repo.commit(&["a.txt".into()], " ", "", &ines()).is_err());
+    let nobody = Person {
+        name: "Ines".into(),
+        email: String::new(),
+    };
+    assert!(repo.commit(&["a.txt".into()], "x", "", &nobody).is_err());
+}
+
+#[test]
+fn a_folder_can_replace_a_file() {
+    let world = World::new();
+    let repo = world.clone();
+    repo.delete_file("a.txt").unwrap();
+    repo.create_file("a.txt/inner").unwrap();
+    write(&repo, "a.txt/inner", "x\n");
+    commit(&repo, &["a.txt", "a.txt/inner"], "Swap");
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "");
+    assert_eq!(git(repo.dir(), &["ls-files"]), "a.txt/inner\nsrc/main.rs");
+}
+
+#[test]
+fn starts_an_empty_repository() {
+    let world = World::new();
+    let repo = world.try_clone("empty", "phone").unwrap();
+    assert!(repo.log(5).unwrap().is_empty());
+    assert!(world.push(&repo).is_err());
+    repo.create_file("README.md").unwrap();
+    write(&repo, "README.md", "# Hi\n");
+    commit(&repo, &["README.md"], "Start");
+    world.push(&repo).unwrap();
+    let now = repo.overview().unwrap();
+    assert_eq!(
+        (now.upstream.as_deref(), now.ahead),
+        (Some("origin/main"), 0)
+    );
+}
+
+#[test]
+fn pull_fast_forwards_and_keeps_edits() {
+    let world = World::new();
+    let repo = world.clone();
+    assert_eq!(world.pull(&repo).unwrap(), Pulled::UpToDate);
+    world.theirs(&[("a.txt", "theirs\n")], "Second");
+    write(&repo, "mine.txt", "mine\n");
+    repo.fetch(world.credential(), Arc::default()).unwrap();
+    assert_eq!(repo.overview().unwrap().behind, 1);
+    assert_eq!(text(&repo, "a.txt"), "1\n2\n3\n");
+    assert_eq!(world.pull(&repo).unwrap(), Pulled::Updated { commits: 1 });
+    assert_eq!(text(&repo, "a.txt"), "theirs\n");
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? mine.txt");
+}
+
+#[test]
+fn pull_never_overwrites_edits() {
+    let world = World::new();
+    let repo = world.clone();
+    world.theirs(
+        &[("a.txt", "theirs\n"), ("new.txt", "theirs\n"), ("z", "z")],
+        "Second",
+    );
+    write(&repo, "a.txt", "mine\n");
+    write(&repo, "new.txt", "mine\n");
+    let before = git(repo.dir(), &["rev-parse", "HEAD"]);
+    let Err(Error::InTheWay(mut files)) = world.pull(&repo) else {
+        panic!("overwrote edits");
+    };
+    files.sort();
+    assert_eq!(files, ["a.txt", "new.txt"]);
+    assert_eq!(
+        (text(&repo, "a.txt"), text(&repo, "new.txt")),
+        ("mine\n".into(), "mine\n".into())
+    );
+    assert!(!repo.dir().join("z").exists());
+    assert_eq!(git(repo.dir(), &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn an_ignored_file_isnt_overwritten_either() {
+    let world = World::new();
+    world.theirs(&[(".gitignore", "secret.env\n")], "Ignore");
+    let repo = world.clone();
+    write(&repo, "secret.env", "mine\n");
+    git(&world.tomas(), &["rm", "-q", ".gitignore"]);
+    world.theirs(&[("secret.env", "theirs\n")], "Add it after all");
+    assert!(matches!(world.pull(&repo), Err(Error::InTheWay(_))));
+    assert_eq!(text(&repo, "secret.env"), "mine\n");
+}
+
+#[test]
+fn both_sides_moved_on() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "mine.txt", "mine\n");
+    commit(&repo, &["mine.txt"], "Mine");
+    world.theirs(&[("a.txt", "theirs\n")], "Theirs");
+    // Pushing never overwrites, whether or not we know about their commit.
+    assert!(matches!(world.push(&repo), Err(Error::PullFirst)));
+    let mine = git(repo.dir(), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        world.pull(&repo).unwrap(),
+        Pulled::Diverged {
+            ahead: 1,
+            behind: 1
+        }
+    );
+    assert_eq!(git(repo.dir(), &["rev-parse", "HEAD"]), mine);
+    assert!(matches!(world.push(&repo), Err(Error::PullFirst)));
+
+    write(&repo, "draft.txt", "draft\n");
+    assert_eq!(world.merge(&repo).unwrap(), Pulled::Merged { commits: 1 });
+    assert_eq!(text(&repo, "a.txt"), "theirs\n");
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "?? draft.txt");
+    assert_eq!(
+        git(repo.dir(), &["rev-list", "--count", "--merges", "HEAD"]),
+        "1"
+    );
+    world.push(&repo).unwrap();
+    assert!(
+        world
+            .on_server("main")
+            .starts_with("Merge remote-tracking branch 'origin/main'|Ines")
+    );
+}
+
+#[test]
+fn a_conflict_changes_nothing() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "1\nmine\n3\n");
+    commit(&repo, &["a.txt"], "Mine");
+    world.theirs(&[("a.txt", "1\ntheirs\n3\n")], "Theirs");
+    let before = git(repo.dir(), &["rev-parse", "HEAD"]);
+    let Err(Error::Conflicts(files)) = world.merge(&repo) else {
+        panic!("no conflict");
+    };
+    assert_eq!(files, ["a.txt"]);
+    assert_eq!(text(&repo, "a.txt"), "1\nmine\n3\n");
+    assert_eq!(git(repo.dir(), &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(repo.dir(), &["status", "--porcelain"]), "");
+    assert!(!repo.overview().unwrap().unfinished);
+}
+
+#[test]
+fn branches() {
+    let world = World::new();
+    git(&world.tomas(), &["switch", "-qc", "topic/x"]);
+    world.theirs(&[("t.txt", "t\n")], "Topic");
+    let repo = world.clone();
+    let list = repo.branches().unwrap();
+    assert_eq!(
+        (list.local, list.remote),
+        (vec!["main".into()], vec!["origin/topic/x".into()])
+    );
+
+    repo.switch("origin/topic/x").unwrap();
+    let now = repo.overview().unwrap();
+    assert_eq!(now.branch.as_deref(), Some("topic/x"));
+    assert_eq!(now.upstream.as_deref(), Some("origin/topic/x"));
+    assert_eq!(text(&repo, "t.txt"), "t\n");
+    assert!(repo.branches().unwrap().remote.is_empty());
+
+    // An edit that's in the way keeps us where we are.
+    write(&repo, "t.txt", "edited\n");
+    assert!(matches!(repo.switch("main"), Err(Error::InTheWay(_))));
+    assert_eq!(repo.overview().unwrap().branch.as_deref(), Some("topic/x"));
+    repo.discard("t.txt").unwrap();
+    repo.switch("main").unwrap();
+    assert!(!repo.dir().join("t.txt").exists());
+
+    for bad in ["", "a b", "-x", "a..b", "HEAD", "main"] {
+        assert!(repo.create_branch(bad).is_err(), "{bad:?}");
+    }
+    repo.create_branch("mine").unwrap();
+    write(&repo, "m.txt", "m\n");
+    commit(&repo, &["m.txt"], "On mine");
+    assert_eq!(repo.overview().unwrap().upstream, None);
+    repo.switch("main").unwrap();
+    assert!(matches!(
+        repo.delete_branch("mine", false),
+        Err(Error::Unmerged { commits: 1 })
+    ));
+    assert!(repo.delete_branch("main", true).is_err());
+    repo.switch("mine").unwrap();
+    world.push(&repo).unwrap();
+    assert_eq!(world.on_server("mine"), "On mine|Ines|ines@example.com");
+    assert_eq!(
+        repo.overview().unwrap().upstream.as_deref(),
+        Some("origin/mine")
+    );
+    repo.switch("main").unwrap();
+    // It's on the server now, so nothing is lost.
+    repo.delete_branch("mine", false).unwrap();
+}
+
+#[test]
+fn a_renamed_repository_still_works() {
+    let world = World::new();
+    let repo = world.try_clone("old", "phone").unwrap();
+    write(&repo, "a.txt", "x\n");
+    commit(&repo, &["a.txt"], "Through a redirect");
+    world.push(&repo).unwrap();
+    assert!(world.on_server("main").starts_with("Through a redirect"));
+}
+
+#[test]
+fn failures_are_explained_and_leave_nothing() {
+    let world = World::new();
+    let error = |name| world.try_clone(name, "x").err().unwrap().to_string();
+    assert!(error("denied").ends_with("Permission to denied.git denied to ines."));
+    assert!(error("page").contains("isn't a Git repository"));
+    let dir = world.root.path().join("x");
+    let url = world.url("shared");
+    let signed_out = clone(&url, &dir, None, Arc::default());
+    assert!(matches!(
+        signed_out,
+        Err(Error::Refused {
+            signed_in: false,
+            ..
+        })
+    ));
+    let mut other_host = world.credential().unwrap();
+    other_host.host = "github.com".into();
+    // A token is only for its own server.
+    let refused = clone(&url, &dir, Some(other_host), Arc::default());
+    assert!(matches!(
+        refused,
+        Err(Error::Refused {
+            signed_in: false,
+            ..
+        })
+    ));
+    let transfer = Arc::new(Transfer::default());
+    transfer.cancel();
+    let stopped = clone(&url, &dir, world.credential(), transfer);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert!(matches!(
+        clone("/etc", &dir, None, Arc::default()),
+        Err(Error::NotHttps)
+    ));
+    let left: Vec<_> = std::fs::read_dir(world.root.path())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}"); // srv and tomas
+}
+
+#[test]
+fn edits_stay_inside_the_repository() {
+    let world = World::new();
+    let outside = world.root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("token"), "secret").unwrap();
+    std::os::unix::fs::symlink(&outside, world.tomas().join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("token"), world.tomas().join("leaf")).unwrap();
+    world.theirs(&[], "Hostile");
+    let repo = world.clone();
+    for path in [
+        "link/token",
+        "leaf",
+        "../outside/token",
+        "/etc/passwd",
+        ".git/config",
+        ".GIT/config",
+        "",
+    ] {
+        assert!(repo.file(path).is_err(), "{path}");
+        assert!(repo.save_file(path, "secret", "x").is_err(), "{path}");
+        assert!(repo.create_file(path).is_err(), "{path}");
+        assert!(repo.delete_file(path).is_err(), "{path}");
+    }
+    assert!(repo.folder("link").is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("token")).unwrap(),
+        "secret"
+    );
+    let names: Vec<_> = repo
+        .folder("")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["src", "a.txt", "leaf", "link"]);
+}
+
+#[test]
+fn saving_keeps_line_endings_mode_and_others_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "w.bat", "a\r\nb\r\n");
+    let full = repo.dir().join("w.bat");
+    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(repo.file("w.bat").unwrap(), Content::Text("a\nb\n".into()));
+    repo.save_file("w.bat", "a\nb\n", "a\nc\n").unwrap();
+    assert_eq!(text(&repo, "w.bat"), "a\r\nc\r\n");
+    assert_eq!(
+        std::fs::metadata(&full).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(repo.save_file("w.bat", "a\nb\n", "stale").is_err());
+    assert_eq!(text(&repo, "w.bat"), "a\r\nc\r\n");
+    assert!(repo.create_file("w.bat").is_err());
+    write(&repo, "bin", "a\0b");
+    assert_eq!(repo.file("bin").unwrap(), Content::Binary);
+}
+
+#[test]
+fn discards_one_file() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "x");
+    write(&repo, "src/main.rs", "x");
+    write(&repo, "new", "x");
+    repo.discard("a.txt").unwrap();
+    repo.discard("new").unwrap();
+    assert_eq!(
+        changed(&repo),
+        [("src/main.rs".to_string(), DiffStatus::Modified)]
+    );
+    repo.delete_file("a.txt").unwrap();
+    repo.discard("a.txt").unwrap();
+    assert_eq!(text(&repo, "a.txt"), "1\n2\n3\n");
+}
+
+#[test]
+fn leaves_another_programs_merge_and_lfs_alone() {
+    let world = World::new();
+    world.theirs(&[(".gitattributes", "*.png filter=lfs\n")], "LFS");
+    let repo = world.clone();
+    write(&repo, "a.png", "image");
+    let e = repo
+        .commit(&["a.png".into()], "x", "", &ines())
+        .unwrap_err();
+    assert!(e.to_string().contains("Git LFS"), "{e}");
+
+    git(repo.dir(), &["switch", "-qc", "other"]);
+    write(&repo, "a.txt", "other\n");
+    git(repo.dir(), &["commit", "-qam", "other"]);
+    git(repo.dir(), &["switch", "-q", "main"]);
+    write(&repo, "a.txt", "main\n");
+    git(repo.dir(), &["commit", "-qam", "main"]);
+    let _ = Command::new("git")
+        .current_dir(repo.dir())
+        .args(["merge", "-q", "other"])
+        .output();
+    assert!(repo.overview().unwrap().unfinished);
+    assert!(repo.commit(&["a.txt".into()], "x", "", &ines()).is_err());
+    assert!(repo.switch("other").is_err());
+    assert!(world.pull(&repo).is_err());
+}
+
+#[test]
+fn knows_what_deleting_would_lose() {
+    let world = World::new();
+    let repo = world.clone();
+    let risk = |commits, changes| AtRisk { commits, changes };
+    assert_eq!(repo.at_risk().unwrap(), risk(0, 0));
+    repo.create_branch("side").unwrap();
+    write(&repo, "a.txt", "x");
+    commit(&repo, &["a.txt"], "Side");
+    repo.switch("main").unwrap();
+    write(&repo, "new", "x");
+    assert_eq!(repo.at_risk().unwrap(), risk(1, 1));
+}
+
+/// Pushes to the repository in `MERGEWELL_TEST_PUSH_URL` (a throwaway one!)
+/// as `MERGEWELL_TEST_PUSH_USER`, with `MERGEWELL_TEST_PUSH_TOKEN`.
+#[test]
+#[ignore = "pushes to a real server"]
+fn pushes_to_a_real_server() {
+    let var = |name: &str| std::env::var(format!("MERGEWELL_TEST_PUSH_{name}")).unwrap();
+    let url = var("URL");
+    let credential = Some(Credential {
+        host: host_of(&url).unwrap().into(),
+        username: var("USER"),
+        token: var("TOKEN"),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let get = |name| {
+        clone(
+            &url,
+            &root.path().join(name),
+            credential.clone(),
+            Arc::default(),
+        )
+    };
+    let ours = get("ours").unwrap();
+    let theirs = get("theirs").unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let push = |repo: &LocalRepo| repo.push(credential.clone(), Arc::default());
+
+    let (one, two) = (format!("one-{now}"), format!("two-{now}"));
+    write(&ours, &one, "1\n");
+    commit(&ours, &[&one], "One");
+    push(&ours).unwrap();
+    write(&theirs, &two, "2\n");
+    commit(&theirs, &[&two], "Two");
+    assert!(matches!(push(&theirs), Err(Error::PullFirst)));
+    let merged = theirs.pull(credential.clone(), Arc::default(), Some(&ines()));
+    assert!(matches!(
+        merged.unwrap(),
+        Pulled::Merged { .. } | Pulled::Updated { .. }
+    ));
+    push(&theirs).unwrap();
+    ours.pull(credential.clone(), Arc::default(), None).unwrap();
+    assert_eq!(text(&ours, &two), "2\n");
+    ours.create_branch(&format!("topic-{now}")).unwrap();
+    push(&ours).unwrap();
+    assert_eq!(ours.overview().unwrap().ahead, 0);
+    assert_eq!(git(ours.dir(), &["fsck", "--no-progress"]), "");
+}

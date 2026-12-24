@@ -1,6 +1,7 @@
 //! Plain copies of the shared types, in shapes UniFFI can pass to Swift.
 
 use mergewell_forge as forge;
+use mergewell_git as local;
 use mergewell_model as model;
 
 /// Anything that went wrong, with text to show the user.
@@ -15,6 +16,9 @@ pub enum AppError {
     /// CI hasn't passed, and the user hasn't said to merge regardless.
     #[error("{reason}")]
     ChecksNotPassed { reason: String },
+    /// Deleting this branch would lose commits, unless the user says to.
+    #[error("{reason}")]
+    Unmerged { reason: String },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -38,6 +42,16 @@ impl From<forge::ForgeError> for AppError {
             } else {
                 format!("{host} rate limit reached; signing in raises it")
             }),
+            _ => Self::Failed { reason },
+        }
+    }
+}
+
+impl From<local::Error> for AppError {
+    fn from(e: local::Error) -> Self {
+        let reason = e.to_string();
+        match e {
+            local::Error::Unmerged { .. } => Self::Unmerged { reason },
             _ => Self::Failed { reason },
         }
     }
@@ -261,6 +275,15 @@ impl From<forge::FileContent> for FileContent {
 pub struct Person {
     pub name: String,
     pub email: String,
+}
+
+impl From<Person> for model::Person {
+    fn from(p: Person) -> Self {
+        Self {
+            name: p.name,
+            email: p.email,
+        }
+    }
 }
 
 impl From<model::Person> for Person {
@@ -540,4 +563,172 @@ pub enum SignInStatus {
     Done {
         account: Account,
     },
+}
+
+/// A repository cloned to this device.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CloneInfo {
+    /// Its folder.
+    pub name: String,
+    /// Where it was cloned from, like `github.com/owner/name`.
+    pub from: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TransferProgress {
+    pub done: u64,
+    /// 0 until it's known.
+    pub total: u64,
+    pub bytes: u64,
+}
+
+impl From<local::Progress> for TransferProgress {
+    fn from(p: local::Progress) -> Self {
+        Self {
+            done: p.done,
+            total: p.total,
+            bytes: p.bytes,
+        }
+    }
+}
+
+/// Where a clone's checked-out branch stands.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Overview {
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+    pub unfinished: bool,
+}
+
+impl From<local::Overview> for Overview {
+    fn from(o: local::Overview) -> Self {
+        Self {
+            branch: o.branch,
+            upstream: o.upstream,
+            ahead: o.ahead as u64,
+            behind: o.behind as u64,
+            unfinished: o.unfinished,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LocalChange {
+    pub path: String,
+    pub status: DiffStatus,
+}
+
+impl From<local::Change> for LocalChange {
+    fn from(c: local::Change) -> Self {
+        Self {
+            path: c.path,
+            status: c.status.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LocalCommit {
+    pub commit: CommitSummary,
+    pub unpushed: bool,
+}
+
+impl From<local::CommitInfo> for LocalCommit {
+    fn from(c: local::CommitInfo) -> Self {
+        Self {
+            commit: CommitSummary {
+                sha: c.sha,
+                summary: c.summary,
+                author: c.author,
+                date: c.date,
+            },
+            unpushed: c.unpushed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LocalBranches {
+    pub current: Option<String>,
+    pub local: Vec<String>,
+    /// On the server but not here, like `origin/topic`.
+    pub remote: Vec<String>,
+}
+
+impl From<local::Branches> for LocalBranches {
+    fn from(b: local::Branches) -> Self {
+        Self {
+            current: b.current,
+            local: b.local,
+            remote: b.remote,
+        }
+    }
+}
+
+/// What only exists in a clone, and deleting it would lose.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AtRisk {
+    pub commits: u64,
+    pub changes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PullResult {
+    UpToDate,
+    Updated {
+        commits: u64,
+    },
+    Merged {
+        commits: u64,
+    },
+    /// Both sides have new commits, and nothing was changed yet.
+    Diverged {
+        ahead: u64,
+        behind: u64,
+    },
+}
+
+impl From<local::Pulled> for PullResult {
+    fn from(p: local::Pulled) -> Self {
+        match p {
+            local::Pulled::UpToDate => Self::UpToDate,
+            local::Pulled::Updated { commits } => Self::Updated {
+                commits: commits as u64,
+            },
+            local::Pulled::Merged { commits } => Self::Merged {
+                commits: commits as u64,
+            },
+            local::Pulled::Diverged { ahead, behind } => Self::Diverged {
+                ahead: ahead as u64,
+                behind: behind as u64,
+            },
+        }
+    }
+}
+
+impl From<local::Entry> for FileEntry {
+    fn from(e: local::Entry) -> Self {
+        Self {
+            path: e.path,
+            name: e.name,
+            kind: match e.kind {
+                local::EntryKind::Dir => EntryKind::Dir,
+                local::EntryKind::Submodule => EntryKind::Submodule,
+                local::EntryKind::File => EntryKind::File,
+            },
+            size: e.size,
+        }
+    }
+}
+
+impl From<local::Content> for FileContent {
+    fn from(c: local::Content) -> Self {
+        match c {
+            local::Content::Text(text) => Self::Text { text },
+            local::Content::Binary => Self::Binary,
+            local::Content::TooLarge(bytes) => Self::TooLarge { bytes },
+        }
+    }
 }

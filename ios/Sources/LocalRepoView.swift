@@ -1,0 +1,380 @@
+import SwiftUI
+
+/// An open clone, and what the screens about it share.
+@MainActor @Observable
+final class LocalModel {
+    let name: String
+    let repo: LocalRepo
+    let host: String
+    private(set) var overview: Overview
+    private(set) var changes: [LocalChange] = []
+    /// Goes up when files may have changed, so that lists of them reload.
+    private(set) var version = 0
+    /// Files not to commit.
+    var skipped: Set<String> = []
+    var problem: String?
+    var note: String?
+    /// The pull or push that's running.
+    private(set) var transfer: Transfer?
+    private(set) var busy = false
+
+    init(name: String, repo: LocalRepo, host: String, overview: Overview) {
+        self.name = name
+        self.repo = repo
+        self.host = host
+        self.overview = overview
+    }
+
+    func refresh() async {
+        let repo = repo
+        do {
+            (overview, changes) = try await offMain { (try repo.overview(), try repo.changes()) }
+            skipped.formIntersection(changes.map(\.path))
+            version += 1
+        } catch {
+            problem = error.reason
+        }
+    }
+
+    /// Runs one thing at a time, then shows how things are now. `nil` if it
+    /// failed, and then `problem` says why.
+    @discardableResult
+    func run<T: Sendable>(_ work: @escaping @Sendable (LocalRepo) throws -> T) async -> T? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        (problem, note) = (nil, nil)
+        let repo = repo
+        var result: T?
+        var failure: String?
+        do {
+            result = try await offMain { try work(repo) }
+        } catch {
+            failure = error.reason
+        }
+        await refresh()
+        if let failure { problem = failure }
+        return result
+    }
+
+    /// The same, for what uses the network.
+    func sync<T: Sendable>(_ work: @escaping @Sendable (LocalRepo, Transfer) throws -> T) async -> T? {
+        guard !busy else { return nil }
+        busy = true
+        let transfer = Transfer()
+        self.transfer = transfer
+        defer { (busy, self.transfer) = (false, nil) }
+        (problem, note) = (nil, nil)
+        let repo = repo
+        var result: T?
+        var failure: String?
+        do {
+            result = try await online { try work(repo, transfer) }
+        } catch {
+            failure = error.reason
+        }
+        await refresh()
+        if let failure { problem = failure }
+        return result
+    }
+}
+
+extension LocalModel: Hashable {
+    nonisolated static func == (a: LocalModel, b: LocalModel) -> Bool { a === b }
+    nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+}
+
+/// A screen inside a clone.
+enum LocalPlace: Hashable {
+    case folder(LocalModel, path: String)
+    case file(LocalModel, path: String)
+    case change(LocalModel, path: String)
+    case commit(LocalModel, sha: String)
+
+    @MainActor @ViewBuilder var screen: some View {
+        switch self {
+        case .folder(let model, let path): LocalFolderView(model: model, path: path)
+        case .file(let model, let path): EditorView(model: model, path: path)
+        case .change(let model, let path): ChangeView(model: model, path: path)
+        case .commit(let model, let sha):
+            let repo = model.repo
+            CommitView(sha: sha) { try repo.commitDetail(sha: sha) }
+        }
+    }
+}
+
+struct LocalRepoView: View {
+    let name: String
+    @Environment(AppModel.self) private var app
+    @State private var model: LocalModel?
+    @State private var problem: String?
+
+    var body: some View {
+        Group {
+            if let model {
+                LocalRepoContentView(model: model)
+            } else if let problem {
+                ContentUnavailableView("Couldn't open this", systemImage: "exclamationmark.triangle",
+                                       description: Text(problem))
+            } else {
+                ProgressView()
+            }
+        }
+        .navigationTitle(name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard model == nil else { return }
+            let (core, name) = (app.core, name)
+            do {
+                let (repo, host, overview) = try await offMain {
+                    let repo = try core.openClone(name: name)
+                    return (repo, try repo.host(), try repo.overview())
+                }
+                let opened = LocalModel(name: name, repo: repo, host: host, overview: overview)
+                await opened.refresh()
+                model = opened
+            } catch {
+                problem = error.reason
+            }
+        }
+    }
+}
+
+private struct LocalRepoContentView: View {
+    enum Tab { case changes, files, history }
+
+    @Bindable var model: LocalModel
+    @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var phase
+    @State private var tab = Tab.changes
+    @State private var branching = false
+    @State private var diverged: String?
+    @State private var needsAuthor = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Button { branching = true } label: {
+                        Label(model.overview.branch ?? "No branch", systemImage: "arrow.triangle.branch")
+                            .lineLimit(1)
+                    }
+                    .accessibilityLabel("Branch: \(model.overview.branch ?? "none")")
+                    Spacer()
+                    Button { pull(merging: false) } label: {
+                        Label(label("Pull", model.overview.behind), systemImage: "arrow.down")
+                    }
+                    Button(action: push) {
+                        Label(label("Push", model.overview.ahead), systemImage: "arrow.up")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.busy)
+                messages
+                Picker("Show", selection: $tab) {
+                    Text("Changes").tag(Tab.changes)
+                    Text("Files").tag(Tab.files)
+                    Text("History").tag(Tab.history)
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding([.horizontal, .bottom])
+            switch tab {
+            case .changes: ChangesView(model: model)
+            case .files: LocalFolderView(model: model, path: "")
+            case .history: HistoryView(model: model)
+            }
+        }
+        .sheet(isPresented: $branching) { LocalBranchesView(model: model) }
+        .sheet(isPresented: $needsAuthor) { AuthorView(model: model) }
+        .alert(
+            "Combine both sides?",
+            isPresented: .init(get: { diverged != nil }, set: { if !$0 { diverged = nil } }),
+            presenting: diverged
+        ) { _ in
+            Button("Merge") { pull(merging: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text($0)
+        }
+        // Files may have been changed in another app.
+        .onChange(of: phase) { _, now in
+            if now == .active, !model.busy { Task { await model.refresh() } }
+        }
+        .onAppear { Task { if !model.busy { await model.refresh() } } }
+    }
+
+    @ViewBuilder private var messages: some View {
+        if let transfer = model.transfer {
+            HStack {
+                TransferProgressView(transfer: transfer)
+                Button("Stop") { transfer.cancel() }
+            }
+        } else if model.overview.unfinished {
+            Label("Another program started a merge or rebase here. Finish it there first.",
+                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        }
+        if let problem = model.problem {
+            Label(problem, systemImage: "exclamationmark.triangle")
+                .font(.callout).foregroundStyle(.red)
+        } else if let note = model.note {
+            Label(note, systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.green)
+        }
+    }
+
+    private func label(_ word: String, _ n: UInt64) -> String { n == 0 ? word : "\(word) \(n)" }
+
+    private func pull(merging: Bool) {
+        let author = app.author(for: model.host)
+        if merging && author == nil {
+            needsAuthor = true
+            return
+        }
+        Task {
+            let result = await model.sync { repo, transfer in
+                try repo.pull(transfer: transfer, merger: merging ? author : nil)
+            }
+            switch result {
+            case .upToDate: model.note = "Nothing new on the server"
+            case .updated(let n): model.note = "\(count(n, "commit")) came in"
+            case .merged(let n): model.note = "Merged \(count(n, "commit")). Push to share the result."
+            case .diverged(let ahead, let behind):
+                diverged = "You have \(count(ahead, "commit")) the server doesn't, and it has \(count(behind, "commit")) you don't. This makes a merge commit."
+            case nil: break
+            }
+        }
+    }
+
+    private func push() {
+        Task {
+            if await model.sync({ repo, transfer in try repo.push(transfer: transfer) }) != nil {
+                model.note = "Everything here is on the server"
+            }
+        }
+    }
+}
+
+private struct HistoryView: View {
+    let model: LocalModel
+
+    var body: some View {
+        let repo = model.repo
+        Fetch(id: model.version, keepsOld: true, load: { _ in try repo.log() }) { commits in
+            List(commits, id: \.commit.sha) { item in
+                NavigationLink(value: LocalPlace.commit(model, sha: item.commit.sha)) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.commit.summary).lineLimit(2)
+                        HStack {
+                            Text("\(item.commit.author) · \(item.commit.date) · \(item.commit.sha.prefix(7))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if item.unpushed { Badge(text: "Not pushed", color: .orange) }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .overlay {
+                if commits.isEmpty { ContentUnavailableView("No commits yet", systemImage: "clock") }
+            }
+        }
+    }
+}
+
+private struct LocalBranchesView: View {
+    let model: LocalModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var naming = false
+    @State private var newName = ""
+    @State private var unmerged: (name: String, reason: String)?
+
+    var body: some View {
+        let repo = model.repo
+        NavigationStack {
+            Fetch(id: model.version, keepsOld: true, load: { _ in try repo.branches() }) { branches in
+                List {
+                    if let problem = model.problem {
+                        Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    }
+                    Section("On this phone") {
+                        ForEach(branches.local, id: \.self) { name in
+                            row(name, current: name == branches.current)
+                                .swipeActions {
+                                    if name != branches.current {
+                                        Button("Delete") { delete(name, anyway: false) }.tint(.red)
+                                    }
+                                }
+                        }
+                    }
+                    if !branches.remote.isEmpty {
+                        Section("Only on the server") {
+                            ForEach(branches.remote, id: \.self) { row($0, current: false) }
+                        }
+                    }
+                }
+            }
+            .disabled(model.busy)
+            .navigationTitle("Branches")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("New branch", systemImage: "plus") { naming = true }
+                }
+            }
+            .alert("New branch", isPresented: $naming) {
+                TextField("Name", text: $newName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Cancel", role: .cancel) {}
+                Button("Create") {
+                    let name = newName
+                    newName = ""
+                    go { try $0.createBranch(name: name) }
+                }
+            } message: {
+                Text("It starts from \(model.overview.branch ?? "here"). Your uncommitted changes come along.")
+            }
+            .alert(
+                "Delete \(unmerged?.name ?? "")?",
+                isPresented: .init(get: { unmerged != nil }, set: { if !$0 { unmerged = nil } }),
+                presenting: unmerged
+            ) { item in
+                Button("Delete anyway", role: .destructive) { delete(item.name, anyway: true) }
+            } message: {
+                Text($0.reason)
+            }
+        }
+    }
+
+    private func row(_ name: String, current: Bool) -> some View {
+        Button {
+            if current { dismiss() } else { go { try $0.switchBranch(name: name) } }
+        } label: {
+            HStack {
+                Text(name).foregroundStyle(Color.primary)
+                Spacer()
+                if current { Image(systemName: "checkmark") }
+            }
+        }
+    }
+
+    /// Closes this if it worked.
+    private func go(_ work: @escaping @Sendable (LocalRepo) throws -> Void) {
+        Task { if await model.run(work) != nil { dismiss() } }
+    }
+
+    private func delete(_ name: String, anyway: Bool) {
+        Task {
+            let reason: String?? = await model.run { repo -> String? in
+                do {
+                    try repo.deleteBranch(name: name, anyway: anyway)
+                    return nil
+                } catch AppError.Unmerged(let reason) {
+                    return reason
+                }
+            }
+            if case .some(.some(let reason)) = reason { unmerged = (name, reason) }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "mergewell-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Lets UI tests use a plain-HTTP server on this machine. Never ship it.
+test-api = []
+
+[dependencies]
+base64 = "0.23.1"
+# Exact versions, both of them: libgit2 2.0 is new, so moving off it has to be
+# a decision. No https or ssh features: http.rs does the network part.
+git2 = { version = "=0.22.0", default-features = false, features = ["vendored-libgit2"] }
+libgit2-sys = { version = "=0.19.0", default-features = false, features = ["vendored"] }
+mergewell-model = { version = "0.2.0", path = "../mergewell-model" }
+thiserror = "2.0.21"
+ureq = "3.5.2"
+
+[dev-dependencies]
+tempfile = "3"

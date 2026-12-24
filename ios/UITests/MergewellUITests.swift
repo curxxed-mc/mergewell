@@ -125,6 +125,107 @@ final class MergewellUITests: XCTestCase {
         snap("14-merged")
     }
 
+    /// Clone, edit, commit, push, pull what a teammate pushed, merge, branch.
+    /// Signed in by the test before it.
+    func test2WorkOnAClone() throws {
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        snap("20-no-clones")
+        app.tabBars.buttons["Repositories"].tap()
+        tap(text(containing: "sample/orchard"))
+        tap(app.buttons["Clone"])
+
+        // It opens by itself.
+        wait(app.staticTexts["No changes"], 60)
+        snap("21-cloned")
+        tap(app.buttons["Files"])
+        tap(app.staticTexts["README.md"])
+        edit(adding: "Water \"twice\" -- a day.\n")
+        snap("22-editor")
+        app.buttons["Save"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        wait(app.staticTexts["Changed"])
+        tap(app.buttons["Changes"])
+        tap(app.staticTexts["README.md"])
+        // Straight quotes and dashes stay as typed.
+        wait(app.descendants(matching: .any)["Added: Water \"twice\" -- a day."].firstMatch)
+        snap("23-change")
+        app.navigationBars.buttons.firstMatch.tap()
+
+        commit("Water twice a day", screenshot: "24-commit")
+        snap("25-committed")
+        tap(app.buttons["History"])
+        wait(app.staticTexts["Not pushed"])
+        snap("26-history")
+
+        // Somebody else pushes first, so this has to be combined.
+        teammatePushes()
+        tap(app.buttons["Push 1"])
+        wait(text(containing: "Pull first"))
+        tap(app.buttons["Pull"])
+        wait(app.alerts["Combine both sides?"], 60)
+        snap("27-diverged")
+        app.alerts.buttons["Merge"].tap()
+        wait(text(containing: "Merged 1 commit"), 60)
+        tap(app.buttons["Files"])
+        wait(app.staticTexts["LADDERS.md"])
+        tap(app.buttons["Push 2"])
+        wait(text(containing: "Everything here is on the server"), 60)
+        snap("28-pushed")
+
+        tap(app.buttons["Branch: main"])
+        tap(app.buttons["New branch"])
+        let name = app.alerts.textFields.firstMatch
+        wait(name)
+        name.typeText("watering")
+        app.alerts.buttons["Create"].tap()
+        wait(app.buttons["Branch: watering"])
+        tap(app.buttons["Push"])
+        wait(text(containing: "Everything here is on the server"), 60)
+        tap(app.buttons["Branch: watering"])
+        wait(app.staticTexts["main"])
+        snap("29-branches")
+        app.staticTexts["main"].tap()
+        wait(app.buttons["Branch: main"])
+
+        // Still there after a restart.
+        app.terminate()
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        wait(app.staticTexts["orchard"])
+        snap("30-clones")
+    }
+
+    private func edit(adding line: String) {
+        let editor = app.textViews["editor"]
+        wait(editor)
+        // At the end: a tap below the text puts the cursor there.
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        editor.typeText(line)
+    }
+
+    private func commit(_ summary: String, screenshot: String) {
+        tap(app.buttons["Commit 1 file"])
+        let field = app.textFields["summary"]
+        tap(field)
+        field.typeText(summary)
+        // The account's noreply address is filled in.
+        let email = NSPredicate(format: "value == '7+ines@users.noreply.github.com'")
+        wait(app.textFields.matching(email).firstMatch)
+        snap(screenshot)
+        app.navigationBars.buttons["Commit"].tap()
+        wait(text(containing: "Committed."))
+    }
+
+    private func teammatePushes() {
+        let done = expectation(description: "pushed")
+        URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:8099/test/teammate")!) { _, answer, _ in
+            XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 30)
+    }
+
     private func write(_ comment: String) {
         let box = app.textViews["comment"]
         tap(box)
@@ -133,7 +234,7 @@ final class MergewellUITests: XCTestCase {
     }
 
     /// The real network: names, TLS and a real server's answers.
-    func test2BrowseCodebergSignedOut() {
+    func test3BrowseCodebergSignedOut() {
         app.launch()
         tap(app.buttons["Open by address"].firstMatch)
         let address = app.textFields["address"]
@@ -149,7 +250,7 @@ final class MergewellUITests: XCTestCase {
         snap("16-codeberg-commit")
     }
 
-    func test3BrowserSignInShowsACode() {
+    func test4BrowserSignInShowsACode() {
         app.launch()
         app.tabBars.buttons["Accounts"].tap()
         tap(app.buttons["Add an account"])

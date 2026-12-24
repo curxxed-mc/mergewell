@@ -13,13 +13,17 @@ crate-type = ["lib", "staticlib"]
 # The generator for the Swift side; not part of the app.
 bindgen = ["uniffi/cli"]
 # See mergewell-forge's feature of the same name.
-test-api = ["mergewell-forge/test-api"]
+test-api = ["mergewell-forge/test-api", "mergewell-git/test-api"]
 
 [dependencies]
 mergewell-forge = { version = "0.2.0", path = "../mergewell-forge" }
+mergewell-git = { version = "0.2.0", path = "../mergewell-git" }
 mergewell-model = { version = "0.2.0", path = "../mergewell-model" }
 thiserror = "2.0.21"
 uniffi = "0.33.0"
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "uniffi-bindgen"

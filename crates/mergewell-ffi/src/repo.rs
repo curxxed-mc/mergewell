@@ -25,6 +25,10 @@ impl Repo {
         }
     }
 
+    pub(crate) fn clone_url(&self) -> String {
+        forge::accounts::clone_url(&self.repo)
+    }
+
     fn client(&self) -> Result<ForgeClient, AppError> {
         self.accounts.client(&self.repo)
     }

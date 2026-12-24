@@ -7,9 +7,11 @@ use mergewell_forge as forge;
 use mergewell_forge::accounts::{self, SignInMethod};
 use mergewell_forge::oauth::{self, DeviceCode, OAuthToken, Poll};
 use mergewell_forge::{AccountStore, ForgeClient, RepoRef};
+use mergewell_git as git;
 
+use crate::local::{Clones, LocalRepo, Transfer};
 use crate::repo::Repo;
-use crate::types::{Account, AccountRepos, AppError, ForgeKind, SignInStatus};
+use crate::types::{Account, AccountRepos, AppError, CloneInfo, ForgeKind, SignInStatus};
 
 /// The signed-in accounts, shared by everything that makes requests.
 pub(crate) struct Accounts {
@@ -25,7 +27,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Accounts {
-    fn token(&self, account: &forge::Account) -> Result<String, AppError> {
+    pub(crate) fn token(&self, account: &forge::Account) -> Result<String, AppError> {
         let _one_at_a_time = lock(&self.renewing);
         Ok(account.token()?)
     }
@@ -35,6 +37,27 @@ impl Accounts {
         let account = lock(&self.store).for_host(&r.host).cloned();
         let token = account.map(|a| self.token(&a)).transpose()?;
         Ok(ForgeClient::new(r.kind, &r.host, token))
+    }
+
+    /// What to sign in to a clone's server with, if there's an account there.
+    /// The host is only ever the one the address names.
+    pub(crate) fn credential(&self, url: &str) -> Result<Option<git::Credential>, AppError> {
+        let Some(host) = git::host_of(url) else {
+            return Ok(None);
+        };
+        let Some(account) = self.account_for(host) else {
+            return Ok(None);
+        };
+        Ok(Some(git::Credential {
+            host: host.to_string(),
+            username: account.git_username(),
+            token: self.token(&account)?,
+        }))
+    }
+
+    pub(crate) fn account_for(&self, clone_host: &str) -> Option<forge::Account> {
+        let host = accounts::clone_host(clone_host);
+        lock(&self.store).for_host(&host).cloned()
     }
 
     fn add(&self, account: forge::Account, secret: &str) -> Result<Account, AppError> {
@@ -47,15 +70,18 @@ impl Accounts {
 #[derive(uniffi::Object)]
 pub struct Mergewell {
     accounts: Arc<Accounts>,
+    clones: Clones,
 }
 
 #[uniffi::export]
 impl Mergewell {
-    /// `data_dir` is where the list of accounts goes (no tokens).
+    /// `data_dir` is where the list of accounts goes (no tokens), and
+    /// `clones_dir` is where repositories are cloned to.
     #[uniffi::constructor]
-    pub fn new(data_dir: String) -> Self {
+    pub fn new(data_dir: String, clones_dir: String) -> Self {
         let path = PathBuf::from(data_dir).join("accounts.json");
         Self {
+            clones: Clones::new(clones_dir.into()),
             accounts: Arc::new(Accounts {
                 store: Mutex::new(AccountStore::load(path)),
                 renewing: Mutex::new(()),
@@ -154,6 +180,46 @@ impl Mergewell {
         Ok(Arc::new(Repo::new(self.accounts.clone(), found)))
     }
 
+    /// The repositories cloned to this device, by name.
+    pub fn clones(&self) -> Vec<CloneInfo> {
+        self.clones.list()
+    }
+
+    /// The clone of `repo` on this device, if there is one.
+    pub fn clone_of(&self, repo: Arc<Repo>) -> Option<String> {
+        self.clones.find(&repo.clone_url())
+    }
+
+    /// Clones `repo` and returns the new clone's name.
+    pub fn clone_repo(&self, repo: Arc<Repo>, transfer: Arc<Transfer>) -> Result<String, AppError> {
+        let url = repo.clone_url();
+        let dir = self.clones.free_dir(&repo.full_name());
+        git::clone(
+            &url,
+            &dir,
+            self.accounts.credential(&url)?,
+            transfer.inner(),
+        )?;
+        Ok(dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    pub fn open_clone(&self, name: String) -> Result<Arc<LocalRepo>, AppError> {
+        let dir = self.clones.dir(&name)?;
+        let repo = LocalRepo::open(&dir, self.accounts.clone())?;
+        Ok(Arc::new(repo))
+    }
+
+    /// Deletes a clone and everything in it.
+    pub fn delete_clone(&self, name: String) -> Result<(), AppError> {
+        let dir = self.clones.dir(&name)?;
+        std::fs::remove_dir_all(dir)
+            .map_err(|e| AppError::failed(format!("Couldn't delete {name}: {e}")))
+    }
+
     /// Saves, reads back and deletes a made-up token, to find out whether
     /// the Keychain works here. `None` if it does.
     pub fn storage_problem(&self) -> Option<String> {
@@ -246,7 +312,7 @@ mod tests {
     use super::*;
 
     fn app() -> Mergewell {
-        Mergewell::new("/nonexistent".into())
+        Mergewell::new("/nonexistent".into(), "/nonexistent/clones".into())
     }
 
     #[test]

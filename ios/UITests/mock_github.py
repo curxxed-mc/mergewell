@@ -4,16 +4,24 @@
     mock_github.py serve LOG    answer on 127.0.0.1:8099, noting writes in LOG
     mock_github.py check LOG    fail unless the UI tests' writes arrived
 
+It also serves a small Git repository to clone and push to, kept in LOG.git.
+GET /test/teammate makes a commit there, as if somebody else pushed.
+
 Everything in it is made up. State lives in memory, so a merged pull request
 leaves the list like it would on GitHub.
 """
 
+import base64
 import json
+import os
+import shutil
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 TOKEN = "Bearer ui-test-token"
+GIT_LOGIN = "Basic " + base64.b64encode(b"ines:ui-test-token").decode()
 HEAD = "c0ffee0123456789c0ffee0123456789c0ffee01"
 REPO = "/repos/sample/orchard"
 
@@ -71,6 +79,34 @@ REPO_JSON = {
     "clone_url": "https://github.com/sample/orchard.git",
     "pushed_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-20T10:00:00Z",
 }
+
+
+def git(repo, *args, **more):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Tomas", "GIT_AUTHOR_EMAIL": "tomas@example.com",
+           "GIT_COMMITTER_NAME": "Tomas", "GIT_COMMITTER_EMAIL": "tomas@example.com"}
+    return subprocess.run(["git", "-C", repo, *args], env=env, check=True,
+                          capture_output=True, text=True, **more).stdout.strip()
+
+
+def commit_file(repo, path, text, message):
+    """Adds a file at the top of the bare repository's main branch."""
+    blob = git(repo, "hash-object", "-w", "--stdin", input=text)
+    try:
+        parent = git(repo, "rev-parse", "--verify", "-q", "refs/heads/main")
+    except subprocess.CalledProcessError:
+        parent = None
+    tree = [l for l in (git(repo, "ls-tree", parent).splitlines() if parent else [])
+            if l.split("\t")[1] != path]
+    tree = git(repo, "mktree", input="\n".join(tree + [f"100644 blob {blob}\t{path}"]) + "\n")
+    new = git(repo, "commit-tree", tree, "-m", message, *(["-p", parent] if parent else []))
+    git(repo, "update-ref", "refs/heads/main", new)
+
+
+def make_repo(repo):
+    shutil.rmtree(repo, ignore_errors=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", repo], check=True)
+    commit_file(repo, "README.md", "# Orchard\n", "First tree")
+    commit_file(repo, "main.rs", MAIN_RS, "Read the orchard from a file")
 
 
 def user(login):
@@ -134,6 +170,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def git_backend(self, body=b""):
+        """Hands a clone, fetch or push to the real Git."""
+        if self.headers.get("Authorization") != GIT_LOGIN:
+            return self.reply({}, 401)
+        url = urlparse(self.path)
+        repo = os.path.abspath(self.log_path + ".git")
+        inside = url.path.removeprefix("/git/sample/orchard.git")
+        out = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env={
+            **os.environ, "GIT_PROJECT_ROOT": repo, "GIT_HTTP_EXPORT_ALL": "1",
+            "REMOTE_USER": "ines", "PATH_INFO": inside, "QUERY_STRING": url.query,
+            "REQUEST_METHOD": self.command, "CONTENT_LENGTH": str(len(body)),
+            "CONTENT_TYPE": self.headers.get("Content-Type", "")}).stdout
+        head, _, body = out.partition(b"\r\n\r\n")
+        self.send_response(200)
+        for line in head.decode().splitlines():
+            self.send_header(*line.split(": ", 1))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def signed_in(self):
         if self.headers.get("Authorization") == TOKEN:
             return True
@@ -144,11 +200,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/":
             return self.reply({})
+        if path.startswith("/git/sample/orchard.git/"):
+            return self.git_backend()
+        if path == "/test/teammate":
+            commit_file(self.log_path + ".git", "LADDERS.md", "Two so far.\n", "Count the ladders")
+            return self.reply({})
         if not self.signed_in():
             return
         s = State
         lists = {
-            "/user": user("ines"),
+            "/user": {**user("ines"), "id": 7, "name": "Ines"},
             "/user/repos": [REPO_JSON, {**REPO_JSON, "full_name": "sample/cider",
                                         "description": "Pressing and bottling", "private": False,
                                         "html_url": "https://github.com/sample/cider"}],
@@ -197,6 +258,8 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.readline()
         else:
             raw = self.rfile.read(length)
+        if self.path.startswith("/git/sample/orchard.git/"):
+            return self.git_backend(raw)
         body = json.loads(raw) if raw else None
         if not self.signed_in():
             return
@@ -251,6 +314,14 @@ def check(path):
         else:
             sys.exit(f"missing: {method} {where} {fields}")
     print("Every write arrived.")
+    log = git(path + ".git", "log", "--format=%s|%an|%ae", "refs/heads/main")
+    print(log)
+    if "Water twice a day|Ines|7+ines@users.noreply.github.com" not in log.splitlines():
+        sys.exit("missing: the pushed commit")
+    if "Count the ladders|Tomas|tomas@example.com" not in log.splitlines():
+        sys.exit("missing: the teammate's commit")
+    print(git(path + ".git", "show", "refs/heads/main:README.md"))
+    git(path + ".git", "rev-parse", "--verify", "refs/heads/watering")
 
 
 if __name__ == "__main__":
@@ -259,4 +330,5 @@ if __name__ == "__main__":
         check(log)
     else:
         Handler.log_path = log
+        make_repo(log + ".git")
         ThreadingHTTPServer(("127.0.0.1", 8099), Handler).serve_forever()

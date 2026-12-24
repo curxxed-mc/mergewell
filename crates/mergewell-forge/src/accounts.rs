@@ -10,13 +10,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mergewell_model::Person;
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::oauth::OAuthToken;
 use crate::secrets;
 pub use crate::secrets::{TokenStorage, token_storage};
-use crate::{ForgeError, ForgeKind};
+use crate::{ForgeError, ForgeKind, RepoRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -279,6 +280,54 @@ fn username_from_user_json(body: &str) -> Option<String> {
     user.login
         .or(user.username)
         .filter(|name| !name.trim().is_empty())
+}
+
+/// The name and email to put on commits: the ones the forge itself would use
+/// for this account, with its noreply address so the real one stays private.
+/// Blocking; call off the UI thread.
+pub fn commit_author(account: &Account, token: &str) -> Result<Person, ForgeError> {
+    #[derive(Deserialize)]
+    struct User {
+        id: u64,
+        name: Option<String>,
+        full_name: Option<String>,
+    }
+    let auth = auth_header(account.kind, token);
+    let http = crate::http::Http::new(&account.host, Some(auth));
+    let user: User = http.get_json(&format!("{}/user", api_base(account.kind, &account.host)))?;
+    let (id, login, host) = (user.id, &account.username, &account.host);
+    Ok(Person {
+        name: user
+            .name
+            .or(user.full_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| login.clone()),
+        email: match account.kind {
+            ForgeKind::GitHub => format!("{id}+{login}@users.noreply.github.com"),
+            ForgeKind::GitLab => format!("{id}-{login}@users.noreply.{host}"),
+            ForgeKind::Forgejo => format!("{login}@noreply.{host}"),
+        },
+    })
+}
+
+/// The address to clone a repository from.
+pub fn clone_url(repo: &RepoRef) -> String {
+    #[cfg(feature = "test-api")]
+    if repo.host == "github.com"
+        && let Some(base) = test_api()
+    {
+        return format!("{base}/git/{}.git", repo.full_name());
+    }
+    format!("{}.git", repo.web_url())
+}
+
+/// The forge that a clone address with this host belongs to.
+pub fn clone_host(host: &str) -> String {
+    #[cfg(feature = "test-api")]
+    if test_api().is_some_and(|base| base.ends_with(&format!("//{host}"))) {
+        return "github.com".into();
+    }
+    host.to_ascii_lowercase()
 }
 
 /// `https://Git.Example.org/` → `git.example.org`.

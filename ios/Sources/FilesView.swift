@@ -92,6 +92,12 @@ struct CodeText: UIViewRepresentable {
     let text: String
 
     func makeUIView(context: Context) -> UITextView {
+        let view = Self.makeView()
+        view.accessibilityIdentifier = "code"
+        return view
+    }
+
+    static func makeView() -> UITextView {
         let view = UITextView()
         view.isEditable = false
         view.backgroundColor = .systemBackground
@@ -100,7 +106,6 @@ struct CodeText: UIViewRepresentable {
             .scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
         view.adjustsFontForContentSizeCategory = true
         view.textContainerInset = .init(top: 12, left: 8, bottom: 40, right: 8)
-        view.accessibilityIdentifier = "code"
         return view
     }
 

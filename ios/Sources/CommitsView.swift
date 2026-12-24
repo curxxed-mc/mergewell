@@ -22,11 +22,11 @@ struct CommitsView: View {
 }
 
 struct CommitView: View {
-    let repo: Repo
     let sha: String
+    let load: @Sendable () throws -> Commit
 
     var body: some View {
-        Fetch(id: sha, load: { _ in try repo.commit(sha: sha) }) { commit in
+        Fetch(id: sha, load: { [load] _ in try load() }) { commit in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
                     header(commit).padding()

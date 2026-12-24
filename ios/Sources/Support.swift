@@ -16,7 +16,8 @@ extension Error {
         switch self as? AppError {
         case .Keychain(let reason):
             "Couldn't use this app's Keychain, where sign-ins are kept. \(reason)"
-        case .Changed(let reason), .ChecksNotPassed(let reason), .Failed(let reason): reason
+        case .Changed(let reason), .ChecksNotPassed(let reason), .Unmerged(let reason),
+            .Failed(let reason): reason
         case nil: localizedDescription
         }
     }
@@ -43,6 +44,9 @@ func markdown(_ text: String) -> AttributedString {
 /// changes; an answer for an older `id` is dropped.
 struct Fetch<ID: Hashable, Value: Sendable, Content: View>: View {
     let id: ID
+    /// For when an `id` is only a newer version of the same thing: shows the
+    /// last answer until the next one is there.
+    var keepsOld = false
     /// Told whether the user asked to reload.
     let load: @Sendable (Bool) throws -> Value
     @ViewBuilder let content: (Value) -> Content
@@ -52,7 +56,7 @@ struct Fetch<ID: Hashable, Value: Sendable, Content: View>: View {
 
     var body: some View {
         Group {
-            if let loaded, loaded.id == id {
+            if let loaded, loaded.id == id || (keepsOld && failed?.id != id) {
                 content(loaded.value)
             } else if let failed, failed.id == id {
                 ContentUnavailableView {

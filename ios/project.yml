@@ -32,7 +32,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/build/generated"
-        OTHER_LDFLAGS: ["-lmergewell_ffi", "-framework", "Security"]
+        OTHER_LDFLAGS: ["-lmergewell_ffi", "-framework", "Security", "-lz", "-liconv"]
         "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/build/iphoneos"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/build/iphonesimulator"
     info:
@@ -42,6 +42,9 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
+        # Shows the clones in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
