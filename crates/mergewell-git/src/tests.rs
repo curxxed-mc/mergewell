@@ -996,6 +996,116 @@ fn what_was_discarded_can_come_back() {
     assert_eq!(text(&repo, "first.txt"), "x\n");
 }
 
+#[test]
+fn amends_the_last_commit() {
+    let world = World::new();
+    let repo = world.clone();
+    let amend = |paths: &[&str], parts: &[Part], message: &str| {
+        let paths: Vec<_> = paths.iter().map(|p| p.to_string()).collect();
+        repo.amend(&paths, parts, message, "Why\n", &ines())
+    };
+    // The last one is Tomas's, from the server.
+    assert_eq!(repo.overview().unwrap().amendable, None);
+    let e = amend(&[], &[], "x").unwrap_err().to_string();
+    assert!(e.contains("already on the server"), "{e}");
+    assert!(repo.undo_commit().is_err());
+
+    write(&repo, "a.txt", "1\n2\n3\n4\n");
+    git(
+        repo.dir(),
+        &["commit", "-qam", "Fuor", "--date=2020-01-02T03:04:05+0100"],
+    );
+    let first = git(repo.dir(), &["rev-parse", "HEAD"]);
+    write(&repo, "a.txt", "1\n2\n3\n4\n5\n6\n");
+    write(&repo, "new.txt", "new\n");
+    write(&repo, "other.txt", "left out\n");
+    let part = part(&repo, "a.txt", &["+5"]);
+    amend(&["new.txt"], &[part], " Four ").unwrap();
+    assert_eq!(
+        git(repo.dir(), &["log", "-1", "--format=%B|%an|%aI|%cn|%P"]),
+        format!(
+            "Four\n\nWhy\n|Tomas|2020-01-02T03:04:05+01:00|Ines|{}",
+            git(repo.dir(), &["rev-parse", "origin/main"])
+        )
+    );
+    assert_ne!(git(repo.dir(), &["rev-parse", "HEAD"]), first);
+    assert_eq!(committed(&repo, "a.txt"), "1\n2\n3\n4\n5\n");
+    assert_eq!(committed(&repo, "new.txt"), "new\n");
+    let left = [
+        ("a.txt".into(), DiffStatus::Modified),
+        ("other.txt".into(), DiffStatus::Added),
+    ];
+    assert_eq!(changed(&repo), left);
+    let overview = repo.overview().unwrap();
+    let said = overview.amendable.unwrap();
+    assert_eq!((&*said.summary, &*said.description), ("Four", "Why"));
+    assert_eq!(overview.ahead, 1);
+
+    // Only the message, and never down to nothing.
+    amend(&[], &[], "Quatre").unwrap();
+    assert_eq!(changed(&repo), left);
+    write(&repo, "a.txt", "1\n2\n3\n");
+    std::fs::remove_file(repo.dir().join("new.txt")).unwrap();
+    let e = amend(&["a.txt", "new.txt"], &[], "x").unwrap_err();
+    assert!(e.to_string().contains("Undo it"), "{e}");
+    assert_eq!(repo.log(1).unwrap()[0].summary, "Quatre");
+
+    world.push(&repo).unwrap();
+    assert!(amend(&[], &[], "x").is_err());
+    git(repo.dir(), &["fsck", "--strict"]);
+}
+
+#[test]
+fn undoes_the_last_commit() {
+    let world = World::new();
+    let repo = world.clone();
+    write(&repo, "a.txt", "mine\n");
+    write(&repo, "new.txt", "new\n");
+    std::fs::remove_file(repo.dir().join("src/main.rs")).unwrap();
+    let before = changed(&repo);
+    let paths: Vec<_> = before.iter().map(|(path, _)| path.clone()).collect();
+    repo.commit(&paths, &[], "Mine", "Because", &ines())
+        .unwrap();
+    write(&repo, "a.txt", "mine\nand more\n");
+    assert!(repo.overview().unwrap().undoable);
+    let said = repo.undo_commit().unwrap();
+    assert_eq!((&*said.summary, &*said.description), ("Mine", "Because"));
+    assert_eq!(changed(&repo), before);
+    assert_eq!(text(&repo, "a.txt"), "mine\nand more\n");
+    assert!(!repo.overview().unwrap().undoable);
+
+    // Everything still works on what came back: leaving some of it out,
+    // stashing and discarding.
+    commit_part(&repo, "a.txt", &["-1", "+mine"]);
+    assert_eq!(committed(&repo, "a.txt"), "2\n3\nmine\n");
+    assert_eq!(changed(&repo), before);
+    repo.undo_commit().unwrap();
+    repo.stash().unwrap();
+    assert_eq!(changed(&repo), []);
+    let id = repo.stashes().unwrap().remove(0).id;
+    repo.restore_stash(&id).unwrap();
+    assert_eq!(changed(&repo), before);
+    for path in &paths {
+        repo.discard(path).unwrap();
+    }
+    assert_eq!(changed(&repo), []);
+
+    // Not a merge, and not the very first commit.
+    write(&repo, "mine.txt", "x");
+    commit(&repo, &["mine.txt"], "Mine");
+    world.theirs(&[("b.txt", "x")], "Theirs");
+    world.merge(&repo).unwrap();
+    assert!(!repo.overview().unwrap().undoable);
+    assert!(repo.undo_commit().is_err());
+    let repo = world.try_clone("empty", "fresh").unwrap();
+    assert!(repo.undo_commit().is_err());
+    write(&repo, "a.txt", "x");
+    commit(&repo, &["a.txt"], "First");
+    assert!(repo.undo_commit().is_err());
+    repo.amend(&[], &[], "Very first", "", &ines()).unwrap();
+    assert_eq!(repo.log(9).unwrap()[0].summary, "Very first");
+}
+
 /// Git itself, which the desktop app uses, can restore these stashes.
 #[test]
 fn git_can_use_the_stashes() {

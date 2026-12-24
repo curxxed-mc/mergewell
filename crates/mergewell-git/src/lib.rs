@@ -13,7 +13,7 @@ mod sync;
 
 pub use files::{Content, Entry, EntryKind};
 pub use http::{Credential, Progress, Transfer, host_of};
-pub use local::{AtRisk, Branches, Change, CommitInfo, LocalRepo, Overview};
+pub use local::{AtRisk, Branches, Change, CommitInfo, LocalRepo, Message, Overview};
 pub use mergewell_model::Person;
 pub use part::Part;
 pub use stash::Stash;

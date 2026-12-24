@@ -14,6 +14,8 @@ final class LocalModel {
     var skipped: Set<String> = []
     /// Files to commit only some lines of.
     var parts: [String: Part] = [:]
+    /// The message of a commit that was undone, for the next one.
+    var draft: CommitMessage?
     var problem: String?
     var note: String?
     /// The pull or push that's running.
@@ -264,26 +266,52 @@ private struct LocalRepoContentView: View {
 
 private struct HistoryView: View {
     let model: LocalModel
+    @State private var editing = false
 
     var body: some View {
         let repo = model.repo
         Fetch(id: model.version, keepsOld: true, load: { _ in try repo.log() }) { commits in
-            List(commits, id: \.commit.sha) { item in
-                NavigationLink(value: LocalPlace.commit(model, sha: item.commit.sha)) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.commit.summary).lineLimit(2)
-                        HStack {
-                            Text("\(item.commit.author) · \(item.commit.date) · \(item.commit.sha.prefix(7))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if item.unpushed { Badge(text: "Not pushed", color: .orange) }
+            List {
+                if model.overview.amendable != nil, !model.overview.unfinished {
+                    HStack {
+                        Button("Edit last message", systemImage: "pencil") { editing = true }
+                        if model.overview.undoable {
+                            Spacer()
+                            Button("Undo last commit", systemImage: "arrow.uturn.backward", action: undo)
                         }
                     }
+                    .font(.callout)
+                    .buttonStyle(.borderless)
+                    .disabled(model.busy)
                 }
+                ForEach(commits, id: \.commit.sha, content: row)
             }
             .listStyle(.plain)
             .overlay {
                 if commits.isEmpty { ContentUnavailableView("No commits yet", systemImage: "clock") }
+            }
+        }
+        .sheet(isPresented: $editing) { CommitFormView(model: model, onlyMessage: true) }
+    }
+
+    private func undo() {
+        Task {
+            guard let message = await model.run({ try $0.undoCommit() }) else { return }
+            model.draft = message
+            model.note = "Undone. Its changes are under Changes again."
+        }
+    }
+
+    private func row(_ item: LocalCommit) -> some View {
+        NavigationLink(value: LocalPlace.commit(model, sha: item.commit.sha)) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.commit.summary).lineLimit(2)
+                HStack {
+                    Text("\(item.commit.author) · \(item.commit.date) · \(item.commit.sha.prefix(7))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if item.unpushed { Badge(text: "Not pushed", color: .orange) }
+                }
             }
         }
     }

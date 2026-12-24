@@ -268,18 +268,31 @@ extension Stash {
     }
 }
 
-private struct CommitFormView: View {
+/// Makes a commit, or changes the last one.
+struct CommitFormView: View {
     let model: LocalModel
+    /// Only change what the last commit says, leaving the changes alone.
+    var onlyMessage = false
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var summary = ""
     @State private var description = ""
     @State private var author = Person(name: "", email: "")
     @State private var problem: String?
+    @State private var amending = false
+    /// What was typed before switching to the last commit's message.
+    @State private var typed = CommitMessage(summary: "", description: "")
 
     var body: some View {
         NavigationStack {
             Form {
+                if !onlyMessage, model.overview.amendable != nil {
+                    Section {
+                        Toggle("Add to the last commit", isOn: $amending)
+                    } footer: {
+                        Text("Changes the last commit instead of making a new one. It isn't on the server yet.")
+                    }
+                }
                 Section {
                     TextField("Summary", text: $summary).accessibilityIdentifier("summary")
                     TextField("Description (optional)", text: $description, axis: .vertical)
@@ -289,34 +302,57 @@ private struct CommitFormView: View {
                 }
                 AuthorFields(model: model, author: $author)
             }
-            .navigationTitle("Commit to \(model.overview.branch ?? "no branch")")
+            .navigationTitle(amending ? "Change last commit" : "Commit to \(model.overview.branch ?? "no branch")")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Commit", action: commit)
+                    Button(amending ? "Save" : "Commit", action: commit)
                         .disabled(summary.isEmpty || author.name.isEmpty || author.email.isEmpty || model.busy)
                 }
+            }
+            .onAppear {
+                if onlyMessage {
+                    amending = true
+                } else if let draft = model.draft {
+                    (summary, description) = (draft.summary, draft.description)
+                }
+            }
+            .onChange(of: amending) { _, on in
+                let next: CommitMessage
+                if on {
+                    typed = CommitMessage(summary: summary, description: description)
+                    next = model.overview.amendable ?? typed
+                } else {
+                    next = typed
+                }
+                (summary, description) = (next.summary, next.description)
             }
         }
     }
 
     private func commit() {
-        let picked = model.changes.map(\.path).filter { !model.skipped.contains($0) }
+        let picked = onlyMessage ? [] : model.changes.map(\.path).filter { !model.skipped.contains($0) }
+        let amending = amending
         let parts = picked.compactMap { model.parts[$0] }
         let paths = picked.filter { model.parts[$0] == nil }
         let (summary, description, author) = (summary, description, author)
         Task {
             let done = await model.run {
-                try $0.commit(paths: paths, parts: parts, summary: summary, description: description, author: author)
+                if amending {
+                    return try $0.amend(
+                        paths: paths, parts: parts, summary: summary, description: description, committer: author)
+                }
+                return try $0.commit(paths: paths, parts: parts, summary: summary, description: description, author: author)
             }
             if done == nil {
                 problem = model.problem
                 return
             }
             app.setAuthor(author, for: model.host)
-            model.parts = [:]
-            model.note = "Committed. Push to put it on the server."
+            if !onlyMessage { model.parts = [:] }
+            if !amending { model.draft = nil }
+            model.note = amending ? "Last commit changed" : "Committed. Push to put it on the server."
             dismiss()
         }
     }

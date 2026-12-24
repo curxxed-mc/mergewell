@@ -220,6 +220,27 @@ impl LocalRepo {
             .commit(&paths, &parts, &summary, &description, &author.into())?)
     }
 
+    /// Adds these to the last commit and gives it a new message.
+    pub fn amend(
+        &self,
+        paths: Vec<String>,
+        parts: Vec<Part>,
+        summary: String,
+        description: String,
+        committer: Person,
+    ) -> Result<String, AppError> {
+        let parts: Vec<_> = parts.into_iter().map(Into::into).collect();
+        Ok(self
+            .repo
+            .amend(&paths, &parts, &summary, &description, &committer.into())?)
+    }
+
+    /// Makes the last commit's changes uncommitted again. Returns what it
+    /// said.
+    pub fn undo_commit(&self) -> Result<CommitMessage, AppError> {
+        Ok(self.repo.undo_commit()?.into())
+    }
+
     /// Puts a file back as it was in the last commit. What it was is kept as
     /// a stash.
     pub fn discard(&self, path: String) -> Result<(), AppError> {

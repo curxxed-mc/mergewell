@@ -245,6 +245,49 @@ final class MergewellUITests: XCTestCase {
         snap("35-back-again")
     }
 
+    /// Undo a commit, commit it again with its message still there, add the
+    /// rest to it, and reword it. Follows the test before it.
+    func test2cUndoAndAmend() {
+        app.launch()
+        app.tabBars.buttons["On this phone"].tap()
+        tap(app.staticTexts["orchard"])
+        tap(app.buttons["History"])
+        tap(app.buttons["Undo last commit"])
+        wait(text(containing: "Undone."))
+        snap("36-undone")
+
+        tap(app.buttons["Changes"])
+        tap(app.staticTexts["README.md"])
+        wait(line("Added: Prune in winter."))
+        tap(line("Added: Pick in autumn."))
+        back()
+        tap(app.buttons["Commit 1 file"])
+        wait(app.textFields.matching(NSPredicate(format: "value == 'Prune in winter'")).firstMatch)
+        app.navigationBars.buttons["Commit"].tap()
+        wait(text(containing: "Committed."))
+
+        tap(app.buttons["Commit 1 file"])
+        let amend = app.switches.firstMatch
+        wait(amend)
+        amend.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+        wait(app.navigationBars["Change last commit"])
+        wait(app.textFields.matching(NSPredicate(format: "value == 'Prune in winter'")).firstMatch)
+        snap("37-amend")
+        app.navigationBars.buttons["Save"].tap()
+        wait(app.staticTexts["No changes"])
+
+        tap(app.buttons["History"])
+        tap(app.buttons["Edit last message"])
+        let field = app.textFields["summary"]
+        wait(field)
+        // At the end of what's there.
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        field.typeText(", pick in autumn")
+        app.navigationBars.buttons["Save"].tap()
+        wait(app.staticTexts["Prune in winter, pick in autumn"])
+        snap("38-reworded")
+    }
+
     private func back() { app.navigationBars.buttons.firstMatch.tap() }
 
     private func line(_ label: String) -> XCUIElement {

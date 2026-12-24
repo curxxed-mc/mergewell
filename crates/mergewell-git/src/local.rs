@@ -7,7 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use git2::build::CheckoutBuilder;
 use git2::{
     AttrCheckFlags, AttrValue, Branch, BranchType, CheckoutNotificationType, Commit, Delta, Diff,
-    DiffOptions, ErrorCode, Index, Object, Oid, Patch, Repository, RepositoryState, Signature,
+    DiffOptions, ErrorCode, Index, Object, Oid, Patch, Repository, RepositoryState, ResetType,
+    Signature, Tree,
 };
 use mergewell_model::{CommitDetail, DiffStatus, FileDiff, Person, date};
 
@@ -39,9 +40,21 @@ pub struct Overview {
     pub behind: usize,
     pub remote_url: Option<String>,
     pub stashes: usize,
+    /// The last commit's message, if it isn't on the server yet. One that is
+    /// can't be changed any more: others may have it.
+    pub amendable: Option<Message>,
+    /// It can be taken back, too. Not the first one, or a merge.
+    pub undoable: bool,
     /// A merge, rebase or similar was started by another program and isn't
     /// finished. Committing or switching could spoil it.
     pub unfinished: bool,
+}
+
+/// What a commit says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub summary: String,
+    pub description: String,
 }
 
 /// A file that differs from the last commit.
@@ -105,7 +118,13 @@ impl LocalRepo {
         let stashes = list(&mut git)?.len();
         let branch = current_branch(&git)?;
         let upstream = branch.as_deref().and_then(|b| upstream(&git, b));
-        let head = head_commit(&git)?.map(|c| c.id());
+        let last = head_commit(&git)?;
+        let ours = last.as_ref().filter(|c| !pushed(&git, c));
+        let (amendable, undoable) = (
+            ours.map(message),
+            ours.is_some_and(|c| c.parent_count() == 1),
+        );
+        let head = last.as_ref().map(Commit::id);
         let (ahead, behind) = match (&upstream, head) {
             (Some((_, theirs)), Some(ours)) => git.graph_ahead_behind(ours, *theirs)?,
             (None, Some(_)) => (unpushed(&git)?.len(), 0),
@@ -122,6 +141,8 @@ impl LocalRepo {
             behind,
             remote_url,
             stashes,
+            amendable,
+            undoable,
             unfinished: git.state() != RepositoryState::Clean,
         })
     }
@@ -185,16 +206,88 @@ impl LocalRepo {
         let _guard = self.lock();
         let git = self.git()?;
         ready(&git)?;
-        let (summary, description) = (summary.trim(), description.trim());
-        if summary.is_empty() {
-            return Err(Error::other("Write what you changed first."));
-        }
+        let message = written(summary, description)?;
         let who = signature(author)?;
         let parent = head_commit(&git)?;
         let mut index = git.index()?;
+        let tree = self.picked(&git, &mut index, paths, parts)?;
+        let before = parent.as_ref().map(Commit::tree_id);
+        if before == Some(tree.id()) || (before.is_none() && tree.is_empty()) {
+            return Err(Error::other("There's nothing to commit."));
+        }
+        let parents: Vec<_> = parent.iter().collect();
+        let id = git.commit(Some("HEAD"), &who, &who, &message, &tree, &parents)?;
+        index.write()?;
+        Ok(id.to_string())
+    }
+
+    /// Replaces the last commit: a new message, and these changes added to
+    /// it. Who wrote it and when stays.
+    pub fn amend(
+        &self,
+        paths: &[String],
+        parts: &[Part],
+        summary: &str,
+        description: &str,
+        committer: &Person,
+    ) -> Result<String> {
+        let _guard = self.lock();
+        let git = self.git()?;
+        ready(&git)?;
+        let message = written(summary, description)?;
+        let who = signature(committer)?;
+        let last = not_pushed(&git)?;
+        let mut index = git.index()?;
+        let tree = self.picked(&git, &mut index, paths, parts)?;
+        if tree.id() != last.tree_id()
+            && last.parent_count() == 1
+            && tree.id() == last.parent(0)?.tree_id()
+        {
+            return Err(Error::other(
+                "That would leave nothing in the commit. Undo it instead.",
+            ));
+        }
+        let id = last.amend(
+            Some("HEAD"),
+            None,
+            Some(&who),
+            None,
+            Some(&message),
+            Some(&tree),
+        )?;
+        index.write()?;
+        Ok(id.to_string())
+    }
+
+    /// Takes back the last commit. Its changes are uncommitted again, and
+    /// its message is returned to use for the next one.
+    pub fn undo_commit(&self) -> Result<Message> {
+        let _guard = self.lock();
+        let git = self.git()?;
+        ready(&git)?;
+        let last = not_pushed(&git)?;
+        match last.parent_count() {
+            0 => return Err(Error::other("The first commit can't be undone.")),
+            1 => {}
+            // Everything that was merged would look like the user's own edits.
+            _ => return Err(Error::other("A merge can't be undone here.")),
+        }
+        git.reset(last.parent(0)?.as_object(), ResetType::Soft, None)?;
+        Ok(message(&last))
+    }
+
+    /// The last commit's files with these changes made to them, which are
+    /// added to the index as well.
+    fn picked<'a>(
+        &self,
+        git: &'a Repository,
+        index: &mut Index,
+        paths: &[String],
+        parts: &[Part],
+    ) -> Result<Tree<'a>> {
         // What to commit is put together here, next to the real index.
         let mut picked = Index::new()?;
-        let base = with_parts(&git, head_tree(&git)?.id(), parts)?;
+        let base = with_parts(git, head_tree(git)?.id(), parts)?;
         picked.read_tree(&git.find_tree(base)?)?;
         for part in parts {
             // What was left out shows as a change from this.
@@ -219,22 +312,9 @@ impl LocalRepo {
                     "{path} is stored with Git LFS, which this app doesn't support. Leave it out."
                 )));
             }
-            picked.add(&added(&mut index, path)?)?;
+            picked.add(&added(index, path)?)?;
         }
-        let tree = git.find_tree(picked.write_tree_to(&git)?)?;
-        let before = parent.as_ref().map(Commit::tree_id);
-        if before == Some(tree.id()) || (before.is_none() && tree.is_empty()) {
-            return Err(Error::other("There's nothing to commit."));
-        }
-        let message = if description.is_empty() {
-            format!("{summary}\n")
-        } else {
-            format!("{summary}\n\n{description}\n")
-        };
-        let parents: Vec<_> = parent.iter().collect();
-        let id = git.commit(Some("HEAD"), &who, &who, &message, &tree, &parents)?;
-        index.write()?;
-        Ok(id.to_string())
+        Ok(git.find_tree(picked.write_tree_to(git)?)?)
     }
 
     /// Puts a file back as it was in the last commit. A new file is deleted.
@@ -407,6 +487,40 @@ impl LocalRepo {
         }
         Ok(branch.delete()?)
     }
+}
+
+fn written(summary: &str, description: &str) -> Result<String> {
+    match (summary.trim(), description.trim()) {
+        ("", _) => Err(Error::other("Write what you changed first.")),
+        (summary, "") => Ok(format!("{summary}\n")),
+        (summary, description) => Ok(format!("{summary}\n\n{description}\n")),
+    }
+}
+
+fn message(commit: &Commit<'_>) -> Message {
+    let text = String::from_utf8_lossy(commit.message_bytes());
+    let (summary, description) = text.trim().split_once('\n').unwrap_or((text.trim(), ""));
+    Message {
+        summary: summary.trim().to_string(),
+        description: description.trim().to_string(),
+    }
+}
+
+/// Whether a server branch has this commit, as far as is known here. If
+/// that can't be found out, it counts as pushed.
+fn pushed(git: &Repository, commit: &Commit<'_>) -> bool {
+    !unpushed(git).is_ok_and(|ours| ours.contains(&commit.id()))
+}
+
+/// The last commit, if it's still only here.
+fn not_pushed(git: &Repository) -> Result<Commit<'_>> {
+    let last = head_commit(git)?.ok_or_else(|| Error::other("There's no commit yet."))?;
+    if pushed(git, &last) {
+        return Err(Error::other(
+            "The last commit is already on the server, where others may have it. Make a new one instead.",
+        ));
+    }
+    Ok(last)
 }
 
 /// Refuses while another program's merge or rebase is unfinished.

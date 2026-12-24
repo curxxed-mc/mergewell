@@ -604,6 +604,9 @@ pub struct Overview {
     pub ahead: u64,
     pub behind: u64,
     pub stashes: u64,
+    /// The last commit's message, if it isn't on the server yet.
+    pub amendable: Option<CommitMessage>,
+    pub undoable: bool,
     pub unfinished: bool,
 }
 
@@ -615,7 +618,24 @@ impl From<local::Overview> for Overview {
             ahead: o.ahead as u64,
             behind: o.behind as u64,
             stashes: o.stashes as u64,
+            amendable: o.amendable.map(Into::into),
+            undoable: o.undoable,
             unfinished: o.unfinished,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CommitMessage {
+    pub summary: String,
+    pub description: String,
+}
+
+impl From<local::Message> for CommitMessage {
+    fn from(m: local::Message) -> Self {
+        Self {
+            summary: m.summary,
+            description: m.description,
         }
     }
 }
