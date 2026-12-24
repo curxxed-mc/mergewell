@@ -68,3 +68,36 @@ jobs:
           name: screenshots
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
+
+  # Temporary: do the libraries local Git would need compile and link for iOS?
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Build the candidates
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          try() {
+            name=$1 dep=$2 code=$3
+            mkdir -p "$name/src"
+            printf '[package]\nname = "probe-%s"\nversion = "0.0.0"\nedition = "2024"\n[lib]\ncrate-type = ["cdylib"]\n[dependencies]\n%s\n' "$name" "$dep" > "$name/Cargo.toml"
+            printf '#[unsafe(no_mangle)]\npub extern "C" fn probe() -> usize { %s }\n' "$code" > "$name/src/lib.rs"
+            if (cd "$name" && cargo build --release --target aarch64-apple-ios > log 2>&1); then
+              echo "PROBE $name: ok, $(stat -f %z "$name"/target/aarch64-apple-ios/release/*.dylib) bytes"
+            else
+              echo "PROBE $name: FAILED"; tail -40 "$name/log"
+            fi
+          }
+          try git2 'git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }' 'git2::Repository::open("x").is_ok() as usize'
+          try gix 'gix = "0.91"' 'gix::open("x").is_ok() as usize'
+          try russh 'russh = { version = "0.67", default-features = false, features = ["ring"] }' 'std::mem::size_of_val(&russh::client::Config::default())'
+          try sshkey 'ssh-key = { version = "0.7", features = ["ed25519"] }' 'ssh_key::PrivateKey::from_openssh("x").is_ok() as usize'
+          try pgp 'pgp = "0.23"' 'std::mem::size_of::<pgp::composed::SignedSecretKey>()'
+          try highlight 'syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy"] }
+          two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }' 'two_face::syntax::extra_newlines().syntaxes().len()'
+          try notify 'notify = "9"' 'notify::recommended_watcher(|_| {}).is_ok() as usize'
