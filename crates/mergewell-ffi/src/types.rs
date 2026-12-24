@@ -22,6 +22,9 @@ pub enum AppError {
     /// Uncommitted changes would be overwritten. Nothing was done.
     #[error("{reason}")]
     InTheWay { reason: String },
+    /// Logins are synced on this GitHub account already.
+    #[error("{reason}")]
+    AlreadySyncing { reason: String },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -39,6 +42,7 @@ impl From<forge::ForgeError> for AppError {
         let reason = e.to_string();
         match e {
             forge::ForgeError::Keyring(_) => Self::Keychain { reason },
+            forge::ForgeError::AlreadySyncing(_) => Self::AlreadySyncing { reason },
             // The desktop's advice about GITHUB_TOKEN is no use on a phone.
             forge::ForgeError::RateLimited { host, signed_in } => Self::failed(if signed_in {
                 format!("{host} rate limit reached; try again later")
@@ -800,6 +804,34 @@ impl From<local::Content> for FileContent {
             local::Content::Text(text) => Self::Text { text },
             local::Content::Binary => Self::Binary,
             local::Content::TooLarge(bytes) => Self::TooLarge { bytes },
+        }
+    }
+}
+
+/// An account another device signed in to with its browser.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct WaitingLogin {
+    pub kind: ForgeKind,
+    pub host: String,
+    pub username: String,
+}
+
+impl From<forge::sync::Waiting> for WaitingLogin {
+    fn from(w: forge::sync::Waiting) -> Self {
+        Self {
+            kind: w.kind.into(),
+            host: w.host,
+            username: w.username,
+        }
+    }
+}
+
+impl From<WaitingLogin> for forge::sync::Waiting {
+    fn from(w: WaitingLogin) -> Self {
+        Self {
+            kind: w.kind.into(),
+            host: w.host,
+            username: w.username,
         }
     }
 }

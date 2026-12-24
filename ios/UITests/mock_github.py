@@ -12,6 +12,7 @@ leaves the list like it would on GitHub.
 """
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ TOKEN = "Bearer ui-test-token"
 GIT_LOGIN = "Basic " + base64.b64encode(b"ines:ui-test-token").decode()
 HEAD = "c0ffee0123456789c0ffee0123456789c0ffee01"
 REPO = "/repos/sample/orchard"
+SYNC = "/repos/ines/mergewell-sync"
 
 MAIN_RS = """use orchard::{Basket, Tree};
 
@@ -125,7 +127,13 @@ def pull(number, title, author, branch, draft=False, body="", sha=HEAD):
     }
 
 
+def sha(text):
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
 class State:
+    # The synced logins: None without a repository, empty without a file.
+    sync = None
     pulls = [
         pull(12, "Only pick ripe apples", "ines", "ripe-only",
              body="The basket kept filling up with **unripe** apples.\n\n- Skips them\n- Stops when it's full"),
@@ -227,6 +235,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         if path in lists:
             return self.reply(lists[path])
+        if path == SYNC and s.sync is not None:
+            return self.reply({"private": True})
+        if path == f"{SYNC}/contents/accounts.sealed" and s.sync:
+            return self.reply({"content": s.sync, "sha": sha(s.sync)})
         if path.startswith(f"{REPO}/git/trees/"):
             blob = lambda p, n: {"path": p, "type": "blob", "size": n}
             tree = lambda p: {"path": p, "type": "tree"}
@@ -269,6 +281,14 @@ class Handler(BaseHTTPRequestHandler):
         with open(self.log_path, "w") as f:
             json.dump(s.writes, f, indent=2)
         now = "2026-12-21T12:00:00Z"
+        if path == "/user/repos" and body["name"] == "mergewell-sync" and body["private"]:
+            s.sync = ""
+            return self.reply({"private": True}, 201)
+        if path == f"{SYNC}/contents/accounts.sealed" and s.sync is not None:
+            if body.get("sha") != (sha(s.sync) if s.sync else None):
+                return self.reply({"message": "does not match"}, 409)
+            s.sync = body["content"]
+            return self.reply({}, 201)
         if path == f"{REPO}/issues/12/comments":
             s.comments.append({"user": user("ines"), "created_at": now, "body": body["body"]})
         elif path == f"{REPO}/pulls/12/reviews":

@@ -362,6 +362,10 @@ impl AccountStore {
         Self { path, accounts }
     }
 
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub fn accounts(&self) -> &[Account] {
         &self.accounts
     }

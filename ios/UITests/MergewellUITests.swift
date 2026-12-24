@@ -331,6 +331,35 @@ final class MergewellUITests: XCTestCase {
         tap(app.buttons["Send"])
     }
 
+    /// Set up syncing on this phone, show the code, refuse a wrong one, and
+    /// be asked before replacing what's there. Signed in by the first test.
+    func test2dSyncLogins() {
+        app.launch()
+        app.tabBars.buttons["Accounts"].tap()
+        tap(app.staticTexts["Sync logins"])
+        snap("40-sync-off")
+        let code = app.secureTextFields["code"]
+        tap(code)
+        code.typeText("hello")
+        tap(app.buttons["Join"])
+        wait(text(containing: "isn't a Mergewell sync code"))
+        tap(app.buttons["Set up on this phone"])
+        wait(app.staticTexts["Up to date"], 30)
+        snap("41-sync-on")
+        tap(app.buttons["Add a device"])
+        wait(app.images["Sync code"])
+        snap("42-sync-code")
+        app.buttons["Done"].tap()
+
+        tap(app.buttons["Turn off here"])
+        tap(app.alerts.buttons["Turn off"])
+        tap(app.buttons["Set up on this phone"])
+        wait(app.alerts["Replace the synced logins?"], 30)
+        snap("43-sync-replace")
+        app.alerts.buttons["Replace"].tap()
+        wait(app.staticTexts["Up to date"], 30)
+    }
+
     /// The real network: names, TLS and a real server's answers.
     func test3BrowseCodebergSignedOut() {
         app.launch()

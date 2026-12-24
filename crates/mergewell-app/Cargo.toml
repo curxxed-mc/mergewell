@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-iced = { version = "0.14.0", features = ["advanced"] }
+iced = { version = "0.14.0", features = ["advanced", "qr_code"] }
 mergewell-core = { version = "0.2.0", path = "../mergewell-core" }
 mergewell-forge = { version = "0.2.0", path = "../mergewell-forge" }
 notify = "8.2.2"
@@ -23,3 +23,4 @@ path = "src/main.rs"
 
 [dev-dependencies]
 iced_test = "0.14.0"
+tempfile = "3"

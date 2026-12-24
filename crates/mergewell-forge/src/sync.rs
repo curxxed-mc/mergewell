@@ -204,6 +204,7 @@ pub struct Waiting {
 }
 
 /// What an [`exchange`](LoginSync::exchange) found out.
+#[derive(Clone)]
 pub struct Exchange {
     before: State,
     after: State,
@@ -236,13 +237,20 @@ pub struct LoginSync {
 }
 
 impl LoginSync {
-    /// `path` is a file next to the list of accounts.
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    /// Remembers what it needs in a file next to the list of accounts.
+    pub fn beside(accounts: &AccountStore) -> Self {
+        Self {
+            path: accounts.path().with_file_name("sync.json"),
+        }
     }
 
-    pub fn default_path() -> PathBuf {
-        crate::accounts::config_dir().join("sync.json")
+    /// Whether the logins are kept on this account, so that syncing can't go
+    /// on without it.
+    pub fn is_on(&self, account: &Account) -> bool {
+        account.host == HOST
+            && self
+                .owner()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(&account.username))
     }
 
     /// The GitHub account the logins are kept on, if syncing is on.

@@ -54,6 +54,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Scans the code that syncs your logins from another device.
         NSLocalNetworkUsageDescription: Needed only for a GitLab or Forgejo server on your own network.
   MergewellUITests:
     type: bundle.ui-testing

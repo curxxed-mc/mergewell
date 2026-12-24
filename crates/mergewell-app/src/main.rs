@@ -16,6 +16,7 @@ mod remote;
 mod settings;
 mod shortcuts;
 mod state;
+mod sync_ui;
 #[cfg(test)]
 mod ui_tests;
 mod watch;
@@ -29,7 +30,9 @@ use std::path::{Path, PathBuf};
 use accounts_ui::AccountsUi;
 use iced::widget::{button, column, container, row, text, text_editor};
 use iced::{Element, Fill, Font, Length, Task};
+use mergewell_forge::sync::LoginSync;
 use mergewell_forge::{AccountStore, ForgeClient, GitHubBrowser, RepoRef};
+use sync_ui::SyncUi;
 
 use local::{BranchUi, CommitDraft, LocalRepo, RepoAction};
 use prs::PrPanel;
@@ -123,6 +126,8 @@ struct App {
     accounts: AccountStore,
     /// `Some` while the Accounts screen is open.
     accounts_ui: Option<AccountsUi>,
+    /// Syncing logins with other devices.
+    sync_ui: SyncUi,
     /// The commit message being written; survives refreshes.
     commit_summary: String,
     commit_body: text_editor::Content,
@@ -207,6 +212,7 @@ impl App {
             system_mode: iced::theme::Mode::Dark,
             view: View::Empty,
             github: github_client(&accounts),
+            sync_ui: SyncUi::new(LoginSync::beside(&accounts)),
             accounts,
             accounts_ui: None,
             commit_summary: String::new(),
@@ -254,7 +260,8 @@ impl App {
         };
         app.apply_theme();
         let system_theme = iced::system::theme().map(|v| SettingsMsg::SystemTheme(v).into());
-        (app, Task::batch([task, system_theme]))
+        let logins = app.sync_logins();
+        (app, Task::batch([task, system_theme, logins]))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -501,7 +508,7 @@ impl App {
             } else if let Some(ui) = &self.accounts_ui {
                 settings::view(
                     self.settings_tab,
-                    ui.view(self.accounts.accounts()),
+                    ui.view(self.accounts.accounts(), &self.sync_ui),
                     self.state.theme.as_deref(),
                     self.state.code_theme.as_deref(),
                     &self.theme(),

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use mergewell_forge as forge;
 use mergewell_forge::accounts::{self, SignInMethod};
 use mergewell_forge::oauth::{self, DeviceCode, OAuthToken, Poll};
+use mergewell_forge::sync::LoginSync;
 use mergewell_forge::{AccountStore, ForgeClient, RepoRef};
 use mergewell_git as git;
 
@@ -27,6 +28,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Accounts {
+    pub(crate) fn all(&self) -> Vec<forge::Account> {
+        lock(&self.store).accounts().to_vec()
+    }
+
+    pub(crate) fn change<T>(
+        &self,
+        work: impl FnOnce(&mut AccountStore) -> Result<T, forge::ForgeError>,
+    ) -> Result<T, AppError> {
+        Ok(work(&mut lock(&self.store))?)
+    }
+
     pub(crate) fn token(&self, account: &forge::Account) -> Result<String, AppError> {
         let _one_at_a_time = lock(&self.renewing);
         Ok(account.token()?)
@@ -69,8 +81,10 @@ impl Accounts {
 
 #[derive(uniffi::Object)]
 pub struct Mergewell {
-    accounts: Arc<Accounts>,
+    pub(crate) accounts: Arc<Accounts>,
     clones: Clones,
+    pub(crate) sync: LoginSync,
+    pub(crate) syncing: Mutex<()>,
 }
 
 #[uniffi::export]
@@ -79,11 +93,13 @@ impl Mergewell {
     /// `clones_dir` is where repositories are cloned to.
     #[uniffi::constructor]
     pub fn new(data_dir: String, clones_dir: String) -> Self {
-        let path = PathBuf::from(data_dir).join("accounts.json");
+        let store = AccountStore::load(PathBuf::from(data_dir).join("accounts.json"));
         Self {
+            sync: LoginSync::beside(&store),
+            syncing: Mutex::new(()),
             clones: Clones::new(clones_dir.into()),
             accounts: Arc::new(Accounts {
-                store: Mutex::new(AccountStore::load(path)),
+                store: Mutex::new(store),
                 renewing: Mutex::new(()),
             }),
         }
@@ -137,7 +153,14 @@ impl Mergewell {
             .find(|a| Account::from(*a) == account)
             .cloned();
         match found {
-            Some(a) => Ok(store.remove(&a)?),
+            Some(a) => {
+                store.remove(&a)?;
+                // It can't go on without the account the logins are kept on.
+                if self.sync.is_on(&a) {
+                    self.sync.stop()?;
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }

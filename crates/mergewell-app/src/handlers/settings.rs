@@ -4,6 +4,7 @@ use iced::Task;
 use mergewell_forge::Account;
 
 use crate::accounts_ui::{AccountsUi, Provider, Secret};
+use crate::sync_ui::SyncMsg;
 use crate::{
     App, Message, github_client, highlight, in_background, settings, sync_git_credentials,
 };
@@ -41,6 +42,8 @@ pub enum SettingsMsg {
     OAuthCancel,
     /// The background renewal job refreshed one or more tokens.
     TokensRefreshed,
+    /// Syncing logins with other devices.
+    Sync(SyncMsg),
 }
 
 impl From<SettingsMsg> for Message {
@@ -52,6 +55,7 @@ impl From<SettingsMsg> for Message {
 impl App {
     pub(crate) fn update_settings(&mut self, msg: SettingsMsg) -> Task<Message> {
         match msg {
+            SettingsMsg::Sync(msg) => return self.update_sync(msg),
             SettingsMsg::ShowAccounts | SettingsMsg::ShowSettings | SettingsMsg::ShowShortcuts => {
                 match msg {
                     SettingsMsg::ShowAccounts => {
@@ -69,6 +73,7 @@ impl App {
                     gh_available: mergewell_forge::github::gh_cli_token().is_some(),
                     ..AccountsUi::default()
                 });
+                return self.sync_logins();
             }
             SettingsMsg::SettingsTabPicked(tab) => self.settings_tab = tab,
             SettingsMsg::ThemePicked(theme) => {
@@ -247,6 +252,7 @@ impl App {
                             self.github = github_client(&self.accounts);
                             sync_git_credentials(&self.accounts);
                             self.my_repos.groups = None;
+                            return self.sync_logins();
                         }
                         Err(e) => ui.error = Some(format!("Couldn't sign in: {e}")),
                     }
@@ -263,6 +269,7 @@ impl App {
                 }
             }
             SettingsMsg::RemoveAccountConfirm(i) => {
+                let mut sync = Task::none();
                 if let Some(account) = self.accounts.accounts().get(i).cloned() {
                     match self.accounts.remove(&account) {
                         Ok(()) => {
@@ -273,6 +280,7 @@ impl App {
                             self.github = github_client(&self.accounts);
                             sync_git_credentials(&self.accounts);
                             self.my_repos.groups = None;
+                            sync = self.account_removed(&account);
                         }
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -280,6 +288,7 @@ impl App {
                 if let Some(ui) = &mut self.accounts_ui {
                     ui.confirm_remove = None;
                 }
+                return sync;
             }
         }
         Task::none()

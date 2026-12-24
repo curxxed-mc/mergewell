@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use mergewell_forge::oauth::{self, DeviceCode};
 
 use crate::SettingsMsg;
+use crate::sync_ui::SyncUi;
 use crate::{Message, bold};
 
 /// Where an account lives, as offered in the "Add account" form.
@@ -117,7 +118,7 @@ impl AccountsUi {
             .unwrap_or_else(|| accounts::normalize_host(&self.host))
     }
 
-    pub fn view<'a>(&'a self, accounts: &'a [Account]) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, accounts: &'a [Account], sync: &'a SyncUi) -> Element<'a, Message> {
         let storage = match accounts::token_storage() {
             TokenStorage::SystemKeyring => "Tokens are stored in your system keyring.".to_string(),
             TokenStorage::File(path) => format!(
@@ -136,9 +137,12 @@ impl AccountsUi {
             column(accounts.iter().enumerate().map(|(i, a)| {
                 let actions: Element<'a, Message> = if self.confirm_remove == Some(i) {
                     row![
-                        text("Remove this account and delete its token?")
-                            .size(13)
-                            .style(text::danger),
+                        text(format!(
+                            "Remove this account and delete its token?{}",
+                            sync.about_removing(a)
+                        ))
+                        .size(13)
+                        .style(text::danger),
                         button(text("Remove").size(13))
                             .style(button::danger)
                             .padding([5, 10])
@@ -329,7 +333,8 @@ impl AccountsUi {
             column![
                 header,
                 list,
-                container(form).padding(14).style(container::rounded_box)
+                container(form).padding(14).style(container::rounded_box),
+                sync.view(has_github),
             ]
             .spacing(16),
         )

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct AccountsView: View {
     @Environment(AppModel.self) private var app
-    @State private var adding = false
+    @State private var adding: Adding?
     @State private var removing: Account?
     @State private var problem: String?
     @State private var storage: String?
@@ -23,9 +23,35 @@ struct AccountsView: View {
                             Button("Sign out", role: .destructive) { removing = account }
                         }
                     }
-                    Button("Add an account", systemImage: "plus") { adding = true }
+                    Button("Add an account", systemImage: "plus") { adding = Adding(provider: .gitHub) }
                 } footer: {
                     Text("Tokens are kept in this phone's Keychain, and only sent to their own server.")
+                }
+                if !app.waiting.isEmpty {
+                    Section("Signed in on another device") {
+                        ForEach(app.waiting, id: \.self) { login in
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text("@\(login.username)").font(.headline)
+                                    Text(login.host).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Sign in") { adding = Adding(provider: login.kind == .gitLab ? .gitLab : .gitHub) }
+                                    .buttonStyle(.bordered)
+                            }
+                            .swipeActions {
+                                Button("Remove everywhere") { Task { await app.forget(login) } }.tint(.red)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        SyncView()
+                    } label: {
+                        Label("Sync logins", systemImage: "arrow.triangle.2.circlepath")
+                            .badge(app.syncOwner == nil ? "Off" : app.syncProblem == nil ? "On" : "Problem")
+                    }
                 }
                 Section {
                     Button("Check that sign-ins can be saved", systemImage: "key") {
@@ -40,15 +66,15 @@ struct AccountsView: View {
                 }
             }
             .navigationTitle("Accounts")
-            .sheet(isPresented: $adding) { AddAccountView() }
+            .sheet(item: $adding) { AddAccountView(provider: $0.provider) }
             .confirmationDialog(
                 "Sign out of \(removing?.host ?? "")?",
                 isPresented: .init(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                 titleVisibility: .visible, presenting: removing
             ) { account in
                 Button("Sign out", role: .destructive) { signOut(account) }
-            } message: { _ in
-                Text("This deletes the saved token from this phone.")
+            } message: { account in
+                Text(aboutSigningOut(account))
             }
             .alert("Couldn't sign out",
                    isPresented: .init(get: { problem != nil }, set: { if !$0 { problem = nil } })
@@ -60,6 +86,14 @@ struct AccountsView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
     }
 
+    private func aboutSigningOut(_ account: Account) -> String {
+        let here = "This deletes the saved token from this phone."
+        if app.syncOwner == nil { return here }
+        return app.core.syncNeeds(account: account)
+            ? "\(here) It also turns off login sync here, because your logins are kept on this account."
+            : "\(here) Your other synced devices are signed out too."
+    }
+
     private func signOut(_ account: Account) {
         let core = app.core
         Task {
@@ -68,7 +102,7 @@ struct AccountsView: View {
             } catch {
                 problem = error.reason
             }
-            app.reloadAccounts()
+            app.accountsChanged()
         }
     }
 
@@ -80,6 +114,11 @@ struct AccountsView: View {
             storage = (found ?? nil).map { "Not working: \($0)" } ?? "Working: the Keychain saved, returned and deleted a test entry."
         }
     }
+}
+
+private struct Adding: Identifiable {
+    let id = UUID()
+    let provider: Provider
 }
 
 /// Somewhere to sign in to.
@@ -114,7 +153,7 @@ enum Provider: String, CaseIterable, Identifiable {
 struct AddAccountView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var provider = Provider.gitHub
+    @State var provider = Provider.gitHub
     @State private var ownHost = ""
     @State private var token = ""
     @State private var busy = false
@@ -180,7 +219,7 @@ struct AddAccountView: View {
     }
 
     private func done() {
-        app.reloadAccounts()
+        app.accountsChanged()
         dismiss()
     }
 

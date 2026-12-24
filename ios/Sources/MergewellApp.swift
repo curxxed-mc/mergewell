@@ -18,6 +18,7 @@ struct MergewellApp: App {
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         @Bindable var app = app
@@ -32,6 +33,10 @@ struct RootView: View {
                 .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
                 .tag(AppTab.accounts)
         }
+        // Another device may have changed something meanwhile.
+        .onChange(of: phase, initial: true) { _, now in
+            if now == .active { Task { await app.sync() } }
+        }
     }
 }
 
@@ -43,6 +48,13 @@ final class AppModel {
     let core: Mergewell
     private(set) var accounts: [Account] = []
     private(set) var recent: [String]
+    /// The GitHub account the synced logins are kept on, if they are.
+    private(set) var syncOwner: String?
+    private(set) var syncing = false
+    private(set) var syncProblem: String?
+    /// Signed in on another device, with its browser.
+    private(set) var waiting: [WaitingLogin] = []
+    private var syncAgain = false
     var tab = AppTab.repos
     /// The screens open under "On this phone".
     var clonePath = NavigationPath()
@@ -56,11 +68,54 @@ final class AppModel {
             dataDir: URL.applicationSupportDirectory.path(percentEncoded: false),
             clonesDir: URL.documentsDirectory.path(percentEncoded: false))
         accounts = core.accounts()
+        syncOwner = core.syncOwner()
         recent = UserDefaults.standard.stringArray(forKey: Self.recentKey) ?? []
     }
 
-    func reloadAccounts() {
+    /// The user signed in or out.
+    func accountsChanged() {
         accounts = core.accounts()
+        syncChanged()
+        Task { await sync() }
+    }
+
+    /// Syncing was turned on or off.
+    func syncChanged() {
+        syncOwner = core.syncOwner()
+        if syncOwner == nil { (waiting, syncProblem) = ([], nil) }
+    }
+
+    /// Brings the accounts here and on other devices together, if that's on.
+    func sync() async {
+        guard syncOwner != nil else { return }
+        guard !syncing else {
+            syncAgain = true
+            return
+        }
+        syncing = true
+        let core = core
+        repeat {
+            syncAgain = false
+            do {
+                waiting = try await offMain { try core.syncNow() }
+                syncProblem = nil
+            } catch {
+                syncProblem = error.reason
+            }
+        } while syncAgain
+        syncing = false
+        accounts = core.accounts()
+        syncChanged()
+    }
+
+    func forget(_ login: WaitingLogin) async {
+        let core = core
+        do {
+            try await offMain { try core.forgetWaiting(login: login) }
+            await sync()
+        } catch {
+            syncProblem = error.reason
+        }
     }
 
     func showClone(_ name: String) {
