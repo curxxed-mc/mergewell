@@ -11,7 +11,7 @@ use crate::github::{MAX_FILE_BYTES, encode_path};
 use crate::http::{Http, encode_component};
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, FileDiff, coauthors, diff, plain_line};
+use mergewell_model::{CommitDetail, FileDiff, coauthors, diff, plain_line};
 
 const MAX_TREE_PAGES: u32 = 20; // 1,000 entries per page
 /// Diffs bigger than this are cut off.

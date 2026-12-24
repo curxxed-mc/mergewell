@@ -1,6 +1,6 @@
 //! Forge-neutral types for browsing a repository without cloning it.
 
-use mergewell_core::Person;
+use mergewell_model::Person;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoInfo {

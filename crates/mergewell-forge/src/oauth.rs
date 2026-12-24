@@ -80,6 +80,23 @@ impl DeviceCode {
             .as_deref()
             .unwrap_or(&self.verification_uri)
     }
+
+    /// How long the forge wants between polls.
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval)
+    }
+}
+
+/// Where a sign-in stands, from [`poll_token`].
+#[derive(Debug)]
+pub enum Poll {
+    /// Not approved yet: ask again after the interval.
+    Pending,
+    /// Ask less often: 5 more seconds between polls from now on.
+    SlowDown,
+    Approved(OAuthToken),
+    /// Declined, expired or refused: this code won't work any more.
+    Over(ForgeError),
 }
 
 /// A token from the forge, with what's needed to renew it.
@@ -212,31 +229,43 @@ pub fn wait_for_token(
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        if now() >= code.expires_at {
-            return Err(error(app, "the code expired; start again"));
+        match poll_token(code)? {
+            Poll::Pending => {}
+            Poll::SlowDown => interval += 5,
+            Poll::Approved(token) => return Ok(token),
+            Poll::Over(e) => return Err(e),
         }
-        let v = post_form(
-            app,
-            app.token_url,
-            &[
-                ("client_id", app.client_id),
-                ("device_code", &code.device_code),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ],
-        )?;
-        match v["error"].as_str() {
-            None => return parse_token(app, &v),
-            Some("authorization_pending") => {}
-            Some("slow_down") => interval += 5,
-            Some("expired_token") => return Err(error(app, "the code expired; start again")),
-            Some("access_denied") => return Err(error(app, "sign-in was declined")),
-            Some(other) => {
-                return Err(error(
-                    app,
-                    v["error_description"].as_str().unwrap_or(other).to_string(),
-                ));
-            }
-        }
+    }
+}
+
+/// Asks once whether the user has approved the code. An `Err` is only a
+/// failed request, so asking again may work. For apps that can be suspended
+/// while they wait; others can use [`wait_for_token`].
+pub fn poll_token(code: &DeviceCode) -> Result<Poll, ForgeError> {
+    let app = code.app;
+    if now() >= code.expires_at {
+        return Ok(Poll::Over(error(app, "the code expired; start again")));
+    }
+    let v = post_form(
+        app,
+        app.token_url,
+        &[
+            ("client_id", app.client_id),
+            ("device_code", &code.device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ],
+    )?;
+    Ok(poll_reply(app, &v))
+}
+
+fn poll_reply(app: &OAuthApp, v: &serde_json::Value) -> Poll {
+    match v["error"].as_str() {
+        None => parse_token(app, v).map_or_else(Poll::Over, Poll::Approved),
+        Some("authorization_pending") => Poll::Pending,
+        Some("slow_down") => Poll::SlowDown,
+        Some("expired_token") => Poll::Over(error(app, "the code expired; start again")),
+        Some("access_denied") => Poll::Over(error(app, "sign-in was declined")),
+        Some(other) => Poll::Over(error(app, v["error_description"].as_str().unwrap_or(other))),
     }
 }
 
@@ -304,6 +333,24 @@ mod tests {
         assert!(gl.expires_within(Duration::from_secs(7300)));
 
         assert!(parse_token(&GITHUB, &serde_json::json!({"error": "x"})).is_err());
+    }
+
+    #[test]
+    fn reads_poll_replies() {
+        let reply = |v| poll_reply(&GITHUB, &v);
+        let error = |e: &str| serde_json::json!({ "error": e });
+        assert!(matches!(
+            reply(error("authorization_pending")),
+            Poll::Pending
+        ));
+        assert!(matches!(reply(error("slow_down")), Poll::SlowDown));
+        for over in ["expired_token", "access_denied", "anything_else"] {
+            assert!(matches!(reply(error(over)), Poll::Over(_)), "{over}");
+        }
+        assert!(matches!(
+            reply(serde_json::json!({ "access_token": "gho_x" })),
+            Poll::Approved(t) if t.access_token == "gho_x"
+        ));
     }
 
     #[test]

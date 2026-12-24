@@ -4,19 +4,19 @@
 //! `~/.config/mergewell/accounts.json`. Tokens live in the system keyring
 //! (Secret Service: KWallet, GNOME Keyring, KeePassXC) when one is running;
 //! otherwise in `~/.config/mergewell/tokens.json`, readable only by the user
-//! (the same approach the GitHub CLI takes).
+//! (the same approach the GitHub CLI takes). On iOS they live in the Keychain
+//! only.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::oauth::OAuthToken;
+use crate::secrets;
+pub use crate::secrets::{TokenStorage, token_storage};
 use crate::{ForgeError, ForgeKind};
-
-const KEYRING_SERVICE: &str = "mergewell";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -97,119 +97,25 @@ impl Account {
 
     /// The raw saved secret: a token, or an OAuth token as JSON.
     fn stored_secret(&self) -> Result<String, ForgeError> {
-        let key = self.keyring_user();
-        if keyring_available()
-            && let Ok(token) =
-                keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|e| e.get_password())
-        {
-            return Ok(token);
-        }
-        read_token_file(&token_file_path())
-            .remove(&key)
-            .ok_or_else(|| ForgeError::Keyring(format!("no saved token for {key}")))
+        secrets::get(&self.keyring_user())
     }
 
     fn store_token(&self, token: &str) -> Result<(), ForgeError> {
-        let key = self.keyring_user();
-        if keyring_available() {
-            keyring::Entry::new(KEYRING_SERVICE, &key)
-                .and_then(|e| e.set_password(token))
-                .map_err(keyring_error)?;
-            // Don't leave an older copy in the file.
-            remove_from_token_file(&token_file_path(), &key)
-        } else {
-            let path = token_file_path();
-            let mut tokens = read_token_file(&path);
-            tokens.insert(key, token.to_string());
-            write_token_file(&path, &tokens)
-        }
+        secrets::set(&self.keyring_user(), token)
     }
 
     fn delete_token(&self) -> Result<(), ForgeError> {
-        let key = self.keyring_user();
-        if keyring_available() {
-            match keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|e| e.delete_credential()) {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => return Err(keyring_error(e)),
-            }
-        }
-        remove_from_token_file(&token_file_path(), &key)
+        secrets::delete(&self.keyring_user())
     }
 }
 
-/// Where tokens are kept on this machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TokenStorage {
-    /// The desktop's Secret Service (KWallet, GNOME Keyring, KeePassXC).
-    SystemKeyring,
-    /// A file only the current user can read.
-    File(PathBuf),
-}
-
-pub fn token_storage() -> TokenStorage {
-    if keyring_available() {
-        TokenStorage::SystemKeyring
-    } else {
-        TokenStorage::File(token_file_path())
-    }
-}
-
-fn keyring_available() -> bool {
-    keyring::Entry::store_status().is_ok()
-}
-
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("mergewell")
-}
-
-fn token_file_path() -> PathBuf {
-    config_dir().join("tokens.json")
-}
-
-fn read_token_file(path: &Path) -> BTreeMap<String, String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-fn write_token_file(path: &Path, tokens: &BTreeMap<String, String>) -> Result<(), ForgeError> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let io = |e: std::io::Error| ForgeError::Keyring(format!("{}: {e}", path.display()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600) // owner read/write only, from the moment it exists
-        .open(&tmp)
-        .map_err(io)?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(io)?;
-    f.write_all(&serde_json::to_vec_pretty(tokens).expect("tokens serialize"))
-        .map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
-}
-
-fn remove_from_token_file(path: &Path, key: &str) -> Result<(), ForgeError> {
-    let mut tokens = read_token_file(path);
-    if tokens.remove(key).is_some() {
-        write_token_file(path, &tokens)?;
-    }
-    Ok(())
-}
-
-fn keyring_error(e: keyring::Error) -> ForgeError {
-    ForgeError::Keyring(e.to_string())
 }
 
 /// The REST API root for a forge instance.
@@ -514,24 +420,6 @@ mod tests {
             ..accounts[0].clone()
         };
         assert_eq!(browser.git_username(), "oauth2");
-    }
-
-    #[test]
-    fn token_file_is_private_and_round_trips() {
-        use std::os::unix::fs::PermissionsExt;
-        let path =
-            std::env::temp_dir().join(format!("mergewell-tokens-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut tokens = BTreeMap::new();
-        tokens.insert("me@codeberg.org".to_string(), "abc".to_string());
-        tokens.insert("you@gitlab.com".to_string(), "def".to_string());
-        write_token_file(&path, &tokens).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(read_token_file(&path), tokens);
-        remove_from_token_file(&path, "me@codeberg.org").unwrap();
-        assert_eq!(read_token_file(&path).len(), 1);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Stores, reads and deletes a token in whichever storage this machine

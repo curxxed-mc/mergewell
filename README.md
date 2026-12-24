@@ -13,6 +13,7 @@ A lightweight desktop Git client written in Rust, with built-in support for
 |---|---|
 | `crates/mergewell-app` | The desktop app (binary `mergewell`), built with [iced](https://iced.rs). |
 | `crates/mergewell-core` | Local Git operations. Reads via [gitoxide](https://github.com/GitoxideLabs/gitoxide); writes shell out to `git` so your config, credentials, SSH keys and hooks just work. |
+| `crates/mergewell-model` | Types both use: diffs, commits, people. No `git`, so it builds for iOS too. |
 | `crates/mergewell-forge` | The `Forge` trait and GitHub / GitLab / Forgejo backends, plus remote URL detection. |
 
 ## Download

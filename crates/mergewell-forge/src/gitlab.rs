@@ -12,7 +12,7 @@ use crate::http::{Http, encode_component};
 use crate::languages::{self, LanguageShare};
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use crate::{ForgeError, ForgeKind, accounts};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
+use mergewell_model::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
 
 /// Page limits, so a huge project can't hang the app.
 const MAX_TREE_PAGES: u32 = 50; // 5,000 entries

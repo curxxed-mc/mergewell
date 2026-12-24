@@ -7,7 +7,6 @@
 pub mod branches;
 mod conflicts;
 pub mod credentials;
-pub mod diff;
 mod history;
 mod hunks;
 mod status;
@@ -21,14 +20,12 @@ pub use conflicts::{
     PullStrategy, Region, Side, is_regular, parse_conflict_markers, resolve_regions,
 };
 pub use credentials::{HttpsCredential, set_https_credentials};
-pub use diff::{
-    CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
-    Selection, build_patch, parse_file_patch,
-};
-pub use history::{
-    BlameLine, CommitInfo, HistoryFilter, HistoryQuery, Person, coauthors, plain_line,
-};
+pub use history::{BlameLine, CommitInfo, HistoryFilter, HistoryQuery};
 pub use hunks::WorkingDiff;
+pub use mergewell_model::{
+    CommitDetail, DiffLine, DiffStatus, Direction, FileDiff, FilePatch, Hunk, HunkLine, LineKind,
+    Person, Selection, build_patch, coauthors, diff, parse_file_patch, plain_line,
+};
 pub use status::{ChangeKind, FileChange, parse_porcelain_v1};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

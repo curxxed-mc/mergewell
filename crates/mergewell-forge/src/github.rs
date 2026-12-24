@@ -15,7 +15,7 @@ use crate::browse::{
     PullRequest, RepoInfo, Tree, TreeEntry, check_run_state, status_state,
 };
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
-use mergewell_core::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
+use mergewell_model::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
 
 const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";

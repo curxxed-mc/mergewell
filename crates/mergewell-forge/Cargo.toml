@@ -6,9 +6,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-keyring = "4.2.0"
-mergewell-core = { version = "0.2.0", path = "../mergewell-core" }
+mergewell-model = { version = "0.2.0", path = "../mergewell-model" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 ureq = { version = "3.5.2", features = ["json"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+keyring = "4.2.0"
+
+# `keyring` itself doesn't support iOS; this is the store it would use there.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["protected"] }
+keyring-core = "1.0.1"

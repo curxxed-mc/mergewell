@@ -14,6 +14,7 @@ pub mod languages;
 pub mod oauth;
 mod remote;
 pub mod review;
+mod secrets;
 #[cfg(test)]
 mod test_server;
 
@@ -60,6 +61,7 @@ pub enum ForgeError {
     RateLimited { host: String, signed_in: bool },
     #[error("repository not found on {host}{}", if *signed_in { "" } else { " (if it's private, you need to sign in)" })]
     NotFound { host: String, signed_in: bool },
-    #[error("system keyring: {0}")]
+    #[cfg_attr(not(target_os = "ios"), error("system keyring: {0}"))]
+    #[cfg_attr(target_os = "ios", error("Keychain: {0}"))]
     Keyring(String),
 }

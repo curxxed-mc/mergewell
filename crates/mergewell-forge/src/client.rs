@@ -1,7 +1,7 @@
 //! One read-only browsing API over GitHub, GitLab and Forgejo/Gitea, so the
 //! app doesn't care which forge a repository lives on.
 
-use mergewell_core::{CommitDetail, FileDiff};
+use mergewell_model::{CommitDetail, FileDiff};
 
 use crate::browse::{
     AccountRepo, Checks, CommitSummary, FileContent, MergeMethod, NewPullRequest, PullRequest,
