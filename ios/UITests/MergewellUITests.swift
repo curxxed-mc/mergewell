@@ -127,7 +127,7 @@ final class MergewellUITests: XCTestCase {
 
     /// Clone, edit, commit, push, pull what a teammate pushed, merge, branch.
     /// Signed in by the test before it.
-    func test2WorkOnAClone() throws {
+    func test2aWorkOnAClone() throws {
         app.launch()
         app.tabBars.buttons["On this phone"].tap()
         snap("20-no-clones")
