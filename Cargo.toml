@@ -12,6 +12,13 @@ repository = "https://github.com/curxxed-mc/mergewell"
 [profile.release]
 strip = true
 
+# For the iOS app. The Swift generator reads the library's symbols, so they
+# stay; Xcode strips the finished app.
+[profile.ios]
+inherits = "release"
+strip = false
+lto = "thin"
+
 # Optimise dependencies in dev builds: syntax highlighting and rendering are
 # far too slow unoptimised. Our own crates stay fast to compile.
 [profile.dev.package."*"]

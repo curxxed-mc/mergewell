@@ -1,0 +1,70 @@
+name: iOS
+
+# Makes an unsigned .ipa to sideload. Only for the ios-port branch, or by hand.
+on:
+  push:
+    branches:
+      - ios-port
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  app:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install --quiet xcodegen
+
+      - name: Build the .ipa
+        run: scripts/build-ios.sh device
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Mergewell-ios-unsigned
+          path: dist/Mergewell-ios-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Build for the simulator
+        run: scripts/build-ios.sh simulator
+
+      - name: Test in the simulator
+        run: |
+          python3 ios/UITests/mock_github.py serve "$RUNNER_TEMP/writes.json" &
+          curl --retry 10 --retry-connrefused --retry-delay 1 -s http://127.0.0.1:8099/
+          xcodebuild test-without-building -project ios/Mergewell.xcodeproj -scheme Mergewell \
+            -destination "platform=iOS Simulator,name=iPhone 17 Pro Max" \
+            -derivedDataPath ios/build/sim -resultBundlePath "$RUNNER_TEMP/tests.xcresult"
+          python3 ios/UITests/mock_github.py check "$RUNNER_TEMP/writes.json"
+
+      - name: Collect screenshots
+        if: always()
+        run: xcrun xcresulttool export attachments --path "$RUNNER_TEMP/tests.xcresult" --output-path "$RUNNER_TEMP/screenshots"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: ignore

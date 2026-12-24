@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Lets UI tests swap github.com's API for a local one. Never ship it.
+test-api = []
+
 [dependencies]
 mergewell-model = { version = "0.2.0", path = "../mergewell-model" }
 serde = { version = "1.0.229", features = ["derive"] }

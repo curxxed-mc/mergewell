@@ -118,14 +118,40 @@ pub(crate) fn config_dir() -> PathBuf {
         .join("mergewell")
 }
 
+/// Saves, reads back and deletes a made-up token, to find out whether token
+/// storage works here.
+pub fn check_storage() -> Result<(), ForgeError> {
+    const KEY: &str = "storage-check@example.invalid";
+    secrets::set(KEY, "not a token")?;
+    let read = secrets::get(KEY);
+    secrets::delete(KEY)?;
+    if read? != "not a token" {
+        return Err(ForgeError::Keyring("it gave back something else".into()));
+    }
+    Ok(())
+}
+
 /// The REST API root for a forge instance.
 pub fn api_base(kind: ForgeKind, host: &str) -> String {
+    #[cfg(feature = "test-api")]
+    if (kind, host) == (ForgeKind::GitHub, "github.com")
+        && let Some(base) = test_api()
+    {
+        return base;
+    }
     match (kind, host) {
         (ForgeKind::GitHub, "github.com") => "https://api.github.com".into(),
         (ForgeKind::GitHub, h) => format!("https://{h}/api/v3"), // GitHub Enterprise
         (ForgeKind::GitLab, h) => format!("https://{h}/api/v4"),
         (ForgeKind::Forgejo, h) => format!("https://{h}/api/v1"),
     }
+}
+
+/// A stand-in for github.com's API, for UI tests. Not in normal builds: it
+/// would send tokens wherever the environment says.
+#[cfg(feature = "test-api")]
+pub(crate) fn test_api() -> Option<String> {
+    std::env::var("MERGEWELL_TEST_API").ok()
 }
 
 /// The page where the user creates a token, pre-filled where the forge

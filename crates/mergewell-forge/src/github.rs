@@ -17,7 +17,6 @@ use crate::browse::{
 use crate::review::{Anchor, Conversation, Entry, LineRef, Note, ReviewState, Verdict};
 use mergewell_model::{CommitDetail, DiffStatus, FileDiff, coauthors, plain_line};
 
-const API: &str = "https://api.github.com";
 const RAW: &str = "https://raw.githubusercontent.com";
 const HOST: &str = "github.com";
 /// Page limit for long lists.
@@ -32,6 +31,8 @@ pub struct GitHubBrowser {
     token: Option<String>,
     /// The API's base URL; tests point it at a local server.
     api: String,
+    /// Where files are downloaded from.
+    raw: String,
 }
 
 impl GitHubBrowser {
@@ -47,7 +48,8 @@ impl GitHubBrowser {
         Self {
             agent,
             token,
-            api: API.into(),
+            api: crate::accounts::api_base(crate::ForgeKind::GitHub, HOST),
+            raw: raw_base(),
         }
     }
 
@@ -552,7 +554,8 @@ impl GitHubBrowser {
             return Ok(FileContent::TooLarge(size.unwrap_or_default()));
         }
         let url = format!(
-            "{RAW}/{owner}/{name}/{}/{}",
+            "{}/{owner}/{name}/{}/{}",
+            self.raw,
             encode_path(branch),
             encode_path(path)
         );
@@ -652,6 +655,14 @@ impl GitHubBrowser {
             other => request_error(format!("HTTP {other}")),
         })
     }
+}
+
+fn raw_base() -> String {
+    #[cfg(feature = "test-api")]
+    if let Some(base) = crate::accounts::test_api() {
+        return format!("{base}/raw");
+    }
+    RAW.into()
 }
 
 /// The GitHub CLI's token for github.com, if `gh` is installed and signed in.
@@ -994,6 +1005,7 @@ mod tests {
     fn local(url: &str) -> GitHubBrowser {
         GitHubBrowser {
             api: url.into(),
+            raw: url.into(),
             ..GitHubBrowser::new(Some("secret".into()))
         }
     }
