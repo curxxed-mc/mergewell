@@ -19,10 +19,6 @@ env:
 
 jobs:
   app:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3]
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -46,7 +42,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Mergewell-ios-unsigned-${{ matrix.n }}
+          name: Mergewell-ios-unsigned
           path: dist/Mergewell-ios-unsigned.ipa
           if-no-files-found: error
 
@@ -57,14 +53,7 @@ jobs:
         run: |
           python3 ios/UITests/mock_github.py serve "$RUNNER_TEMP/writes.json" &
           curl --retry 10 --retry-connrefused --retry-delay 1 -s http://127.0.0.1:8099/
-          # Temporary: what is the app doing when it freezes?
-          mkdir -p "$RUNNER_TEMP/samples"
-          (while true; do
-            pid=$(pgrep -x Mergewell | head -1)
-            [ -n "$pid" ] && ps -o %cpu= -p "$pid" && sample "$pid" 1 5 -mayDie -file "$RUNNER_TEMP/samples/$(date +%H%M%S).txt" > /dev/null 2>&1
-            sleep 4
-          done) > "$RUNNER_TEMP/samples/cpu.log" 2>&1 &
-          xcodebuild test-without-building -only-testing:MergewellUITests/MergewellUITests/test1SignInReviewAndMerge -only-testing:MergewellUITests/MergewellUITests/test2WorkOnAClone -only-testing:MergewellUITests/MergewellUITests/test2zPushNewBranches -project ios/Mergewell.xcodeproj -scheme Mergewell \
+          xcodebuild test-without-building -project ios/Mergewell.xcodeproj -scheme Mergewell \
             -destination "platform=iOS Simulator,name=iPhone 17 Pro Max" \
             -derivedDataPath ios/build/sim -resultBundlePath "$RUNNER_TEMP/tests.xcresult"
           python3 ios/UITests/mock_github.py check "$RUNNER_TEMP/writes.json"
@@ -76,12 +65,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: screenshots-${{ matrix.n }}
+          name: screenshots
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: samples-${{ matrix.n }}
-          path: ${{ runner.temp }}/samples

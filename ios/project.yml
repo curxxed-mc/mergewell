@@ -1,7 +1,7 @@
 # The Xcode project, made by XcodeGen. scripts/build-ios.sh runs it.
 name: Mergewell
 options:
-  bundleIdPrefix: io.github.curxxed-mc
+  bundleIdPrefix: dev.curxxed
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -25,7 +25,7 @@ targets:
         excludes: ["*.h", "*.modulemap"]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.curxxed-mc.mergewell
+        PRODUCT_BUNDLE_IDENTIFIER: dev.curxxed.mergewell
         PRODUCT_NAME: Mergewell
         # The app's own module can't share a name with the Rust class.
         PRODUCT_MODULE_NAME: MergewellApp
@@ -65,7 +65,7 @@ targets:
       - target: Mergewell
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.curxxed-mc.mergewell.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.curxxed.mergewell.uitests
         GENERATE_INFOPLIST_FILE: YES
 schemes:
   Mergewell:
